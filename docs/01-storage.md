@@ -161,7 +161,7 @@ Differences from PAR:
   |---|---|
   | 0 | Checksum of bytes 16 to the end of the block, 128 bits |
   | 16 | The block's own address, `u64` |
-  | 24 | Block type, `u8`: 1 manifest, 2 free set, 3 client session table |
+  | 24 | Block type, `u8`: 1 manifest, 2 free set, 3 client session table, 4 part header, 5 part data (4 and 5 hold the minimal part of section 3, Flush, until T1.3.1 defines the part format) |
   | 25 | Zero, 7 bytes |
 
   The layout is part of format version 2 (superblock) and needs no version bump: no file of that version held a block before it was defined. A write seals the header into the caller's buffer and writes the whole block from it. There is no read by address alone: a read takes the reference and the type it expects, reads the whole block into the caller's buffer with one device read, and checks it there, in this order, each failure its own typed error: the block matches its own checksum (bit rot, a torn write), that checksum is the reference's (a lost or misdirected write, a misdirected read), the address is the reference's, and the type is the expected one. The bytes reach the caller only after every check; a failed read reports the reference it expected, which is what repair from peers (T2.2.6) requests. The grid's table of operations in flight is sized when it is built; beyond it, or when the backend is full, a read or write is refused and handed back. A failed write stops the process (decision 0003). The grid does not fsync: a written block is durable only after a later fsync, which the checkpoint (section 7) issues before the superblock names the block.
@@ -199,6 +199,36 @@ A shard holds one LSM tree per table, plus one per secondary index, plus interna
 - Row-oriented, sorted (skip list or B-tree over an arena), fixed capacity.
 - Two memtables: mutable and immutable-being-flushed.
 - Not durable by itself; rebuilt by replaying the WAL from the last checkpoint.
+
+### Flush
+
+`granite_lsm::tree`. A tree flushes at the beat, every compaction interval of ops (32), after the op's writes; never by time or by how full the memtable is. At the beat:
+
+1. The flush the previous beat started has written its every block and the writes have completed. Its part joins level 0 of the manifest, with the timestamps of its rows' writes, and its memtable is emptied and becomes the spare.
+2. Unless the mutable memtable is empty, it is frozen and the spare takes the writes. The free set reserves the most blocks the frozen memtable's part can take: one header block, and for B bytes of rows none longer than R bytes, `floor((B - 1) / (S - R + 1)) + 1` data blocks, where S = 131,032 is the bytes of rows a data block holds (every data block but the last holds more than S - R). An empty memtable makes no part.
+
+Between beats the flush runs in steps of one block each, the data blocks in key order and then the header, which the shard thread runs as its slices allow (document 02 section 1); a step copies at most one block of rows. The steps take the reservation's blocks lowest first and the next beat gives back the rest, so the blocks written and their addresses depend only on the ops, not on when the steps ran, and every replica writes the same bytes at the same addresses. The shard runs any step still left before the beat, which is backpressure on the commit path. Writes go on into the mutable memtable during the flush, and reads find the frozen memtable's rows in it until its part joins the manifest. A write the mutable memtable has no room for is refused with a typed error; the memtable's capacity must cover the writes of one interval.
+
+The checkpoint (section 7) holds every row up to its op: at the checkpoint op, the shard runs the flush the beat started to its end and finishes it before step 1, so no reservation spans the checkpoint. Recovery rebuilds the memtables by replaying the ops after the checkpoint; a flush cut short by a crash leaves blocks that the recovered free set holds as free.
+
+Until the part format of section 4 exists (T1.3.1), a flush writes a minimal part: its rows, in key order, packed into data blocks, a row never split across two, and a header block that lists them. A row is at most 6 + 528 + 65,536 bytes, so it always fits a data block. Content of a data block (type 5), after the block header, little-endian, every unused byte zero:
+
+| Offset | Field |
+|---|---|
+| 0 | Rows in the block, `u32` |
+| 4 | Zero, 4 bytes |
+| 8 | The rows, each: key length `u16`, value length `u32`, key, value |
+
+Content of the header block (type 4), the block the manifest names, every unused byte zero:
+
+| Offset | Field |
+|---|---|
+| 0 | Rows in the part, `u64` |
+| 8 | Data blocks, `u32`, at least 1 and at most 5,459 |
+| 12 | Zero, 4 bytes |
+| 16 | The data blocks in key order, each: address `u64`, checksum `u128` |
+
+A part has at most 5,459 data blocks, so a memtable holds at most what fills them: a tree refuses a capacity whose worst-case part would not fit its header. Like the block header, the layout needs no version bump: no file of format version 2 held a part block before it was defined.
 
 ### Levels
 
@@ -320,7 +350,7 @@ Time segments (phase 7): a table may declare a time bucket on a timestamp column
 ## 7. Checkpoint
 
 Every fixed number of ops (bounded by WAL size minus the pipeline and one compaction interval):
-1. Flush pending manifest changes and then the free set to grid blocks (the manifest takes its blocks from the free set before the free set is encoded).
+1. Finish the flush the checkpoint op's beat started (section 3, Flush), so the parts hold every row up to the checkpoint op. Then flush pending manifest changes and then the free set to grid blocks (the manifest takes its blocks from the free set before the free set is encoded).
 2. Write the client-session table.
 3. Write the superblock with the new roots and checkpoint op.
 4. Released blocks become reusable.

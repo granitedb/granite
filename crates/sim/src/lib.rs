@@ -2,6 +2,7 @@
 
 pub mod clients;
 pub mod counter;
+pub mod flush;
 pub mod history;
 pub mod linearizability;
 pub mod manifest;

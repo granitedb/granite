@@ -1,0 +1,547 @@
+//! A tree's memtables and their flush to level 0 (document 01 section 3,
+//! Flush).
+//!
+//! Every `interval` ops, at the beat, [`Tree::beat`] finishes the flush the
+//! previous beat started, adding its part to level 0 and dropping its
+//! memtable, then freezes the mutable memtable and reserves in the free set
+//! the most blocks its part can take. Writes go on into a fresh memtable
+//! meanwhile. The flush itself runs in steps of one block each,
+//! [`Tree::step`] and [`Tree::written`], which the caller interleaves with
+//! other work as its slices allow; it must have run them all by the next
+//! beat, or by the checkpoint, which finishes the flush first.
+//!
+//! The reservation is made at the beat and given back at the next, both
+//! points fixed by the op number, and a reservation's blocks are taken
+//! lowest first, so every replica writes the same blocks at the same
+//! addresses however its steps fall between ops.
+
+use granite_base::constants::FORMAT;
+use granite_storage::free_set::{FreeSet, Reservation};
+use granite_storage::grid::{BLOCK_SIZE, BlockType, Reference};
+use granite_storage::growth::NoSpace;
+
+use crate::manifest::{self, KEY_SIZE_MAX, Manifest, Part};
+use crate::memtable::{Full, Memtable, Memtables};
+use crate::part::{self, DATA_BLOCKS_MAX, ROW, SPACE};
+
+/// The longest row a part holds, with its length fields.
+const LONGEST: usize = ROW + KEY_SIZE_MAX + FORMAT.row_size_max as usize;
+const _: () = assert!(LONGEST < SPACE, "a row fits in a data block");
+
+/// Why a beat did not happen; it changed nothing that a retry repeats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The free set lacks the blocks for the flush.
+    NoSpace,
+    /// The manifest has no room for the part.
+    ManifestFull,
+}
+
+/// The timestamps and the longest row of a memtable's inserts.
+#[derive(Clone, Copy, Default)]
+struct Rows {
+    timestamp_min: u64,
+    timestamp_max: u64,
+    longest: usize,
+}
+
+/// A flush in progress.
+struct Flush {
+    rows: Rows,
+    reservation: Reservation,
+    /// The next row to write, `0` once every row is.
+    next: usize,
+    /// The rows in the data blocks encoded so far.
+    count: u64,
+    /// The block encoded and not yet written.
+    encoded: Option<(u64, BlockType)>,
+    key_max: Vec<u8>,
+    header: Option<Reference>,
+}
+
+/// One LSM tree: its memtables and the flush of the frozen one.
+pub struct Tree {
+    id: u32,
+    interval: u64,
+    memtables: Memtables,
+    mutable: Rows,
+    /// The oldest timestamp an insert may have: the newest inserted, and
+    /// past the newest of the frozen memtable, so level 0 orders parts by
+    /// their newest rows.
+    floor: u64,
+    flush: Option<Flush>,
+    /// The data blocks the flush wrote, in key order.
+    data: Vec<Reference>,
+}
+
+/// The most data blocks rows of `total` bytes, none longer than `longest`,
+/// take. Each block but the last holds more than `SPACE - longest` bytes,
+/// or the row after it would have fit.
+fn blocks_max(total: u64, longest: usize) -> u64 {
+    assert!(total > 0 && longest <= LONGEST);
+    (total - 1) / (SPACE - longest + 1) as u64 + 1
+}
+
+impl Tree {
+    /// Tree `id`, with two memtables of `capacity` bytes, flushed every
+    /// `interval` ops.
+    pub fn new(id: u32, capacity: u32, interval: u64) -> Tree {
+        assert!(interval > 0);
+        // A memtable's rows take fewer bytes in a part than in its arena.
+        let data_max = blocks_max(u64::from(capacity), LONGEST);
+        assert!(
+            data_max <= DATA_BLOCKS_MAX as u64,
+            "a part of a full memtable of {capacity} bytes fits its header"
+        );
+        Tree {
+            id,
+            interval,
+            memtables: Memtables::new(capacity),
+            mutable: Rows::default(),
+            floor: 0,
+            flush: None,
+            data: Vec::with_capacity(data_max as usize),
+        }
+    }
+
+    /// Inserts `key` with `value`, written at `timestamp`, no older than any
+    /// before, into the mutable memtable, or returns [`Full`] and changes
+    /// nothing.
+    pub fn insert(&mut self, key: &[u8], value: &[u8], timestamp: u64) -> Result<(), Full> {
+        assert!(key.len() <= KEY_SIZE_MAX, "a key of {} bytes", key.len());
+        assert!(value.len() <= FORMAT.row_size_max as usize);
+        assert!(
+            timestamp >= self.floor,
+            "timestamps grow, past a frozen memtable's"
+        );
+        let first = self.memtables.mutable().is_empty();
+        self.memtables.insert(key, value)?;
+        self.floor = timestamp;
+        if first {
+            self.mutable.timestamp_min = timestamp;
+        }
+        self.mutable.timestamp_max = timestamp;
+        self.mutable.longest = self.mutable.longest.max(ROW + key.len() + value.len());
+        Ok(())
+    }
+
+    /// The newest value of `key` in the memtables, which hold every row not
+    /// yet in a part of the manifest.
+    pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
+        self.memtables.get(key)
+    }
+
+    /// The memtable that takes writes, then the one being flushed, if any.
+    pub fn memtables(&self) -> (&Memtable, Option<&Memtable>) {
+        (self.memtables.mutable(), self.memtables.frozen())
+    }
+
+    /// Whether a frozen memtable waits for its flush to finish.
+    pub fn flushing(&self) -> bool {
+        self.flush.is_some()
+    }
+
+    /// The beat at `op`, after its writes: on every `interval`-th op,
+    /// finishes the last flush, whose steps must all have run, and starts
+    /// the next, unless the mutable memtable is empty.
+    pub fn beat(
+        &mut self,
+        op: u64,
+        set: &mut FreeSet,
+        manifest: &mut Manifest,
+    ) -> Result<(), Refused> {
+        if !op.is_multiple_of(self.interval) {
+            return Ok(());
+        }
+        self.finish(set, manifest)
+            .map_err(|manifest::Full| Refused::ManifestFull)?;
+        self.freeze(set).map_err(|NoSpace| Refused::NoSpace)
+    }
+
+    /// Freezes the mutable memtable and reserves the blocks of its part.
+    fn freeze(&mut self, set: &mut FreeSet) -> Result<(), NoSpace> {
+        assert!(self.flush.is_none(), "the last flush is finished");
+        let memtable = self.memtables.mutable();
+        if memtable.is_empty() {
+            return Ok(());
+        }
+        let total = memtable.rows_size() + ROW as u64 * u64::from(memtable.len());
+        let reservation = set.reserve(blocks_max(total, self.mutable.longest) + 1)?;
+        self.memtables.freeze();
+        self.floor = self
+            .mutable
+            .timestamp_max
+            .checked_add(1)
+            .expect("a timestamp");
+        self.flush = Some(Flush {
+            rows: std::mem::take(&mut self.mutable),
+            reservation,
+            next: self.memtables.frozen().expect("frozen").first(),
+            count: 0,
+            encoded: None,
+            key_max: Vec::new(),
+            header: None,
+        });
+        Ok(())
+    }
+
+    /// Encodes the flush's next block into `content`, the block after its
+    /// grid header, and returns the address and type to write it with, or
+    /// `None` once every block is written. Hand the grid's reference to
+    /// [`Tree::written`] before the next step.
+    pub fn step(&mut self, set: &mut FreeSet, content: &mut [u8]) -> Option<(u64, BlockType)> {
+        let flush = self.flush.as_mut()?;
+        assert!(flush.encoded.is_none(), "the last block is written");
+        if flush.header.is_some() {
+            return None;
+        }
+        let kind = if flush.next != 0 {
+            let memtable = self.memtables.frozen().expect("frozen");
+            let (next, rows, last) = part::encode_data(memtable, flush.next, content);
+            flush.next = next;
+            flush.count += u64::from(rows);
+            if next == 0 {
+                flush.key_max = last.to_vec();
+            }
+            BlockType::PartData
+        } else {
+            part::encode_header(flush.count, &self.data, content);
+            BlockType::PartHeader
+        };
+        let address = set.acquire_reserved(&mut flush.reservation);
+        flush.encoded = Some((address, kind));
+        Some((address, kind))
+    }
+
+    /// The block [`Tree::step`] encoded was handed to the grid, which
+    /// returned `reference`.
+    pub fn written(&mut self, reference: Reference) {
+        let flush = self.flush.as_mut().expect("a flush");
+        let (address, kind) = flush.encoded.take().expect("a block encoded");
+        assert_eq!(reference.address, address, "the block encoded");
+        match kind {
+            BlockType::PartData => self.data.push(reference),
+            _ => flush.header = Some(reference),
+        }
+    }
+
+    /// Finishes the flush, whose every block must be written and complete:
+    /// adds its part to level 0 and drops its memtable. Returns
+    /// [`manifest::Full`] and changes nothing when the manifest has no room.
+    /// The checkpoint calls it after the beat's flush, so no reservation
+    /// spans it.
+    pub fn finish(
+        &mut self,
+        set: &mut FreeSet,
+        manifest: &mut Manifest,
+    ) -> Result<(), manifest::Full> {
+        let Some(flush) = &self.flush else {
+            return Ok(());
+        };
+        let header = flush.header.expect("every block of the flush is written");
+        let memtable = self.memtables.frozen().expect("frozen");
+        assert_eq!(
+            flush.count,
+            u64::from(memtable.len()),
+            "every row is written"
+        );
+        let first = memtable.first();
+        let (key_min, _, _) = memtable.entry(first).expect("a row");
+        manifest.add(Part {
+            tree: self.id,
+            level: 0,
+            key_min: key_min.to_vec(),
+            key_max: flush.key_max.clone(),
+            timestamp_min: flush.rows.timestamp_min,
+            timestamp_max: flush.rows.timestamp_max,
+            size: (self.data.len() as u64 + 1) * BLOCK_SIZE as u64,
+            header,
+        })?;
+        let flush = self.flush.take().expect("a flush");
+        set.forfeit(flush.reservation);
+        self.memtables.release();
+        self.data.clear();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use granite_base::checksum::checksum;
+    use granite_io::memory::SplitMix64;
+    use granite_storage::grid::HEADER_SIZE;
+    use granite_storage::growth::GridSize;
+
+    use super::*;
+
+    const INTERVAL: u64 = 4;
+
+    /// Blocks written, by address: their type and content.
+    type Disk = BTreeMap<u64, (BlockType, Vec<u8>)>;
+
+    fn free_set() -> FreeSet {
+        let step = FORMAT.grid_growth_step;
+        let mut set = FreeSet::new(GridSize::new(0, step));
+        set.grown();
+        set
+    }
+
+    /// Runs up to `steps` steps of the flush, writing to `disk`.
+    fn drive(tree: &mut Tree, set: &mut FreeSet, disk: &mut Disk, steps: u64) {
+        for _ in 0..steps {
+            let mut content = vec![0; BLOCK_SIZE - HEADER_SIZE];
+            let Some((address, kind)) = tree.step(set, &mut content) else {
+                return;
+            };
+            let reference = Reference {
+                address,
+                checksum: checksum(&content),
+            };
+            assert!(disk.insert(address, (kind, content)).is_none());
+            tree.written(reference);
+        }
+    }
+
+    /// The rows of `part`, read from `disk`.
+    fn read(disk: &Disk, part: &Part) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let (kind, header) = &disk[&part.header.address];
+        assert_eq!(*kind, BlockType::PartHeader);
+        let (count, data) = part::header(header);
+        let mut rows = Vec::new();
+        for reference in data {
+            let (kind, content) = &disk[&reference.address];
+            assert_eq!(
+                (*kind, checksum(content)),
+                (BlockType::PartData, reference.checksum)
+            );
+            rows.extend(part::rows(content).map(|(k, v)| (k.to_vec(), v.to_vec())));
+        }
+        assert_eq!(rows.len() as u64, count);
+        rows
+    }
+
+    /// A random workload of `ops` ops, a multiple of [`INTERVAL`], on two
+    /// trees: rows of up to `value_max` bytes of value, a beat every
+    /// [`INTERVAL`] ops, and the last flushes finished at the end. Between
+    /// ops each tree runs a number of flush steps drawn from `schedule`,
+    /// trees in an order drawn from it too, all steps before a beat. Returns
+    /// the (op, tree) of each flush started, the model of each tree, the
+    /// manifest, the blocks written and the free set's free blocks.
+    #[allow(clippy::type_complexity, reason = "a test's results")]
+    fn run(
+        seed: u64,
+        schedule: u64,
+        ops: u64,
+        value_max: u64,
+    ) -> (
+        Vec<(u64, u32)>,
+        [BTreeMap<Vec<u8>, Vec<u8>>; 2],
+        Manifest,
+        Disk,
+        u64,
+    ) {
+        let mut random = SplitMix64(seed);
+        let mut steps = SplitMix64(schedule);
+        let mut trees = [0, 1].map(|id| Tree::new(id, 1_000_000, INTERVAL));
+        let mut set = free_set();
+        let mut manifest = Manifest::new(1_000);
+        let mut disk = Disk::new();
+        let mut models = [BTreeMap::new(), BTreeMap::new()];
+        let mut flushes = Vec::new();
+        for op in 1..=ops {
+            for _ in 0..random.next_u64() % 8 {
+                let t = (random.next_u64() % 2) as usize;
+                let key = (random.next_u64() % 200).to_be_bytes().to_vec();
+                let value = vec![op as u8; (random.next_u64() % value_max) as usize];
+                trees[t].insert(&key, &value, op).unwrap();
+                models[t].insert(key, value);
+            }
+            for _ in 0..4 {
+                let t = (steps.next_u64() % 2) as usize;
+                drive(&mut trees[t], &mut set, &mut disk, steps.next_u64() % 2);
+            }
+            let beat = op.is_multiple_of(INTERVAL);
+            for tree in &mut trees {
+                drive(tree, &mut set, &mut disk, if beat { u64::MAX } else { 0 });
+                let before = disk.len();
+                tree.beat(op, &mut set, &mut manifest).unwrap();
+                assert_eq!(disk.len(), before, "a beat writes nothing");
+                if tree.flushing() {
+                    flushes.push((op, tree.id));
+                }
+            }
+        }
+        assert!(ops.is_multiple_of(INTERVAL));
+        for tree in &mut trees {
+            drive(tree, &mut set, &mut disk, u64::MAX);
+            tree.finish(&mut set, &mut manifest).unwrap();
+            assert!(tree.memtables().0.is_empty() && !tree.flushing());
+        }
+        (flushes, models, manifest, disk, set.free())
+    }
+
+    #[test]
+    fn a_flushed_part_holds_the_memtable_rows_in_order() {
+        let mut tree = Tree::new(3, 1_000_000, INTERVAL);
+        let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(10), Disk::new());
+        let mut model = BTreeMap::new();
+        for i in 0u64..3_000 {
+            let key = (i * 7919 % 3_001).to_be_bytes();
+            let value = vec![i as u8; (i % 300) as usize];
+            tree.insert(&key, &value, 10 + i).unwrap();
+            model.insert(key.to_vec(), value);
+        }
+        tree.beat(4, &mut set, &mut manifest).unwrap();
+        assert!(tree.flushing() && manifest.is_empty());
+        drive(&mut tree, &mut set, &mut disk, u64::MAX);
+        assert!(disk.len() > 3, "several data blocks");
+        tree.beat(8, &mut set, &mut manifest).unwrap();
+        assert!(!tree.flushing() && tree.memtables().1.is_none());
+        let part = manifest.parts().next().unwrap().clone();
+        let rows = read(&disk, &part);
+        assert_eq!(rows, model.into_iter().collect::<Vec<_>>());
+        assert_eq!(
+            (
+                part.level,
+                part.tree,
+                part.timestamp_min,
+                part.timestamp_max
+            ),
+            (0, 3, 10, 3_009)
+        );
+        assert_eq!(
+            (&part.key_min, &part.key_max),
+            (&rows[0].0, &rows[rows.len() - 1].0)
+        );
+        assert_eq!(part.size, disk.len() as u64 * BLOCK_SIZE as u64);
+    }
+
+    #[test]
+    fn an_empty_memtable_produces_no_part() {
+        let mut tree = Tree::new(0, 60_000, INTERVAL);
+        let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(10), Disk::new());
+        let free = set.free();
+        for op in 1..=12 {
+            tree.beat(op, &mut set, &mut manifest).unwrap();
+            assert!(!tree.flushing());
+            drive(&mut tree, &mut set, &mut disk, u64::MAX);
+        }
+        assert!(manifest.is_empty() && disk.is_empty());
+        assert_eq!(set.free(), free);
+        // An overwritten key leaves one row; the tree still flushes it.
+        tree.insert(b"k", b"1", 1).unwrap();
+        tree.insert(b"k", b"2", 2).unwrap();
+        tree.beat(16, &mut set, &mut manifest).unwrap();
+        drive(&mut tree, &mut set, &mut disk, u64::MAX);
+        tree.beat(20, &mut set, &mut manifest).unwrap();
+        let part = manifest.parts().next().unwrap();
+        assert_eq!(read(&disk, part), [(b"k".to_vec(), b"2".to_vec())]);
+    }
+
+    #[test]
+    fn writes_are_accepted_during_a_flush() {
+        let mut tree = Tree::new(0, 1_000_000, INTERVAL);
+        let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(10), Disk::new());
+        for i in 0u64..1_000 {
+            tree.insert(&i.to_be_bytes(), &[1; 200], 1).unwrap();
+        }
+        tree.beat(4, &mut set, &mut manifest).unwrap();
+        drive(&mut tree, &mut set, &mut disk, 1);
+        // Mid-flush: a new key and an overwrite of a key being flushed.
+        tree.insert(b"new", b"x", 5).unwrap();
+        tree.insert(&7u64.to_be_bytes(), b"y", 5).unwrap();
+        assert_eq!(tree.get(b"new"), Some(&b"x"[..]));
+        assert_eq!(tree.get(&7u64.to_be_bytes()), Some(&b"y"[..]));
+        assert_eq!(tree.get(&8u64.to_be_bytes()), Some(&[1; 200][..]));
+        drive(&mut tree, &mut set, &mut disk, u64::MAX);
+        tree.beat(8, &mut set, &mut manifest).unwrap();
+        assert_eq!(tree.get(b"new"), Some(&b"x"[..]));
+        assert_eq!(tree.get(&7u64.to_be_bytes()), Some(&b"y"[..]));
+        assert_eq!(tree.get(&8u64.to_be_bytes()), None, "in the part now");
+        let part = manifest.parts().next().unwrap();
+        assert_eq!(read(&disk, part).len(), 1_000);
+    }
+
+    #[test]
+    fn two_instances_write_the_same_blocks_however_their_steps_fall() {
+        let (workloads, ops) = if cfg!(miri) { (2, 12) } else { (100, 120) };
+        let mut blocks = 0;
+        for seed in 0..workloads {
+            let value_max = [10, 2_000, 30_000][(seed % 3) as usize];
+            let (flushes, models, manifest, disk, free) = run(seed, seed ^ 1, ops, value_max);
+            let (other_flushes, _, other, other_disk, other_free) =
+                run(seed, seed ^ 0xdead, ops, value_max);
+            assert_eq!(
+                flushes, other_flushes,
+                "workload {seed}: flushed at other ops"
+            );
+            assert!(disk == other_disk, "workload {seed}: the blocks differ");
+            assert!(manifest.parts().eq(other.parts()) && free == other_free);
+            blocks += disk.len();
+            // The parts, newest first per key, give each tree's model.
+            for (t, model) in models.iter().enumerate() {
+                let mut read_back = BTreeMap::new();
+                for part in manifest.parts().filter(|p| p.tree == t as u32) {
+                    for (key, value) in read(&disk, part) {
+                        read_back.entry(key).or_insert(value);
+                    }
+                }
+                assert_eq!(&read_back, model, "workload {seed} tree {t}");
+            }
+        }
+        println!("{workloads} workloads, {blocks} blocks compared");
+    }
+
+    #[test]
+    #[should_panic(expected = "timestamps grow, past a frozen memtable's")]
+    fn a_write_after_the_beat_at_its_op_is_rejected() {
+        let mut tree = Tree::new(0, 60_000, INTERVAL);
+        let (mut set, mut manifest) = (free_set(), Manifest::new(10));
+        tree.insert(b"a", b"1", 4).unwrap();
+        tree.beat(4, &mut set, &mut manifest).unwrap();
+        let _ = tree.insert(b"b", b"2", 4);
+    }
+
+    #[test]
+    fn exhaustion_is_refused_with_a_typed_error_and_changes_nothing() {
+        // A full memtable refuses the insert.
+        let mut tree = Tree::new(0, 4_000, INTERVAL);
+        let mut inserted = 0u32;
+        while tree.insert(&inserted.to_be_bytes(), &[0; 100], 1).is_ok() {
+            inserted += 1;
+        }
+        assert_eq!(tree.insert(b"x", &[0; 100], 1), Err(Full));
+        assert_eq!(tree.memtables().0.len(), inserted);
+
+        // A free set without room refuses the beat; it goes ahead once the grid grows.
+        let mut set = FreeSet::new(GridSize::new(0, FORMAT.grid_growth_step));
+        let mut manifest = Manifest::new(1);
+        assert_eq!(tree.beat(4, &mut set, &mut manifest), Err(Refused::NoSpace));
+        assert!(!tree.flushing() && tree.memtables().0.len() == inserted);
+        set.grown();
+        tree.beat(4, &mut set, &mut manifest).unwrap();
+        let mut disk = Disk::new();
+        drive(&mut tree, &mut set, &mut disk, u64::MAX);
+        tree.beat(8, &mut set, &mut manifest).unwrap();
+        assert_eq!(manifest.len(), 1);
+
+        // A full manifest refuses the beat that would add a part, and keeps the flush.
+        tree.insert(b"y", b"1", 9).unwrap();
+        tree.beat(12, &mut set, &mut manifest).unwrap();
+        drive(&mut tree, &mut set, &mut disk, u64::MAX);
+        let free = set.free();
+        assert_eq!(
+            tree.beat(16, &mut set, &mut manifest),
+            Err(Refused::ManifestFull)
+        );
+        assert!(tree.flushing() && tree.get(b"y") == Some(&b"1"[..]) && set.free() == free);
+        let mut bigger = Manifest::new(2);
+        manifest
+            .parts()
+            .for_each(|p| bigger.add(p.clone()).unwrap());
+        tree.beat(16, &mut set, &mut bigger).unwrap();
+        assert!(!tree.flushing() && bigger.len() == 2 && tree.get(b"y").is_none());
+    }
+}

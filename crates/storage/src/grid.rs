@@ -42,6 +42,8 @@ pub enum BlockType {
     Manifest = 1,
     FreeSet = 2,
     ClientSessions = 3,
+    PartHeader = 4,
+    PartData = 5,
 }
 
 /// What a completion led to.

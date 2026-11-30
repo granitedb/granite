@@ -61,6 +61,7 @@ pub const SCENARIOS: &[Scenario] = &[
     counter::LOST_WRITE,
     crate::replica::SCENARIO,
     crate::manifest::SCENARIO,
+    crate::flush::SCENARIO,
     crate::clients::SCENARIO,
     crate::clients::RETRY,
     FIXTURE_PANIC,

@@ -6,9 +6,11 @@
 //! [`REQUESTS`] are taken, or [`FAULT_REQUESTS`] spread over the fault phase
 //! of a run with network or crash faults.
 //!
-//! A run with network or crash faults injects them for [`FAULT_TIME`], then
-//! stops them, heals any partition, and runs on with none until
-//! [`FAULT_DURATION`].
+//! A run with network, crash or WAL faults injects them for [`FAULT_TIME`],
+//! then stops them, heals any partition, and runs on with none until
+//! [`FAULT_DURATION`]. WAL faults (bit flips, lost and misdirected writes,
+//! misdirected and failed reads, torn writes at a crash) hit only the WAL
+//! zones, within the bound of crate::storage.
 //!
 //! Checked on every run:
 //! - Each replica executes ops exactly once and in op order (an assertion
@@ -24,14 +26,17 @@
 //!   in its view or an earlier one (invariant 2).
 //! - A replica that crashes stays down. Its WAL is then recovered from its
 //!   disk, and must hold every op the replica acknowledged with prepare_ok
-//!   or counted as its own durable write (invariant 6). Its superblock,
+//!   or counted as its own durable write (invariant 6), unless its header
+//!   ring suffered a write fault, which recovery (T2.2.5) handles. Its
+//!   superblock,
 //!   opened from the disk, must hold a view and a log_view at least as high
 //!   as any message it sent stood on.
-//! - After the faults stop, a group with a view-change quorum alive and not
-//!   waiting for repair has, within [`RECOVERY`], a primary in status normal
-//!   with a view-change quorum in status normal in its view. A replica waits
-//!   for repair (T2.2.4) when its log lags too far behind to be checked
-//!   against a start_view's headers; [`Outcome::need_repair`] counts them.
+//! - After the faults stop, a group with a view-change quorum alive has,
+//!   within [`RECOVERY`], a primary in status normal with a view-change
+//!   quorum in status normal in its view, and within [`COMPLETE`] every live
+//!   replica's log complete and identical: status normal in one view, the
+//!   same head op and checksum, every op held and executed, and no slot
+//!   known damaged.
 //!
 //! With no fault, also: every replica executes every request, stays in
 //! status normal, and hears the primary often enough that no suspicion
@@ -57,12 +62,12 @@ use granite_vsr::{Config, Replica, StateMachine, Status};
 use crate::network::{self, Fabric, Latency, Nic};
 use crate::node;
 use crate::runner::{Event as LogEvent, Failure, Log, Scenario};
-use crate::storage::{self, Disk, Group};
+use crate::storage::{self, Disk, FaultKind, Group};
 use crate::{Node, Scheduler};
 
 // The group's environment, shared with crate::clients, which drives the
 // same group.
-pub(crate) const MILLISECOND: u64 = 1_000_000;
+pub const MILLISECOND: u64 = 1_000_000;
 pub(crate) const TICK: u64 = MILLISECOND;
 /// Virtual time each group runs: a hundred heartbeats, and more than ten
 /// suspicion timeouts.
@@ -76,6 +81,10 @@ pub const FAULT_TIME: u64 = 1_000 * MILLISECOND;
 /// suspicion timeout and a view change for each view whose primary is down
 /// or lags.
 pub const RECOVERY: u64 = CONNECT_TIMEOUT + 1_500 * MILLISECOND;
+/// Longest virtual time, after the faults stop, for every live replica's
+/// log to be complete and identical, when a view-change quorum is alive:
+/// [`RECOVERY`], then repair of what each replica lacks.
+pub const COMPLETE: u64 = RECOVERY + 400 * MILLISECOND;
 /// Virtual time a run with network or crash faults runs in all.
 pub const FAULT_DURATION: u64 = FAULT_TIME + RECOVERY + 500 * MILLISECOND;
 /// Requests in a run with network or crash faults, a burst on one tick in
@@ -99,10 +108,25 @@ const POOL_PEAK: u32 = 127;
 /// Buffers of the scenario's pool: twice the peak, rounded up.
 pub const POOL: u32 = 2 * (POOL_PEAK + 1);
 
+/// No storage fault.
+const NO_STORAGE: storage::Faults = storage::Faults {
+    torn_writes: false,
+    bit_flip: 0,
+    misdirected_write: 0,
+    lost_write: 0,
+    misdirected_read: 0,
+    read_error: 0,
+    latency: 0,
+    latency_max: 0,
+};
+
 /// What a run injects.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Faults {
     pub network: network::Faults,
+    /// Faults of the WAL zones of each replica's disk, within the bound of
+    /// crate::storage.
+    pub storage: storage::Faults,
     /// Chance, in millionths, that a node crashes at an I/O boundary.
     pub crash: u32,
     /// Replicas, a bit each, whose process never runs: they receive and
@@ -123,6 +147,7 @@ impl Faults {
             asymmetric_partition: 0,
             heal: 0,
         },
+        storage: NO_STORAGE,
         crash: 0,
         cut_off: 0,
     };
@@ -140,6 +165,7 @@ impl Faults {
             asymmetric_partition: 0,
             heal: 0,
         },
+        storage: NO_STORAGE,
         crash: 0,
         cut_off: 0,
     };
@@ -160,10 +186,27 @@ impl Faults {
             heal: 5_000,
             ..Faults::MESSAGES.network
         },
+        storage: NO_STORAGE,
         // Lower than CRASHES: these runs are five times as long, and most
         // should keep a view-change quorum for the recovery check.
         crash: 60,
         cut_off: 0,
+    };
+
+    /// The faults of [`Faults::NETWORK_CRASHES`], and faults of the WAL:
+    /// bit flips, lost and misdirected writes, misdirected and failed
+    /// reads, and torn writes at a crash.
+    pub const WAL_NETWORK_CRASHES: Faults = Faults {
+        storage: storage::Faults {
+            torn_writes: true,
+            bit_flip: 1_000,
+            misdirected_write: 1_000,
+            lost_write: 1_000,
+            misdirected_read: 2_000,
+            read_error: 2_000,
+            ..NO_STORAGE
+        },
+        ..Faults::NETWORK_CRASHES
     };
 
     /// Whether the run injects network or crash faults, and so has a fault
@@ -171,7 +214,18 @@ impl Faults {
     pub fn active(&self) -> bool {
         let n = self.network;
         let message = n.reset | n.drop | n.delay | n.duplicate | n.reorder;
-        message | n.symmetric_partition | n.asymmetric_partition | self.crash != 0
+        message | n.symmetric_partition | n.asymmetric_partition | self.crash | self.wal() != 0
+    }
+
+    /// The chances of the WAL's storage faults, or'ed.
+    fn wal(&self) -> u32 {
+        let s = self.storage;
+        s.bit_flip
+            | s.misdirected_write
+            | s.lost_write
+            | s.misdirected_read
+            | s.read_error
+            | u32::from(s.torn_writes)
     }
 
     fn none(&self) -> bool {
@@ -181,6 +235,7 @@ impl Faults {
             | n.symmetric_partition
             | n.asymmetric_partition
             | self.crash
+            | self.wal()
             | u32::from(self.cut_off)
             == 0
     }
@@ -257,13 +312,37 @@ pub struct Outcome {
     pub repairs: u64,
     /// Replicas alive at the end, neither crashed nor cut off.
     pub live: usize,
-    /// Of those, the replicas that wait for repair (T2.2.4) at the end,
-    /// their logs too far behind to be checked against the start_view.
-    pub need_repair: usize,
     /// In a run with faults: virtual time from the end of the faults to the
     /// first moment a primary in status normal had a view-change quorum in
     /// status normal in its view.
     pub recovered: Option<u64>,
+    /// In a run with faults: virtual time from the end of the faults to the
+    /// first moment every live replica's log was complete and identical:
+    /// status normal in one view, the same head op and checksum, every op
+    /// executed, and no slot known damaged.
+    pub complete: Option<u64>,
+    /// When the logs were not complete and identical at the end: each live
+    /// replica's status, view, head, ops held and executed, and damaged
+    /// slots.
+    pub incomplete: Option<String>,
+    /// When they were not, an op some live replica lacks or holds damaged
+    /// that no other live replica holds undamaged: the only intact copies
+    /// were on crashed replicas, so no repair can complete the log, and
+    /// the completeness check does not apply.
+    pub unrepairable: Option<u64>,
+    /// Prepares taken from repair, nack_prepare messages sent, and answers
+    /// that an op was outside a peer's WAL, summed over the replicas.
+    pub repaired: u64,
+    pub nacks: u64,
+    pub unavailable: u64,
+    /// Storage faults injected, latency aside.
+    pub storage_faults: u64,
+    /// Crashed replicas whose header ring suffered a fault, so that their
+    /// recovered head says nothing of invariant 6: not checked.
+    pub unchecked_crashes: u64,
+    /// While replica 0 is the primary of view 0: for each op it commits,
+    /// when it prepared it and how long the commit took, in virtual time.
+    pub commit_latencies: Vec<(u64, u64)>,
 }
 
 #[derive(Debug, Hash)]
@@ -429,9 +508,40 @@ impl Watch {
     }
 }
 
+/// How a run loads the group, and for how long it runs.
+#[derive(Clone, Copy, Debug)]
+pub struct Plan {
+    /// Requests the load generator hands the primary.
+    pub requests: u64,
+    /// A burst of requests comes on one tick in this many.
+    pub burst_every: u64,
+    /// Virtual time the run runs.
+    pub duration: u64,
+    /// When the replicas of [`Faults::cut_off`] start to run, if ever.
+    pub release: Option<u64>,
+}
+
+impl Plan {
+    /// The plan of a seed's runs: [`REQUESTS`] for `DURATION`, or with
+    /// network, crash or storage faults [`FAULT_REQUESTS`] spread over the
+    /// fault phase, for [`FAULT_DURATION`].
+    pub fn of(faults: Faults) -> Plan {
+        let (requests, burst_every, duration) = if faults.active() {
+            (FAULT_REQUESTS, FAULT_BURST_EVERY, FAULT_DURATION)
+        } else {
+            (REQUESTS, 1, DURATION)
+        };
+        Plan {
+            requests,
+            burst_every,
+            duration,
+            release: None,
+        }
+    }
+}
+
 /// Runs a group of `replicas` replicas of `cluster` and `group` from `seed`
-/// for `DURATION` of virtual time, or [`FAULT_DURATION`] with network or
-/// crash faults, injecting `faults`.
+/// by [`Plan::of`] `faults`, injecting them.
 pub fn run(
     seed: u64,
     replicas: u8,
@@ -441,13 +551,28 @@ pub fn run(
     pool: &MessagePool,
     log: &mut Log,
 ) -> Outcome {
+    let plan = Plan::of(faults);
+    run_plan(seed, replicas, cluster, group, faults, plan, pool, log)
+}
+
+/// Runs a group as [`run`] does, by `plan`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the arguments of `run` and its plan"
+)]
+pub fn run_plan(
+    seed: u64,
+    replicas: u8,
+    cluster: u128,
+    group: u32,
+    mut faults: Faults,
+    plan: Plan,
+    pool: &MessagePool,
+    log: &mut Log,
+) -> Outcome {
     let n = usize::from(replicas);
     let active = faults.active();
-    let (duration, requests) = if active {
-        (FAULT_DURATION, FAULT_REQUESTS)
-    } else {
-        (DURATION, REQUESTS)
-    };
+    let (duration, requests) = (plan.duration, plan.requests);
     let partitions = faults.network.symmetric_partition | faults.network.asymmetric_partition != 0;
     // Room for the wake-ups an earlier one superseded, still queued.
     let mut sim = Scheduler::new(seed, 1_000);
@@ -464,13 +589,8 @@ pub fn run(
     };
     let mut nodes: Vec<Node> = (0..n)
         .map(|i| {
-            let mut disk = Disk::new(
-                &storage,
-                i,
-                DISK_CAPACITY,
-                storage::Faults::default(),
-                &mut sim,
-            );
+            let mut disk = Disk::new(&storage, i, DISK_CAPACITY, faults.storage, &mut sim);
+            disk.limit_faults(&[Zone::WalHeaders, Zone::WalPrepares]);
             format(&mut disk, identity(i as u8), pool);
             let nic = Nic::new(&fabric, Peer(i as u64), NIC_CAPACITY, &mut sim);
             Node::with_faults(disk, nic, process, &mut sim)
@@ -515,6 +635,11 @@ pub fn run(
     let mut network_faults = Vec::new();
     let mut wake = None;
     let mut quiet = !active;
+    // Replicas whose header ring suffered a write fault.
+    let mut header_faults = vec![false; n];
+    // Ops replica 0 prepared and has not committed, with when.
+    let mut prepared = std::collections::VecDeque::new();
+    let mut prepared_up_to = 0;
     // Replicas that started a view as its primary in this round.
     let mut started = Vec::with_capacity(n);
     sim.schedule(TICK, Event::Tick).expect("room");
@@ -563,6 +688,19 @@ pub fn run(
                 if i == 0 {
                     outcome.pipeline_max = outcome.pipeline_max.max(replica.pipeline());
                 }
+                // Commit latency at replica 0 while it is the primary of view 0.
+                if i == 0 && replica.view() == 0 && replica.status() == Status::Normal {
+                    for op in prepared_up_to + 1..=replica.op() {
+                        prepared.push_back((op, now));
+                    }
+                    prepared_up_to = replica.op();
+                    while let Some(&(op, at)) = prepared.front()
+                        && op <= replica.commit_max()
+                    {
+                        prepared.pop_front();
+                        outcome.commit_latencies.push((at, now - at));
+                    }
+                }
             }
             // Executions first: a truncation and an execution of the same
             // moment are compared.
@@ -586,6 +724,23 @@ pub fn run(
                     outcome.broken.get_or_insert(broken);
                 }
             }
+            for (i, node) in nodes.iter_mut().enumerate() {
+                for fault in node.disk.faults() {
+                    let header_ring = matches!(fault.range, Some((Zone::WalHeaders, ..)));
+                    header_faults[i] |= header_ring
+                        && !matches!(
+                            fault.kind,
+                            FaultKind::TornWrite
+                                | FaultKind::Latency { .. }
+                                | FaultKind::MisdirectedRead { .. }
+                                | FaultKind::ReadError
+                        );
+                    if !matches!(fault.kind, FaultKind::Latency { .. }) {
+                        outcome.storage_faults += 1;
+                    }
+                    log.push(now, LogEvent::Storage { node: i, fault });
+                }
+            }
             for i in 0..n {
                 if nodes[i].down()
                     && let Some(replica) = group_replicas[i].take()
@@ -597,6 +752,7 @@ pub fn run(
                         &mut outcome,
                         pool,
                         identity(i as u8),
+                        header_faults[i],
                     );
                     log.push(now, LogEvent::Note("crash", i as u64));
                 }
@@ -624,6 +780,13 @@ pub fn run(
                 outcome.recovered = Some(now - FAULT_TIME);
             }
         }
+        if quiet
+            && outcome.complete.is_none()
+            && active
+            && complete(&group_replicas, faults).is_ok()
+        {
+            outcome.complete = Some(now - FAULT_TIME);
+        }
         fabric.faults(&mut network_faults);
         for fault in network_faults.drain(..) {
             log.push(now, LogEvent::Network(fault));
@@ -642,13 +805,18 @@ pub fn run(
                     fabric.set_faults(network::Faults::default());
                     for node in &mut nodes {
                         node.set_faults(node::Faults::default());
+                        node.disk.set_faults(storage::Faults::default());
                     }
                     log.push(sim.now(), LogEvent::Note("quiet", 0));
                 }
                 if partitions && !quiet {
                     fabric.tick();
                 }
-                if active && !load.next_u64().is_multiple_of(FAULT_BURST_EVERY) {
+                if plan.release.is_some_and(|at| sim.now() >= at) && faults.cut_off != 0 {
+                    faults.cut_off = 0;
+                    log.push(sim.now(), LogEvent::Note("release", 0));
+                }
+                if plan.burst_every > 1 && !load.next_u64().is_multiple_of(plan.burst_every) {
                     continue;
                 }
                 // A burst of requests, each refused one tried again later.
@@ -690,13 +858,10 @@ pub fn run(
     outcome.firings = firings.next_u64();
     let live = || (0..n).filter(|&i| faults.cut_off & 1 << i == 0);
     outcome.live = live().filter(|&i| group_replicas[i].is_some()).count();
-    outcome.need_repair = live()
-        .filter(|&i| {
-            group_replicas[i]
-                .as_ref()
-                .is_some_and(Replica::needs_repair)
-        })
-        .count();
+    outcome.incomplete = complete(&group_replicas, faults).err();
+    if outcome.incomplete.is_some() {
+        outcome.unrepairable = unrepairable(&group_replicas, faults);
+    }
     for (i, replica) in group_replicas.iter().enumerate() {
         if let Some(replica) = replica {
             take(i, replica, &mut outcome);
@@ -718,6 +883,73 @@ pub fn run(
     outcome
 }
 
+/// Whether the logs of the live replicas, if a view-change quorum of them,
+/// are complete and identical: status normal in one view, the same head op
+/// and checksum, every op held and executed, and no slot known damaged.
+/// Otherwise, what each live replica holds.
+fn complete(replicas: &[Option<Replica<'_, Recorder>>], faults: Faults) -> Result<(), String> {
+    let live: Vec<(usize, &Replica<'_, Recorder>)> = replicas
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| faults.cut_off & 1 << i == 0)
+        .filter_map(|(i, r)| r.as_ref().map(|r| (i, r)))
+        .collect();
+    let state = |r: &Replica<'_, Recorder>| {
+        let checksum = r.prepare_header(r.op()).map(|h| h.checksum.get());
+        (r.status() == Status::Normal, r.view(), r.op(), checksum)
+    };
+    let Some(&(_, first)) = live.first() else {
+        return Ok(());
+    };
+    let whole = |r: &Replica<'_, Recorder>| {
+        state(r) == state(first)
+            && r.status() == Status::Normal
+            && r.log_head() == r.op()
+            && r.commit_min() == r.op()
+            && r.faulty() == 0
+    };
+    if live.len() < replicas.len() / 2 + 1 || live.iter().all(|(_, r)| whole(r)) {
+        return Ok(());
+    }
+    Err(live
+        .iter()
+        .map(|(i, r)| {
+            format!(
+                "replica {i}: {:?} in view {}, head {}, op {}, executed {}, {} damaged",
+                r.status(),
+                r.view(),
+                r.log_head(),
+                r.op(),
+                r.commit_min(),
+                r.faulty()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; "))
+}
+
+/// An op that a live replica lacks, below the longest live log's head, or
+/// holds damaged, and that no other live replica holds undamaged.
+fn unrepairable(replicas: &[Option<Replica<'_, Recorder>>], faults: Faults) -> Option<u64> {
+    let live: Vec<&Replica<'_, Recorder>> = replicas
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| faults.cut_off & 1 << i == 0)
+        .filter_map(|(_, r)| r.as_ref())
+        .collect();
+    let head = live.iter().map(|r| r.op()).max()?;
+    let intact = |op: u64, other: usize| {
+        live.iter()
+            .enumerate()
+            .any(|(q, r)| q != other && r.op() >= op && !r.damaged(op))
+    };
+    live.iter().enumerate().find_map(|(i, r)| {
+        let lacks = (r.op() < head).then_some(r.op() + 1);
+        let damaged = (1..=r.op()).find(|&op| r.damaged(op) && !intact(op, i));
+        lacks.filter(|&op| !intact(op, i)).or(damaged)
+    })
+}
+
 /// Copies what the outcome reports of replica `i`.
 fn take(i: usize, replica: &Replica<'_, Recorder>, outcome: &mut Outcome) {
     outcome.executed[i] = replica.state_machine().digests.clone();
@@ -725,6 +957,9 @@ fn take(i: usize, replica: &Replica<'_, Recorder>, outcome: &mut Outcome) {
     outcome.gaps += replica.gaps();
     outcome.truncated += replica.truncations();
     outcome.repairs += replica.repairs();
+    outcome.repaired += replica.repaired();
+    outcome.nacks += replica.nacks_sent();
+    outcome.unavailable += replica.unavailable();
     outcome.view_max = outcome.view_max.max(replica.view());
     if i == 0 {
         outcome.busy = replica.busy();
@@ -741,14 +976,19 @@ fn crashed(
     outcome: &mut Outcome,
     pool: &MessagePool,
     identity: Identity,
+    header_faults: bool,
 ) {
     take(i, &replica, outcome);
     outcome.crashed.push(i);
     let claimed = replica.acknowledged().max(replica.durable());
     let (sent_view, sent_log_view) = replica.sent_views();
     drop(replica);
+    // The checker reads the disk as it is, with no fault of its own.
+    node.disk.set_faults(storage::Faults::default());
     let head = recovered_head(&mut node.disk, pool);
-    if head < claimed && outcome.lost.is_none() {
+    if header_faults {
+        outcome.unchecked_crashes += 1;
+    } else if head < claimed && outcome.lost.is_none() {
         outcome.lost = Some(format!(
             "replica {i} acknowledged op {claimed}, but its WAL holds ops up to {head} after its crash"
         ));
@@ -784,15 +1024,28 @@ pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
         }
     }
     if faults.active() {
-        // A replica whose log only repair can check does not count.
-        let healthy = outcome.live - outcome.need_repair;
+        let live = outcome.live;
         let quorum = outcome.executed.len() / 2 + 1;
-        let late = outcome.recovered.is_none_or(|at| at > RECOVERY);
-        return (healthy >= quorum && late).then(|| {
-            format!(
-                "with {healthy} replicas alive and not waiting for repair, the group was not \
-                 back in status normal within {} ms of the faults stopping",
+        if live < quorum {
+            return None;
+        }
+        if outcome.recovered.is_none_or(|at| at > RECOVERY) {
+            return Some(format!(
+                "with {live} replicas alive, the group was not back in status normal within \
+                 {} ms of the faults stopping",
                 RECOVERY / MILLISECOND
+            ));
+        }
+        let excluded = outcome.unrepairable.is_some();
+        return (!excluded && outcome.complete.is_none_or(|at| at > COMPLETE)).then(|| {
+            format!(
+                "with {live} replicas alive, the logs were not complete and identical within {} ms \
+                 of the faults stopping: {}",
+                COMPLETE / MILLISECOND,
+                outcome
+                    .incomplete
+                    .as_deref()
+                    .unwrap_or("complete only later")
             )
         });
     }
@@ -834,8 +1087,8 @@ pub fn ids(seed: u64) -> (u128, u32) {
 
 /// The runs of a seed: groups of 3 and 5 with no fault and with message
 /// faults, a group of 3 with crashes, and groups of 3 and 5 with network
-/// faults, partitions and crashes.
-pub const RUNS: [(u8, Faults, &str); 7] = [
+/// faults, partitions and crashes, without and with WAL faults.
+pub const RUNS: [(u8, Faults, &str); 9] = [
     (3, Faults::NONE, "no faults"),
     (5, Faults::NONE, "no faults"),
     (3, Faults::MESSAGES, "message faults"),
@@ -843,10 +1096,20 @@ pub const RUNS: [(u8, Faults, &str); 7] = [
     (3, Faults::CRASHES, "crashes"),
     (3, Faults::NETWORK_CRASHES, "network faults and crashes"),
     (5, Faults::NETWORK_CRASHES, "network faults and crashes"),
+    (
+        3,
+        Faults::WAL_NETWORK_CRASHES,
+        "WAL faults, network faults and crashes",
+    ),
+    (
+        5,
+        Faults::WAL_NETWORK_CRASHES,
+        "WAL faults, network faults and crashes",
+    ),
 ];
 
-const CHECKER: &str =
-    "replica: normal operation and view change (invariants 1, 2, 3 and 6, durable views, recovery)";
+const CHECKER: &str = "replica: normal operation, view change and repair (invariants 1, 2, 3 and 6, \
+     durable views, recovery, complete logs)";
 
 pub const SCENARIO: Scenario = Scenario {
     name: "replica",
@@ -856,7 +1119,7 @@ pub const SCENARIO: Scenario = Scenario {
         format!(
             "cluster {cluster:#x}, group {group}; 3 and 5 replicas with no faults, \
              3 and 5 with message faults, 3 with crashes, 3 and 5 with network faults \
-             and crashes"
+             and crashes, 3 and 5 with WAL faults, network faults and crashes"
         )
     },
     run: |seed, log, pool| {

@@ -179,6 +179,7 @@ impl Run {
         wal.complete(&mut self.disk, completion, |event| match event {
             Event::Appended { op } => acknowledged[op as usize] = true,
             Event::Read { .. } => unreachable!("the test reads nothing through the log"),
+            Event::Rewritten { .. } => unreachable!("the test rewrites nothing"),
         });
         true
     }

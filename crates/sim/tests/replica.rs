@@ -1,8 +1,10 @@
-//! Gates of T2.2.1 and T2.2.2 on the simulator. The seed gates themselves
+//! Gates of T2.2.1, T2.2.2 and T2.2.4 on the simulator. The seed gates themselves
 //! are the `replica` scenario of the seed runner.
 
 use granite_io::message_pool::MessagePool;
-use granite_sim::replica::{FAULT_REQUESTS, Faults, POOL, REQUESTS, ids, run, violation};
+use granite_sim::replica::{
+    FAULT_REQUESTS, Faults, MILLISECOND, POOL, Plan, REQUESTS, ids, run, run_plan, violation,
+};
 use granite_sim::runner::Log;
 
 /// Timeout firing times are a function of the seed and of (group,
@@ -167,4 +169,63 @@ fn lost_prepares_are_sent_again() {
             "seed {seed}"
         );
     }
+}
+
+/// The latency gate of T2.2.4: with replica 2 of 3 cut off while some 900
+/// ops commit, then let in to repair its whole log from its peers, the
+/// commit latency p99 at the primary over the ops prepared after it is let
+/// in rises by under 10% over the same seeds with replica 2 kept out, in
+/// the simulator's latency model (`Latency::DATA_CENTER`).
+#[test]
+fn repairing_a_whole_wal_costs_the_commit_path_under_ten_percent() {
+    const SEEDS: u64 = 16;
+    let release = 600 * MILLISECOND;
+    let pool = MessagePool::new(POOL);
+    let faults = Faults {
+        cut_off: 0b100,
+        ..Faults::NONE
+    };
+    let mut latencies = [Vec::new(), Vec::new()];
+    let mut repaired = 0;
+    for seed in 0..SEEDS {
+        let (cluster, group) = ids(seed);
+        for (k, release) in [None, Some(release)].into_iter().enumerate() {
+            let plan = Plan {
+                requests: 1_300,
+                burst_every: 8,
+                duration: 1_500 * MILLISECOND,
+                release,
+            };
+            let mut log = Log::new(0);
+            let outcome = run_plan(seed, 3, cluster, group, faults, plan, &pool, &mut log);
+            assert_eq!(violation(&outcome, faults), None, "seed {seed}");
+            assert_eq!(outcome.requests, 1_300, "seed {seed}");
+            let caught_up = outcome.executed[2].len() as u64;
+            assert_eq!(caught_up, if k == 0 { 0 } else { 1_300 }, "seed {seed}");
+            if k == 1 {
+                repaired += outcome.repaired;
+            }
+            let after = outcome
+                .commit_latencies
+                .iter()
+                .filter(|(at, _)| *at >= 600 * MILLISECOND);
+            latencies[k].extend(after.map(|&(_, latency)| latency));
+        }
+    }
+    let p99 = |v: &mut Vec<u64>| {
+        v.sort_unstable();
+        v[(v.len() * 99).div_ceil(100) - 1]
+    };
+    let (out, repairing) = (p99(&mut latencies[0]), p99(&mut latencies[1]));
+    eprintln!(
+        "commit latency p99 over {} and {} ops: {out} ns with replica 2 out, {repairing} ns \
+         while it repairs ({repaired} prepares repaired over {SEEDS} seeds)",
+        latencies[0].len(),
+        latencies[1].len()
+    );
+    assert!(repaired >= SEEDS * 800, "replica 2 repairs most of its log");
+    assert!(
+        repairing * 10 < out * 11,
+        "p99 {repairing} ns while repairing, {out} ns without"
+    );
 }

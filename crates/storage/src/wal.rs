@@ -26,8 +26,13 @@
 //! The prepare is written from the caller's buffer, without a copy. Every
 //! table is sized when the log is built; an append or a read allocates
 //! nothing. At most `FORMAT.pipeline_depth` appends are in flight; beyond
-//! that, and while a read of the slot is in flight, an append is refused
-//! with [`Full`], which is how backpressure reaches the caller.
+//! that, and while a read or a rewrite of the slot is in flight, an append
+//! is refused with [`Full`], which is how backpressure reaches the caller.
+//!
+//! A prepare that a read found damaged is written again to its slot with
+//! [`Wal::rewrite`], once a peer has supplied it (repair, document 02
+//! section 5): the prepare write and an fsync, one rewrite at a time. The
+//! header ring already names it and is not written.
 
 use granite_base::constants::FORMAT;
 use granite_base::header::{self, Command, Header};
@@ -49,8 +54,10 @@ const SYNC: u64 = SLOTS; // plus the slot
 const READ: u64 = 2 * SLOTS; // plus the slot
 const HEADER_WRITE: u64 = 3 * SLOTS;
 const HEADER_SYNC: u64 = 3 * SLOTS + 1;
+const REWRITE: u64 = 3 * SLOTS + 2;
+const REWRITE_SYNC: u64 = 3 * SLOTS + 3;
 /// The number of tags a log uses, from the first one it is given.
-pub const TAGS: u64 = 3 * SLOTS + 2;
+pub const TAGS: u64 = 3 * SLOTS + 4;
 
 const _: () =
     assert!(SECTOR.is_multiple_of(FORMAT.header_size) && SLOTS.is_multiple_of(PER_SECTOR));
@@ -97,11 +104,30 @@ enum HeaderStep {
     Syncing,
 }
 
+/// Where the one rewrite is, and its op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rewrite {
+    Writing(u64),
+    /// Written; its fsync is still to be submitted.
+    Written(u64),
+    Syncing(u64),
+}
+
+impl Rewrite {
+    fn op(self) -> u64 {
+        match self {
+            Rewrite::Writing(op) | Rewrite::Written(op) | Rewrite::Syncing(op) => op,
+        }
+    }
+}
+
 /// What a completion led to.
 #[derive(Debug)]
 pub enum Event {
     /// The prepare and its header are durable.
     Appended { op: u64 },
+    /// The prepare of a [`Wal::rewrite`] is durable in its slot.
+    Rewritten { op: u64 },
     /// A read by op finished. On success the buffer holds the prepare,
     /// header and body, both checked; on failure the bytes are not returned.
     Read {
@@ -163,6 +189,7 @@ pub struct Wal {
     /// flight.
     header_buffer: Option<Message>,
     header_step: HeaderStep,
+    rewrite: Option<Rewrite>,
 }
 
 impl Wal {
@@ -192,6 +219,7 @@ impl Wal {
             ringed: head,
             header_buffer: Some(header_buffer),
             header_step: HeaderStep::Idle,
+            rewrite: None,
         }
     }
 
@@ -236,7 +264,10 @@ impl Wal {
         let checksum = header.checksum.get();
 
         let slot = op % SLOTS;
-        if op - self.oldest >= FORMAT.pipeline_depth || self.reads[slot as usize] > 0 {
+        if op - self.oldest >= FORMAT.pipeline_depth
+            || self.reads[slot as usize] > 0
+            || self.rewriting(slot)
+        {
             return Err(Full(prepare));
         }
         assert_eq!(self.steps[slot as usize], Step::Idle, "one append per slot");
@@ -254,6 +285,56 @@ impl Wal {
         self.head = op;
         self.head_checksum = checksum;
         Ok(())
+    }
+
+    /// Writes `prepare` again to its slot: the prepare whose header the log
+    /// holds for its op, appended and durable, after a read found the slot
+    /// damaged. The prepare is checked as by [`Wal::append`]. Refused with
+    /// [`Full`] while a rewrite is in flight, while the slot has a read or
+    /// an append in flight, or when the backend is full. Its completion is
+    /// [`Event::Rewritten`].
+    pub fn rewrite<S: Storage>(
+        &mut self,
+        io: &mut S,
+        prepare: Message,
+    ) -> Result<(), Full<Message>> {
+        let bytes = prepare.bytes();
+        let header = Header::decode(bytes).expect("a valid prepare header");
+        assert_eq!(header.command(), Some(Command::Prepare), "a prepare");
+        let op = header.op.get();
+        let size = header.size.get() as usize;
+        assert_eq!(
+            header.check_body(&bytes[HEADER..size]),
+            Ok(()),
+            "the body matches"
+        );
+        let len = size.next_multiple_of(SECTOR as usize);
+        assert!(
+            bytes[size..len].iter().all(|&b| b == 0),
+            "zeros to the end of the sector"
+        );
+        let slot = op % SLOTS;
+        if self.rewrite.is_some()
+            || self.steps[slot as usize] != Step::Idle
+            || self.reads[slot as usize] > 0
+        {
+            return Err(Full(prepare));
+        }
+        assert_eq!(
+            self.header(slot).map(|h| (h.op.get(), h.checksum)),
+            Some((op, header.checksum)),
+            "the log holds this prepare's header"
+        );
+        let len = u32::try_from(len).expect("a prepare fits in u32");
+        let offset = slot * FORMAT.message_size_max;
+        io.write(self.tag + REWRITE, Zone::WalPrepares, offset, len, prepare)?;
+        self.rewrite = Some(Rewrite::Writing(op));
+        Ok(())
+    }
+
+    /// Whether a rewrite of `slot` is in flight.
+    fn rewriting(&self, slot: u64) -> bool {
+        self.rewrite.is_some_and(|r| r.op() % SLOTS == slot)
     }
 
     /// Drops every op after `head`, whose header checksum is `head_checksum`,
@@ -309,6 +390,9 @@ impl Wal {
             Some(header) if header.op.get() == op && !overwriting => header.size.get(),
             _ => return Err(Refused::NotPresent),
         };
+        if self.rewriting(slot) {
+            return Err(Refused::Full(buffer));
+        }
         let len = size.next_multiple_of(SECTOR as u32);
         io.read(
             self.tag + READ + slot,
@@ -337,7 +421,12 @@ impl Wal {
         match completion {
             Completion::Write { buffer, result, .. } => {
                 result.expect("a WAL write failed");
-                if at == HEADER_WRITE {
+                if at == REWRITE {
+                    let Some(Rewrite::Writing(op)) = self.rewrite else {
+                        unreachable!("a rewrite is in flight");
+                    };
+                    self.rewrite = Some(Rewrite::Written(op));
+                } else if at == HEADER_WRITE {
                     assert_eq!(self.header_step, HeaderStep::Writing);
                     self.header_buffer = Some(buffer);
                     self.header_step = HeaderStep::Written;
@@ -354,6 +443,13 @@ impl Wal {
                         }
                     };
                 }
+            }
+            Completion::Fsync { result, .. } if at == REWRITE_SYNC => {
+                result.expect("a WAL fsync failed");
+                let Some(Rewrite::Syncing(op)) = self.rewrite.take() else {
+                    unreachable!("a rewrite's fsync is in flight");
+                };
+                event(Event::Rewritten { op });
             }
             Completion::Fsync { result, .. } if at == HEADER_SYNC => {
                 result.expect("a WAL fsync failed");
@@ -410,12 +506,17 @@ impl Wal {
         self.pump(io);
     }
 
-    /// Submits what is ready: fsyncs of written prepares and first sectors,
-    /// whole writes of prepares whose first sector is durable, then the
-    /// header write or its fsync. [`Wal::complete`] calls it; call it too after
+    /// Submits what is ready: a rewrite's fsync, fsyncs of written prepares
+    /// and first sectors, whole writes of prepares whose first sector is
+    /// durable, then the header write or its fsync. [`Wal::complete`] calls it; call it too after
     /// another component's completion, when the backend refused one of these
     /// for lack of room and the log has nothing else in flight.
     pub fn pump<S: Storage>(&mut self, io: &mut S) {
+        if let Some(Rewrite::Written(op)) = self.rewrite
+            && io.fsync(self.tag + REWRITE_SYNC).is_ok()
+        {
+            self.rewrite = Some(Rewrite::Syncing(op));
+        }
         for op in self.oldest..=self.head {
             let slot = op % SLOTS;
             let at = slot as usize;

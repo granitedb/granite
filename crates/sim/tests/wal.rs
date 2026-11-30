@@ -107,6 +107,8 @@ struct Rig<B> {
     appended: Vec<bool>,
     /// Read completions not yet taken.
     reads: Vec<(u64, Result<Message, ReadError>)>,
+    /// Rewrites completed.
+    rewritten: Vec<u64>,
 }
 
 fn sim(seed: u64) -> Scheduler<()> {
@@ -131,6 +133,7 @@ impl<B: Backend> Rig<B> {
             checksums: vec![ROOT],
             appended: vec![true],
             reads: Vec::new(),
+            rewritten: Vec::new(),
         }
     }
 
@@ -153,7 +156,8 @@ impl<B: Backend> Rig<B> {
         // One header write completes at most a sector of appends.
         let mut done = [0; SECTOR_SIZE / HEADER];
         let mut count = 0;
-        let (appended, reads) = (&mut self.appended, &mut self.reads);
+        let (appended, reads, rewritten) =
+            (&mut self.appended, &mut self.reads, &mut self.rewritten);
         self.wal
             .complete(&mut self.io, completion, |event| match event {
                 Event::Appended { op } => {
@@ -163,6 +167,7 @@ impl<B: Backend> Rig<B> {
                     count += 1;
                 }
                 Event::Read { op, result } => reads.push((op, result)),
+                Event::Rewritten { op } => rewritten.push(op),
             });
         for &op in &done[..count] {
             self.io.appended(op);
@@ -701,6 +706,62 @@ fn a_damaged_slot_reads_as_a_typed_error() {
         rig.read(1).unwrap().unwrap_err(),
         ReadError::Io(StorageError)
     );
+}
+
+/// A damaged slot is written again from a copy of its prepare, and reads
+/// back whole; while the rewrite is in flight a read or an append of the
+/// slot and a second rewrite are refused.
+#[test]
+fn a_rewritten_slot_reads_back_whole() {
+    let mut sim = sim(4);
+    let disk = disk(&mut sim, 16, Faults::default());
+    let mut rig = Rig::new(sim, disk);
+    for _ in 0..3 {
+        rig.append();
+    }
+    rig.settle();
+    let len = (HEADER + body_len(2)).next_multiple_of(SECTOR_SIZE) as u32;
+    let mut buffer = raw_read(
+        &mut rig.io,
+        &mut rig.sim,
+        rig.pool.acquire().unwrap(),
+        Zone::WalPrepares,
+        2 * SLOT_SIZE,
+        len,
+    );
+    buffer.bytes_mut().unwrap()[HEADER] ^= 1;
+    raw_write(&mut rig.io, buffer, Zone::WalPrepares, 2 * SLOT_SIZE, len);
+    assert!(rig.read(2).unwrap().is_err());
+    let (copy, _) = prepare(&rig.pool, 2, rig.checksums[1], body_len(2));
+    rig.wal.rewrite(&mut rig.io, copy).unwrap();
+    let (again, _) = prepare(&rig.pool, 2, rig.checksums[1], body_len(2));
+    assert!(
+        rig.wal.rewrite(&mut rig.io, again).is_err(),
+        "one at a time"
+    );
+    let buffer = rig.pool.acquire().unwrap();
+    assert!(matches!(
+        rig.wal.read(&mut rig.io, 2, buffer),
+        Err(Refused::Full(_))
+    ));
+    rig.settle();
+    assert_eq!(rig.rewritten, [2]);
+    let read = rig.read(2).unwrap().unwrap();
+    rig.assert_holds(2, &read);
+}
+
+/// A prepare whose header the log does not hold for its op is a bug in the
+/// caller.
+#[test]
+#[should_panic(expected = "the log holds this prepare's header")]
+fn a_rewrite_of_another_prepare_panics() {
+    let mut sim = sim(4);
+    let disk = disk(&mut sim, 16, Faults::default());
+    let mut rig = Rig::new(sim, disk);
+    rig.append();
+    rig.settle();
+    let (other, _) = prepare(&rig.pool, 1, ROOT ^ 1, body_len(1));
+    let _ = rig.wal.rewrite(&mut rig.io, other);
 }
 
 /// The pipeline is bounded: past `pipeline_depth` appends in flight, or

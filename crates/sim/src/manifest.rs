@@ -61,7 +61,8 @@ pub struct Committed {
     pub parts: Vec<Part>,
 }
 
-/// A shard's grid on a simulated disk, as far as a manifest needs it.
+/// A shard's grid on a simulated disk, as far as a manifest needs it. The
+/// `flush` scenario (`crate::flush`) writes its parts through it too.
 pub struct Store<'a> {
     pub disk: Disk,
     grid: Grid,
@@ -131,7 +132,7 @@ impl<'a> Store<'a> {
 
     /// Submits the write of `block`, of `kind`, to `address`, completing
     /// another first when the grid is full.
-    fn write(
+    pub fn write(
         &mut self,
         address: u64,
         kind: BlockType,
@@ -150,6 +151,14 @@ impl<'a> Store<'a> {
                 }
             }
         }
+    }
+
+    /// Completes every write in flight.
+    pub fn wait(&mut self) -> Result<(), Crashed> {
+        while self.in_flight > 0 {
+            self.complete()?;
+        }
+        Ok(())
     }
 
     fn buffer(&self) -> Message {
@@ -176,9 +185,7 @@ impl<'a> Store<'a> {
             let address = self.set.encode(at, next, content);
             next = self.write(address, BlockType::FreeSet, block)?;
         }
-        while self.in_flight > 0 {
-            self.complete()?;
-        }
+        self.wait()?;
         self.disk.fsync(FSYNC).expect("room");
         self.step()?;
         assert!(matches!(

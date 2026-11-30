@@ -1,0 +1,181 @@
+//! The minimal part a flush writes (document 01 section 3, Flush), until the
+//! part format of T1.3.1 replaces it: the rows of a memtable in key order,
+//! packed into data blocks, and a header block that lists them.
+//!
+//! Content of a data block, after the grid header, little-endian, every
+//! unused byte zero: the row count (`u32`), four zero bytes, then the rows,
+//! each a key length (`u16`), a value length (`u32`), the key and the value.
+//! A row never spans two blocks.
+//!
+//! Content of the header block: the part's row count (`u64`), its data
+//! block count (`u32`), four zero bytes, then the data blocks' references in
+//! key order, each an address (`u64`) and a checksum (`u128`).
+
+use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
+
+use crate::memtable::Memtable;
+
+const CONTENT_SIZE: usize = BLOCK_SIZE - HEADER_SIZE;
+const ROWS: usize = 8;
+/// Bytes of a data block's content that hold rows.
+pub const SPACE: usize = CONTENT_SIZE - ROWS;
+/// Bytes of a row before its key and value.
+pub const ROW: usize = 6;
+const REFERENCES: usize = 16;
+const REFERENCE: usize = 24;
+/// Data blocks a part has at most: as many as its header lists.
+pub const DATA_BLOCKS_MAX: usize = (CONTENT_SIZE - REFERENCES) / REFERENCE;
+
+/// Writes into `content` the rows of `memtable` from `node` on, as many as
+/// fit, and returns the node after the last written (`0` when every row
+/// is written), the rows written and the last row's key.
+pub(crate) fn encode_data<'a>(
+    memtable: &'a Memtable,
+    mut node: usize,
+    content: &mut [u8],
+) -> (usize, u32, &'a [u8]) {
+    assert_eq!(content.len(), CONTENT_SIZE);
+    let (mut at, mut rows, mut last) = (ROWS, 0u32, &[][..]);
+    while let Some((key, value, next)) = memtable.entry(node) {
+        let size = ROW + key.len() + value.len();
+        if at + size > CONTENT_SIZE {
+            break;
+        }
+        let key_len = u16::try_from(key.len()).expect("a key length");
+        let value_len = u32::try_from(value.len()).expect("a value length");
+        content[at..at + 2].copy_from_slice(&key_len.to_le_bytes());
+        content[at + 2..at + ROW].copy_from_slice(&value_len.to_le_bytes());
+        content[at + ROW..at + ROW + key.len()].copy_from_slice(key);
+        content[at + ROW + key.len()..at + size].copy_from_slice(value);
+        (at, rows, last, node) = (at + size, rows + 1, key, next);
+    }
+    assert!(rows > 0, "a row always fits in an empty block");
+    content[..4].copy_from_slice(&rows.to_le_bytes());
+    content[4..ROWS].fill(0);
+    content[at..].fill(0);
+    (node, rows, last)
+}
+
+/// Writes into `content` the header of a part of `rows` rows in `data`.
+pub(crate) fn encode_header(rows: u64, data: &[Reference], content: &mut [u8]) {
+    assert!(content.len() == CONTENT_SIZE && !data.is_empty() && data.len() <= DATA_BLOCKS_MAX);
+    content[..8].copy_from_slice(&rows.to_le_bytes());
+    content[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    content[12..REFERENCES].fill(0);
+    for (i, reference) in data.iter().enumerate() {
+        let at = REFERENCES + REFERENCE * i;
+        content[at..at + 8].copy_from_slice(&reference.address.to_le_bytes());
+        content[at + 8..at + REFERENCE].copy_from_slice(&reference.checksum.to_le_bytes());
+    }
+    content[REFERENCES + REFERENCE * data.len()..].fill(0);
+}
+
+/// The row count and the data blocks of the header block `content`, after
+/// its grid header, as the grid verified it.
+pub fn header(content: &[u8]) -> (u64, impl Iterator<Item = Reference> + '_) {
+    assert_eq!(content.len(), CONTENT_SIZE);
+    let rows = u64::from_le_bytes(content[..8].try_into().expect("8 bytes"));
+    let count = u32::from_le_bytes(content[8..12].try_into().expect("4 bytes")) as usize;
+    assert!(
+        (1..=DATA_BLOCKS_MAX).contains(&count),
+        "{count} data blocks"
+    );
+    let end = REFERENCES + REFERENCE * count;
+    assert!(
+        content[12..REFERENCES]
+            .iter()
+            .chain(&content[end..])
+            .all(|&b| b == 0),
+        "zero outside the references"
+    );
+    let references = content[REFERENCES..end]
+        .chunks(REFERENCE)
+        .map(|r| Reference {
+            address: u64::from_le_bytes(r[..8].try_into().expect("8 bytes")),
+            checksum: u128::from_le_bytes(r[8..].try_into().expect("16 bytes")),
+        });
+    (rows, references)
+}
+
+/// The rows of the data block `content`, after its grid header, as the grid
+/// verified it, in key order.
+pub fn rows(content: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    assert_eq!(content.len(), CONTENT_SIZE);
+    let count = u32::from_le_bytes(content[..4].try_into().expect("4 bytes"));
+    assert!(
+        content[4..ROWS].iter().all(|&b| b == 0),
+        "zero after the count"
+    );
+    let mut at = ROWS;
+    let mut left = count;
+    std::iter::from_fn(move || {
+        if left == 0 {
+            assert!(content[at..].iter().all(|&b| b == 0), "zero after the rows");
+            return None;
+        }
+        left -= 1;
+        let key = usize::from(u16::from_le_bytes(
+            content[at..at + 2].try_into().expect("2"),
+        ));
+        let value = u32::from_le_bytes(content[at + 2..at + ROW].try_into().expect("4")) as usize;
+        let start = at + ROW;
+        at = start + key + value;
+        Some((&content[start..start + key], &content[start + key..at]))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_layout_is_the_one_document_01_gives() {
+        assert_eq!((SPACE, DATA_BLOCKS_MAX), (131_032, 5_459));
+    }
+
+    #[test]
+    fn rows_and_references_round_trip() {
+        let mut memtable = Memtable::new(1_000_000);
+        for i in 0u32..900 {
+            let value = vec![i as u8; (i * 7 % 401) as usize];
+            memtable
+                .insert(&(i * 37 % 1_000).to_be_bytes(), &value)
+                .unwrap();
+        }
+        let expected: Vec<_> = memtable.iter().collect();
+        let (mut content, mut rows, mut node) =
+            (vec![0xaa; CONTENT_SIZE], Vec::new(), memtable.first());
+        let mut blocks = 0;
+        while node != 0 {
+            content.fill(0xaa);
+            let (next, count, last) = encode_data(&memtable, node, &mut content);
+            let decoded: Vec<_> = rows_of(&content);
+            assert_eq!(
+                (decoded.len(), decoded.last().unwrap().0.as_slice()),
+                (count as usize, last)
+            );
+            rows.extend(decoded);
+            (node, blocks) = (next, blocks + 1);
+        }
+        assert!(blocks > 1);
+        let rows: Vec<_> = rows.iter().map(|(k, v)| (&k[..], &v[..])).collect();
+        assert_eq!(rows, expected);
+
+        let data: Vec<_> = (1..=DATA_BLOCKS_MAX as u64)
+            .map(|a| Reference {
+                address: a,
+                checksum: u128::from(a) << 64 | 3,
+            })
+            .collect();
+        content.fill(0xaa);
+        encode_header(900, &data, &mut content);
+        let (count, references) = header(&content);
+        assert_eq!((count, references.collect::<Vec<_>>()), (900, data));
+    }
+
+    fn rows_of(content: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        rows(content)
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+            .collect()
+    }
+}

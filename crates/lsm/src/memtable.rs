@@ -42,6 +42,8 @@ pub struct Memtable {
     arena: Vec<u8>,
     used: usize,
     len: u32,
+    /// Bytes of the live keys and values.
+    rows: u64,
     rng: u64,
 }
 
@@ -57,6 +59,7 @@ impl Memtable {
             arena: vec![0; capacity as usize],
             used: 0,
             len: 0,
+            rows: 0,
             rng: 0,
         };
         memtable.reset();
@@ -69,6 +72,7 @@ impl Memtable {
         self.arena[HEAD + HEIGHT] = MAX_HEIGHT as u8;
         self.used = HEAD_SIZE;
         self.len = 0;
+        self.rows = 0;
         self.rng = SEED;
     }
 
@@ -78,6 +82,8 @@ impl Memtable {
         let found = self.seek_node(key, &mut preds);
         if found != END && self.key(found) == key {
             let at = self.append(&[value]).ok_or(Full)?;
+            self.rows -= self.u32_at(found + 8) as u64;
+            self.rows += value.len() as u64;
             self.set_u32(found + 4, at as u32);
             self.set_u32(found + 8, value.len() as u32);
             return Ok(());
@@ -108,6 +114,7 @@ impl Memtable {
             self.set_u32(pred + NEXT + 4 * level, node as u32);
         }
         self.len += 1;
+        self.rows += (key.len() + value.len()) as u64;
         Ok(())
     }
 
@@ -137,6 +144,21 @@ impl Memtable {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Bytes of the live keys and values, overwritten values left out.
+    pub fn rows_size(&self) -> u64 {
+        self.rows
+    }
+
+    /// The first node, or [`END`] when empty.
+    pub(crate) fn first(&self) -> usize {
+        self.next(HEAD, 0)
+    }
+
+    /// The key and value at `node` and the node after it, or `None` at [`END`].
+    pub(crate) fn entry(&self, node: usize) -> Option<(&[u8], &[u8], usize)> {
+        (node != END).then(|| (self.key(node), self.value(node), self.next(node, 0)))
     }
 
     /// The used part of the arena: the whole state of the memtable apart from
@@ -215,12 +237,9 @@ impl<'a> Iterator for Iter<'a> {
     type Item = (&'a [u8], &'a [u8]);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.node == END {
-            return None;
-        }
-        let item = (self.memtable.key(self.node), self.memtable.value(self.node));
-        self.node = self.memtable.next(self.node, 0);
-        Some(item)
+        let (key, value, next) = self.memtable.entry(self.node)?;
+        self.node = next;
+        Some((key, value))
     }
 }
 
@@ -267,6 +286,16 @@ impl Memtables {
         assert!(self.frozen, "no memtable is being flushed");
         self.immutable.reset();
         self.frozen = false;
+    }
+
+    /// The memtable that takes writes.
+    pub fn mutable(&self) -> &Memtable {
+        &self.mutable
+    }
+
+    /// The memtable being flushed, if any.
+    pub fn frozen(&self) -> Option<&Memtable> {
+        self.frozen.then_some(&self.immutable)
     }
 
     /// The mutable memtable, and the frozen one if a flush is in progress.

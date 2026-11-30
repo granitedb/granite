@@ -79,7 +79,7 @@ pub const RECOVERY: u64 = CONNECT_TIMEOUT + 1_500 * MILLISECOND;
 /// Virtual time a run with network or crash faults runs in all.
 pub const FAULT_DURATION: u64 = FAULT_TIME + RECOVERY + 500 * MILLISECOND;
 /// Requests in a run with network or crash faults, a burst on one tick in
-/// [`FAULT_BURST_EVERY`], so that view changes find prepares in flight.
+/// `FAULT_BURST_EVERY`, so that view changes find prepares in flight.
 pub const FAULT_REQUESTS: u64 = 800;
 const FAULT_BURST_EVERY: u64 = 8;
 /// Nanoseconds per event-loop iteration, by class; 1 ms in all.
@@ -430,7 +430,7 @@ impl Watch {
 }
 
 /// Runs a group of `replicas` replicas of `cluster` and `group` from `seed`
-/// for [`DURATION`] of virtual time, or [`FAULT_DURATION`] with network or
+/// for `DURATION` of virtual time, or [`FAULT_DURATION`] with network or
 /// crash faults, injecting `faults`.
 pub fn run(
     seed: u64,

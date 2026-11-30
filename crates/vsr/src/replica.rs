@@ -78,7 +78,7 @@
 //!   primary with request_start_view.
 //!
 //! The view and log_view of every message a replica sends are durable in
-//! its superblock (an assertion in [`Replica::send`]). Ops the replica drops
+//! its superblock (an assertion in `Replica::send`). Ops the replica drops
 //! from its log, or from the log it installs, are kept for the simulator's
 //! checker; see [`Replica::truncated`].
 //!
@@ -569,7 +569,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
 
     /// The last ops this replica dropped from its log, or from the log it
     /// installed as a new primary, as (op, checksum), oldest first: the
-    /// last [`TRUNCATED_KEPT`] of [`Replica::truncations`].
+    /// last `TRUNCATED_KEPT` of [`Replica::truncations`].
     pub fn truncated(&self) -> &VecDeque<(u64, u128)> {
         &self.truncated
     }

@@ -370,7 +370,7 @@ impl Superblock {
         }
     }
 
-    /// The superblock of a data file that [`format`] has just written: its
+    /// The superblock of a data file that [`format()`] has just written: its
     /// record is [`Record::new`], so it takes updates without an open.
     pub fn formatted(identity: Identity, tag: Tag, buffer: Message) -> Self {
         let mut superblock = Superblock::new(identity, tag, buffer);

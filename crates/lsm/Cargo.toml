@@ -12,4 +12,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+granite-base.workspace = true
 granite-storage.workspace = true
+
+[dev-dependencies]
+granite-io.workspace = true

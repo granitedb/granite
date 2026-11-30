@@ -206,6 +206,25 @@ A shard holds one LSM tree per table, plus one per secondary index, plus interna
 - Levels 1..L: non-overlapping parts, each level 8x the previous (growth factor to benchmark).
 - Tiered-into-levelled compaction: a part from level N is merged with overlapping parts in level N+1.
 
+### Manifest
+
+`granite_lsm::manifest`. For every tree, the parts of each level 0 to 6, each with its key range, timestamp range, size in bytes and the (address, checksum) of its header block. A part is named by (tree, level, header reference). Level 0 may overlap; in levels 1 to 6 an assertion rejects a part whose key range meets another's, touching bounds included. A key lookup returns the parts that may hold the key newest first: level 0 by descending timestamp maximum, then level by level, inspecting every level-0 part and at most one part of each deeper level. A range lookup returns the overlapping parts in the same order, by key within a level. The manifest holds at most a number of parts fixed when it is built, and refuses one more with a typed error. A key bound is at most 528 bytes, the largest primary key between a 64-bit token and a 64-bit timestamp (secondary index keys are not yet bounded).
+
+Persistence is a log of changes in grid blocks of type 1. Changes wait in memory until the checkpoint as differences against it: a part added and removed in one interval leaves nothing. At the checkpoint (section 7, step 1, before the free set is encoded) the manifest reserves its blocks in the free set, all or none, fills them with the changes in the order of (tree, level, header reference), or, on a rewrite, with every live part in lookup order (tree, level, place in the level), and each block references the one written before it; the superblock's manifest reference names the newest, address 0 for an empty log. Recovery reads the log from the newest block to the oldest, the newest entry of each part deciding, and yields the manifest only once the oldest block is read: a block that fails verification is requested from peers by its reference and nothing of the log is applied before it is read.
+
+Compaction of the log: let B be the blocks the live parts take written once. When appending the checkpoint's changes would make the log longer than 2B blocks, the checkpoint writes the live parts instead, as a new log of B blocks, and releases the old log's blocks (free after the checkpoint is durable, so the previous checkpoint's log survives a crash). A block holds at least 117 entries of the largest size, so after every checkpoint the log is at most `2 * ceil(L / 117)` blocks for L live parts, and writing it costs amortised O(1) blocks per change.
+
+Each block's content, after the block header, little-endian, every unused byte zero:
+
+| Offset | Field |
+|---|---|
+| 0 | The block before in the log: address `u64`, checksum `u128`; address 0 on the oldest |
+| 24 | Entries, `u32` |
+| 28 | Zero, 4 bytes |
+| 32 | The entries, each: change `u8` (1 add, 2 remove), level `u8`, tree `u32`, key-min length `u16`, key-max length `u16`, timestamp min, timestamp max, size, header address (`u64` each), header checksum `u128`, then key min and key max |
+
+Like the block header, the layout needs no version bump: no file of format version 2 held a manifest block before it was defined.
+
 ### Deterministic pacing
 
 Compaction is driven by op number, not by time or load. Every committed op grants a fixed quota of compaction work, and flushes happen at fixed op intervals. Checkpoints happen every fixed number of ops. Two replicas that have committed the same ops have performed the same compaction steps and allocated the same blocks. This is what makes the grid byte-identical.
@@ -301,7 +320,7 @@ Time segments (phase 7): a table may declare a time bucket on a timestamp column
 ## 7. Checkpoint
 
 Every fixed number of ops (bounded by WAL size minus the pipeline and one compaction interval):
-1. Flush pending manifest changes and the free set to grid blocks.
+1. Flush pending manifest changes and then the free set to grid blocks (the manifest takes its blocks from the free set before the free set is encoded).
 2. Write the client-session table.
 3. Write the superblock with the new roots and checkpoint op.
 4. Released blocks become reusable.

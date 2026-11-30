@@ -10,6 +10,7 @@ A TLA+ specification of one replication group of [document 02](../../docs/02-rep
 |---|---|
 | [Vsr.tla](Vsr.tla) | The specification, its fault model and its properties |
 | `Vsr3`, `Vsr3Views`, `Vsr5`, `Vsr6` (`.tla` and `.cfg`) | Runs with 3, 5 and 6 replicas; each `.cfg` states its bounds |
+| `Vsr3EarlyDrop` (`.tla` and `.cfg`) | A run with the install as the implementation takes it (see "Install with prepares held" below) |
 | [defects/](defects) | Injected defects, each of which must produce a counterexample |
 
 ## Properties
@@ -47,6 +48,9 @@ A TLA+ specification of one replication group of [document 02](../../docs/02-rep
 | `Vsr5` | 5 (3, 3, 3) | 1 | 0–1 | 0 | 1 | eager | 7,291,514 | 46,733,256 | 31 | 133 s | no violation |
 | `Vsr5Crash` | 5 (3, 3, 3) | 1 | 0–1 | 1 | 0 | eager | 12,425,421 | 83,955,840 | 31 | 257 s | no violation |
 | `Vsr6` | 6 (3, 4, 4) | 1 | 0–1 | 0 | 0 | eager | 27,234,957 | 195,427,887 | 34 | 800 s | no violation |
+| `Vsr3EarlyDrop` | 3 (2, 2, 2) | 1 | 0–3 | 0 | 0 | eager | 22,617,053 | 73,307,632 | 40 | 134 s | no violation (invariants 1 and 2) |
+
+`Vsr3EarlyDrop` was added on 2026-12-01 and run alone, on the same machine. With `AckedIsDurable` added to its invariants it gives a counterexample of 13 states: the new primary of view 2 drops op 1 of view 0, which it acknowledged, to take op 1 of view 1, with its log_view still 0. That shows `TakeSelected` takes effect.
 
 | Defect | Bounds (N, ops, views, crash, corrupt) | Counterexample |
 |---|---|---|
@@ -110,7 +114,7 @@ The functions are in `crates/vsr/src/replica.rs` (`Replica` unless named otherwi
 
 Where the implementation takes the model's steps differently:
 
-- **Install with prepares held.** A new primary installs a log only once it holds every prepare of it: `InstallLog`, the `Repair` steps that bring what it lacks, and the `Truncate` that follows are one step here, taken when repair has brought the prepares or the nacks make a nack quorum for the first op it lacks. Before that it drops its own ops that disagree with the selected log, which the model's `InstallLog` does at once.
+- **Install with prepares held.** A new primary installs a log only once it holds every prepare of it: `InstallLog`, the `Repair` steps that bring what it lacks, and the `Truncate` that follows are one step here, taken when repair has brought the prepares or the nacks make a nack quorum for the first op it lacks. Before that it drops its own ops that disagree with the selected log, which the model's `InstallLog` does at once, and takes the selected log's prepares in op order, all while its log_view is still the old one. A view change that interrupts it then reports that log under the old log_view, so two logs of equal (log_view, op) can differ, and a new primary installs the first of them it hears. The run `Vsr3EarlyDrop` adds this as `TakeSelected`, lets the install take any of the tied logs (`InstallTied`), and checks invariants 1 and 2 with both (Results). It breaks `AckedIsDurable` on purpose, which is stronger than invariant 6 of document 02: the new primary drops a prepare it acknowledged before it installs a later view's log. It also leaves the superblock naming the old log_view's log until the install rewrites it, so the run has no crash; recovery from that state is T2.2.5's.
 - **Nacks.** The model's `Nacks` and `OwnNacks` are answers to the new primary's request after it installed the log. Here each do_view_change carries what decides its sender's nacks (02a, O4), so the primary counts them from the same quorum, together with nack_prepare answers to its request_prepare, which a replica sends only in the view change of that view, its log as it sent its do_view_change. The model's `Merge` marks a header held without its prepare as faulty, which never nacks. Here such a slot nacks when the prepare was never written (TB's dirty but not faulty slot): its sender never acknowledged it, as for an op past the end of its log in the model. Only a slot written but unreadable is faulty: a read finds it (T2.2.4) or recovery does (T2.2.5). The do_view_change carries a bit for it, and such a slot never answers request_prepare, so never nacks.
 - **Headers.** Do_view_change, start_view and the superblock carry the headers of the last 64 ops of a log, not the whole log. A replica whose log cannot be checked against them repairs the headers before them first, back to its last executed op.
 - **Repair** is not atomic here: headers, then each prepare, are asked for and arrive as messages, and a damaged slot is written again by its own WAL write. A prepare is taken only if its checksum is the one the chain names, so each step taken is one the model's `Repair` takes.

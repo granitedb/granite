@@ -1656,7 +1656,10 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             .expect("a quorum is not empty")
             .max(self.commit_max);
         if self.target_key != Some(key) {
-            // One log per (log_view, op): only a later one replaces it.
+            // The first log of the highest (log_view, op): only a higher
+            // one replaces it. An interrupted install can report another
+            // log of equal (log_view, op); either is safe (models/vsr,
+            // Vsr3EarlyDrop).
             self.target.clear();
             self.target.extend_from_slice(&best.headers);
             self.target_key = Some(key);

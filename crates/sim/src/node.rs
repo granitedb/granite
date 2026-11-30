@@ -133,6 +133,13 @@ impl Node {
         }
     }
 
+    /// Injects `faults` from now on.
+    pub fn set_faults(&mut self, faults: Faults) {
+        assert!(faults.crash <= MILLION && faults.pause <= MILLION);
+        assert!(faults.pause == 0 || faults.pause_max > 0);
+        self.faults = faults;
+    }
+
     /// The process crashes now: the disk tears its writes in flight, the
     /// network drops the node's connections and messages in flight, and the
     /// node swallows every call until [`Node::restart`].

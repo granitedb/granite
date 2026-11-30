@@ -2,7 +2,7 @@
 //! are the `replica` scenario of the seed runner.
 
 use granite_io::message_pool::MessagePool;
-use granite_sim::replica::{Faults, POOL, REQUESTS, ids, run, violation};
+use granite_sim::replica::{FAULT_REQUESTS, Faults, POOL, REQUESTS, ids, run, violation};
 use granite_sim::runner::Log;
 
 /// Timeout firing times are a function of the seed and of (group,
@@ -151,6 +151,7 @@ fn a_few_seeds_of_every_configuration_hold() {
 
 /// Under message faults the primary still executes every request: it sends
 /// each prepare again on its heartbeat until a replication quorum holds it.
+/// These seeds have no view change, so replica 0 stays the primary.
 #[test]
 fn lost_prepares_are_sent_again() {
     let pool = MessagePool::new(POOL);
@@ -159,6 +160,11 @@ fn lost_prepares_are_sent_again() {
         let faults = Faults::MESSAGES;
         let outcome = run(seed, 3, cluster, group, faults, &pool, &mut Log::new(0));
         assert_eq!(violation(&outcome, faults), None);
-        assert_eq!(outcome.executed[0].len() as u64, REQUESTS, "seed {seed}");
+        assert_eq!(outcome.requests, FAULT_REQUESTS);
+        assert_eq!(
+            outcome.executed[0].len() as u64,
+            FAULT_REQUESTS,
+            "seed {seed}"
+        );
     }
 }

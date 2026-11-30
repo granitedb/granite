@@ -236,6 +236,14 @@ impl Fabric {
         })))
     }
 
+    /// Injects `faults` from now on, and heals any partition. Faults stop,
+    /// for a run to check that the system recovers.
+    pub fn set_faults(&self, faults: Faults) {
+        let mut state = self.0.borrow_mut();
+        state.faults = faults;
+        state.blocked.clear();
+    }
+
     /// Draws the partition faults: heals the partition, or starts one. The
     /// driver calls it on its own schedule, for example on every tick.
     pub fn tick(&self) {

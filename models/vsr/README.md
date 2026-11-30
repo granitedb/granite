@@ -87,26 +87,33 @@ With log_view made durable alone, as document 02 said, a committed op is lost. O
 
 ## Actions and the functions that implement them
 
-The replica does not exist yet; the names are the planned ones in `crates/vsr`. The task that writes or changes a function updates its row.
+The functions are in `crates/vsr/src/replica.rs` (`Replica` unless named otherwise). The task that writes or changes a function updates its row.
 
 | Action | Document 02 | Function | Task | Status |
 |---|---|---|---|---|
-| `ClientRequest` | 3, steps 1 and 2 | `Replica::on_request` | T2.2.2 | planned |
-| `ReceivePrepare` | 3, step 3 | `Replica::on_prepare` | T2.2.2 | planned |
-| `WriteDurable` | 3, steps 2 and 3 | `Replica::on_write_prepare` (WAL write completion) | T2.2.2 | planned |
-| `Ack` | 3, step 3 | `Replica::send_prepare_ok` | T2.2.2 | planned |
-| `Commit` | 3, step 4 | `Replica::on_prepare_ok`, `Replica::commit_pipeline` | T2.2.2 | planned |
-| `Vote` | 4, step 1 | `Replica::on_suspect_timeout`, `Replica::send_start_view_change` | T2.2.3 | planned |
-| `JoinView` | 4, step 2 | `Replica::on_start_view_change`, `Replica::on_do_view_change` (a higher view), `Replica::transition_to_view_change` | T2.2.3 | planned |
-| `InstallLog` | 4, step 3 | `Replica::on_do_view_change` (the new primary, on a quorum) | T2.2.3 | planned |
-| `Nack` | 2 (nack_prepare), 4, step 4 | `Replica::send_nack_prepare` | T2.2.3, T2.2.4 | planned |
-| `Truncate` | 4, step 4 | `Replica::on_nack_prepare` | T2.2.3 | planned |
-| `StartView` | 4, step 5 | `Replica::send_start_view` | T2.2.3 | planned |
-| `ResendStartView` | 2 (request_start_view) | `Replica::on_request_start_view` | T2.2.3 | planned |
-| `ReceiveStartView` | 4, step 5; 5 (recovering_head) | `Replica::on_start_view` | T2.2.3, T2.2.5 | planned |
+| `ClientRequest` | 3, steps 1 and 2 | `Replica::request` and `Replica::queue` (the request), `Replica::prepare` (the next op, its parent and timestamp, the WAL write and the sends) | T2.2.2 | implemented |
+| `ReceivePrepare` | 3, step 3; 4, step 5 | `Replica::on_prepare`: the next op on the chain, from the primary of the view or named by the headers installed with the view | T2.2.2, T2.2.3 | implemented |
+| `WriteDurable` | 3, steps 2 and 3 | `Replica::append`, `Replica::on_durable` (the WAL's `Appended` event) | T2.2.2 | implemented |
+| `Ack` | 3, step 3 | `Replica::acknowledge`, from `Replica::on_durable`, `Replica::on_prepare` (a resend) and `Replica::start` | T2.2.2, T2.2.3 | implemented |
+| `Commit` | 3, step 4 | `Replica::on_prepare_ok`, `Replica::commit`, `Replica::execute` | T2.2.2 | implemented |
+| `Vote` | 4, step 1 | `Replica::on_suspicion` (suspicion, or a view change that stalled), `Replica::vote`, `Replica::on_start_view_change` (a voter follows a later vote) | T2.2.3 | implemented |
+| `JoinView` | 4, step 2 | `Replica::join_on_votes` and `Replica::join`; a later view's do_view_change, start_view, or vote two views ahead (`Replica::on_do_view_change`, `Replica::on_start_view`, `Replica::on_start_view_change`); `Replica::persist` and `Replica::advance` (the view durable first), `Replica::send_do_view_change` | T2.2.3 | implemented |
+| `InstallLog` | 4, step 3 | `Replica::install`, `Replica::agree`, `Replica::persist` | T2.2.3 | implemented |
+| `Nack` | 2 (nack_prepare), 4, step 4 | `Dvc::nacks`: the nacks are read from do_view_change (02a, O4); nack_prepare is left to repair | T2.2.3, T2.2.4 | implemented for the view change |
+| `Truncate` | 4, step 4 | `Replica::install` (the nack quorum), `Replica::truncate`, `Wal::truncate` in `crates/storage/src/wal.rs` | T2.2.3 | implemented |
+| `StartView` | 4, step 5 | `Replica::start`, `Replica::send_start_view` | T2.2.3 | implemented |
+| `ResendStartView` | 2 (request_start_view) | `Replica::behind` (request_start_view on a prepare or commit of a later view), the request_start_view arm of `Replica::dispatch` | T2.2.3 | implemented |
+| `ReceiveStartView` | 4, step 5; 5 (recovering_head) | `Replica::on_start_view`, `Replica::adopt`, `Replica::start` | T2.2.3, T2.2.5 | implemented, recovering_head with T2.2.5 |
 | `Repair` | 5 (WAL repair) | `Replica::on_request_prepare`, `Replica::on_repair_prepare` | T2.2.4 | planned |
 | `Crash` | 5 (recovery) | `Replica::open` (WAL classification, status on restart); the crash itself is a simulator fault | T2.2.5 | planned |
 | `Corrupt` | 5; document 06 section 1 (storage faults) | a simulator storage fault; detected by WAL slot classification in `Journal` | T2.2.4, T2.2.5 | planned |
+
+Where the implementation takes the model's steps differently:
+
+- **Install with prepares held.** Until repair exists (T2.2.4), a new primary installs only a log whose prepares it holds. `InstallLog` and the `Truncate` steps that follow it in the model are then one step, with the nacks of the do_view_change quorum. A new primary that would need a prepare it lacks waits, and its view change times out into the next view.
+- **Nacks.** The model's `Nacks` and `OwnNacks` are answers to the new primary's request after it installed the log. Here each do_view_change carries what decides its sender's nacks (02a, O4), so the primary counts them from the same quorum. The model's `Merge` marks a header held without its prepare as faulty, which never nacks. Here such a slot nacks when the prepare was never written (TB's dirty but not faulty slot): its sender never acknowledged it, as for an op past the end of its log in the model. Only a slot written but unreadable is faulty. The do_view_change carries a bit for it, and stays zero until repair and recovery read the WAL.
+- **Headers.** Do_view_change, start_view and the superblock carry the headers of the last 64 ops of a log, not the whole log. A replica whose log cannot be checked against them waits for repair.
+- **JoinView triggers.** A vote for a view two past a replica's own makes it join the view before. That is `JoinView` on "a do_view_change of the view exists": a replica of that view sends one once its view is durable. Votes follow a later vote, and hearing the primary drops the votes heard. These are liveness rules the model does not check.
 
 ## Injected defects
 

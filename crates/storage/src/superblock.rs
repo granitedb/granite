@@ -370,6 +370,14 @@ impl Superblock {
         }
     }
 
+    /// The superblock of a data file that [`format`] has just written: its
+    /// record is [`Record::new`], so it takes updates without an open.
+    pub fn formatted(identity: Identity, tag: Tag, buffer: Message) -> Self {
+        let mut superblock = Superblock::new(identity, tag, buffer);
+        superblock.record = Some(Record::new(identity));
+        superblock
+    }
+
     /// The record on disk, once an open has finished.
     pub fn record(&self) -> Option<&Record> {
         self.record.as_ref()

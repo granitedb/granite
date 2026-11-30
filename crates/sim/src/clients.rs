@@ -5,14 +5,14 @@
 //! A group of replicas runs as in crate::replica, each on its own simulated
 //! node, but executes model operations: each replica's state machine holds
 //! its own [`Model`] and applies, in op order, the operation each committed
-//! request names. A client node opens one connection per client to
-//! replica 0, the primary of view 0. The clients do not follow a view
-//! change: while another replica is primary, replica 0 ignores their
-//! requests, so their calls get no reply. Each client has one call in
-//! flight: it draws an operation from a [`Workload`], records the
-//! invocation, sends a request, and records the reply's outcome, with the
-//! reply's op number as the hint. A call with no reply within [`TIMEOUT`]
-//! is given up and stays open; the client goes on with a new call.
+//! request names. A client node opens one connection per client, to
+//! replica 0 at first. Each client has one call in flight: it draws an
+//! operation from a [`Workload`], records the invocation, sends a request
+//! once, and records the reply's outcome, with the reply's op number as the
+//! hint. A call with no reply within [`TIMEOUT`] is given up and stays
+//! open. The client then closes its connection and goes on with a new call
+//! to the next replica, so that it finds the primary after a view change: a
+//! backup ignores requests.
 //!
 //! Scaffolding, so that no codec of operations and outcomes is needed: a
 //! request's body is the call's id, which the state machines look up in a
@@ -21,8 +21,12 @@
 //! there. The store also notes the op each call was first executed at, the
 //! hint of a call left open.
 //!
-//! Faults: message drop, delay and reordering, and crashes. A crashed
-//! replica stays down. Duplicated messages are left out: with no client
+//! Faults: message drop, delay and reordering, crashes, and network faults
+//! with crashes, for [`FAULT_TIME`] as in crate::replica, after which the
+//! run goes on with none until [`FAULT_DURATION`]; its calls are spread
+//! over the whole run, so that calls after a view change read what calls
+//! before it wrote. A crashed replica stays down. Duplicated messages are
+//! left out: with no client
 //! sessions yet (T2.2.9) the group executes a duplicated request twice, and
 //! the checker would rightly fail it (invariant 4). [`RETRY`] is the
 //! injected bug that shows it: its clients send a request again when its
@@ -51,18 +55,22 @@ use crate::model::{Engine, Model, Op, Outcome};
 use crate::network::{self, Fabric, Latency, Nic};
 use crate::node;
 use crate::replica::{
-    self, BUDGETS, COMPLETIONS, DISK_CAPACITY, DURATION, Faults, MILLISECOND, NIC_CAPACITY, TICK,
-    zones,
+    self, BUDGETS, COMPLETIONS, DISK_CAPACITY, DURATION, FAULT_DURATION, FAULT_TIME, Faults,
+    MILLISECOND, NIC_CAPACITY, TICK, zones,
 };
 use crate::runner::{Event as LogEvent, Failure, Log, Scenario};
 use crate::storage::{self, Disk, Group};
 use crate::{Node, Scheduler};
 
 const HEADER: usize = size_of::<Header>();
-/// Clients, each with one connection to replica 0 and one call in flight.
+/// Clients, each with one connection and one call in flight.
 pub const CLIENTS: u32 = 4;
-/// Calls the clients invoke in a run.
+/// Calls the clients invoke in a run with no fault.
 pub const CALLS: u64 = 200;
+/// Calls in a run with faults, an idle client invoking one on a tick in
+/// `FAULT_INVOKE_EVERY`, which spreads them over about 4 s.
+pub const FAULT_CALLS: u64 = 400;
+const FAULT_INVOKE_EVERY: u64 = 40;
 /// How long a client waits for a reply before it gives the call up.
 pub const TIMEOUT: u64 = 20 * MILLISECOND;
 /// The group's buffers, and each client's receive and send.
@@ -144,6 +152,8 @@ struct Client {
     /// The call in flight, its request number, and when it is given up.
     call: Option<(CallId, u32, u64)>,
     request: u32,
+    /// The replica it sends to.
+    target: u64,
 }
 
 /// The clients and their node's network endpoint.
@@ -155,6 +165,10 @@ struct Clients {
     random: SplitMix64,
     cluster: u128,
     group: u32,
+    replicas: u64,
+    /// Calls to invoke, and the chance an idle client invokes one on a tick.
+    calls: u64,
+    invoke_every: u64,
     /// The injected bug: send a late call's request again.
     retry: bool,
 }
@@ -168,17 +182,18 @@ impl Clients {
                 Completion::Connected { result, .. } => {
                     self.clients[i].connecting = false;
                     self.clients[i].connection = result.ok();
+                    if result.is_err() {
+                        self.give_up(i);
+                    }
                 }
                 Completion::Received { buffer, result, .. } => {
                     let client = &mut self.clients[i];
                     client.posted = false;
-                    let Some(connection) = client.connection else {
-                        continue;
-                    };
+                    if client.connection.is_none() {
+                        continue; // Closed by `give_up`.
+                    }
                     let Ok(len) = result else {
-                        self.nic.close(connection);
-                        client.connection = None;
-                        client.call = None; // Given up: it stays open.
+                        self.give_up(i);
                         continue;
                     };
                     let bytes = &buffer.bytes()[..len as usize];
@@ -202,6 +217,17 @@ impl Clients {
         }
     }
 
+    /// Client `i` gives up its call, which stays open, closes its
+    /// connection, and turns to the next replica.
+    fn give_up(&mut self, i: usize) {
+        let client = &mut self.clients[i];
+        client.call = None;
+        if let Some(connection) = client.connection.take() {
+            self.nic.close(connection);
+        }
+        client.target = (client.target + 1) % self.replicas;
+    }
+
     fn post(&mut self, i: usize, buffer: granite_io::message_pool::Message) {
         let client = &mut self.clients[i];
         let Some(connection) = client.connection else {
@@ -216,9 +242,10 @@ impl Clients {
     fn tick(&mut self, now: u64, store: &mut Store, pool: &MessagePool, log: &mut Log) {
         for i in 0..self.clients.len() {
             let client = &mut self.clients[i];
-            if client.connection.is_none() && !client.connecting {
+            // A receive posted on a closed connection completes first.
+            if client.connection.is_none() && !client.connecting && !client.posted {
                 let tag = T_CONNECT << 48 | i as u64;
-                client.connecting = self.nic.connect(tag, Peer(0)).is_ok();
+                client.connecting = self.nic.connect(tag, Peer(client.target)).is_ok();
             }
             if client.connection.is_some()
                 && !client.posted
@@ -237,12 +264,12 @@ impl Clients {
                         log.push(now, LogEvent::Note("retry", u64::from(id)));
                         self.send(i, connection, id, request, pool);
                     } else {
-                        client.call = None; // Given up: it stays open.
+                        self.give_up(i);
                     }
                 }
                 Some(_) => {}
-                None if (self.history.calls().len() as u64) < CALLS
-                    && self.random.next_u64().is_multiple_of(2) =>
+                None if (self.history.calls().len() as u64) < self.calls
+                    && self.random.next_u64().is_multiple_of(self.invoke_every) =>
                 {
                     let op = self.workload.next_op();
                     let id = self.history.invoke(i as u32, now, op.clone());
@@ -300,8 +327,9 @@ enum Event {
 }
 
 /// Runs a group of `replicas` replicas and [`CLIENTS`] clients from `seed`
-/// for `DURATION` of virtual time, injecting `faults`; with `retry`, the
-/// clients send late requests again. Returns the clients' history.
+/// for `DURATION` of virtual time, or with faults for [`FAULT_DURATION`],
+/// injecting `faults` until [`FAULT_TIME`]; with `retry`, the clients send
+/// late requests again. Returns the clients' history.
 pub fn run(
     seed: u64,
     replicas: u8,
@@ -312,7 +340,14 @@ pub fn run(
 ) -> History {
     let (cluster, group) = replica::ids(seed);
     let n = usize::from(replicas);
-    let mut sim = Scheduler::new(seed, 64);
+    let active = faults.active();
+    let (duration, calls, invoke_every) = match active {
+        true => (FAULT_DURATION, FAULT_CALLS, FAULT_INVOKE_EVERY),
+        false => (DURATION, CALLS, 2),
+    };
+    let partitions = faults.network.symmetric_partition | faults.network.asymmetric_partition != 0;
+    // Room for the wake-ups an earlier one superseded, still queued.
+    let mut sim = Scheduler::new(seed, 1_000);
     let storage = Group::new(n, n / 2 + 1, zones());
     let fabric = Fabric::new(faults.network, Latency::DATA_CENTER, 64, &mut sim);
     let process = node::Faults {
@@ -341,6 +376,9 @@ pub fn run(
         random: SplitMix64(seed ^ 0x434c_4945_4e54),
         cluster,
         group,
+        replicas: u64::from(replicas),
+        calls,
+        invoke_every,
         retry,
     };
     let store = Rc::new(RefCell::new(Store::default()));
@@ -375,8 +413,9 @@ pub fn run(
             .chain(clients.nic.ready_at())
             .min()
     };
+    let mut quiet = !active;
     sim.schedule(TICK, Event::Tick).expect("room");
-    while sim.now() < DURATION {
+    while sim.now() < duration {
         let now = sim.now();
         let mut first = true;
         while first || ready(&nodes, &clients).is_some_and(|at| at <= now) {
@@ -406,6 +445,17 @@ pub fn run(
         match sim.step().expect("the tick is always scheduled") {
             Event::Tick => {
                 sim.schedule(sim.now() + TICK, Event::Tick).expect("room");
+                if !quiet && sim.now() >= FAULT_TIME {
+                    quiet = true;
+                    fabric.set_faults(network::Faults::default());
+                    for node in &mut nodes {
+                        node.set_faults(node::Faults::default());
+                    }
+                    log.push(sim.now(), LogEvent::Note("quiet", 0));
+                }
+                if partitions && !quiet {
+                    fabric.tick();
+                }
                 clients.tick(sim.now(), &mut store.borrow_mut(), pool, log);
             }
             Event::Wake => {
@@ -438,12 +488,24 @@ pub const MESSAGES: Faults = Faults {
     ..replica::Faults::MESSAGES
 };
 
+/// Message faults, connection resets, partitions and crashes, with no
+/// duplicates: view changes.
+pub const NETWORK_CRASHES: Faults = Faults {
+    network: network::Faults {
+        duplicate: 0,
+        ..replica::Faults::NETWORK_CRASHES.network
+    },
+    ..replica::Faults::NETWORK_CRASHES
+};
+
 /// The runs of a seed.
-pub const RUNS: [(u8, Faults, &str); 4] = [
+pub const RUNS: [(u8, Faults, &str); 6] = [
     (3, Faults::NONE, "no faults"),
     (3, MESSAGES, "message faults"),
     (5, MESSAGES, "message faults"),
     (3, Faults::CRASHES, "crashes"),
+    (3, NETWORK_CRASHES, "network faults and crashes"),
+    (5, NETWORK_CRASHES, "network faults and crashes"),
 ];
 
 const CHECKER: &str = "linearizability";
@@ -456,7 +518,7 @@ pub fn violation(history: &History, faults: Faults) -> Option<String> {
     }
     // With no fault every call completes, so the history is not vacuous.
     let replied = calls.iter().filter(|c| c.reply.is_some()).count() as u64;
-    (faults.network.drop == 0 && faults.crash == 0 && replied != CALLS)
+    (!faults.active() && replied != CALLS)
         .then(|| format!("{replied} of {CALLS} calls replied with no fault"))
 }
 
@@ -477,8 +539,9 @@ fn seed_run(seed: u64, log: &mut Log, pool: &MessagePool, retry: bool) -> Result
 fn swarm(seed: u64) -> String {
     let (cluster, group) = replica::ids(seed);
     format!(
-        "cluster {cluster:#x}, group {group}; {CLIENTS} clients, {CALLS} calls; 3 replicas with \
-         no faults, 3 and 5 with message faults, 3 with crashes"
+        "cluster {cluster:#x}, group {group}; {CLIENTS} clients, {CALLS} calls or {FAULT_CALLS} \
+         with faults; 3 replicas with no faults, 3 and 5 with message faults, 3 with crashes, 3 \
+         and 5 with network faults and crashes"
     )
 }
 

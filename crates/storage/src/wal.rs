@@ -256,6 +256,40 @@ impl Wal {
         Ok(())
     }
 
+    /// Drops every op after `head`, whose header checksum is `head_checksum`,
+    /// so that the next append is op `head + 1`: a view change truncating
+    /// the log (document 02 section 4). No append may be in flight. The
+    /// header ring on disk keeps the dropped headers until their sectors
+    /// are next written; the superblock's headers name the log that holds.
+    pub fn truncate(&mut self, head: u64, head_checksum: u128) {
+        assert!(self.oldest > self.head, "no append is in flight");
+        assert!(head <= self.head);
+        for op in head + 1..=self.head {
+            let slot = op % SLOTS;
+            if self.header(slot).is_some_and(|h| h.op.get() == op) {
+                self.ring[entry(slot)].fill(0);
+            }
+        }
+        self.head = head;
+        self.head_checksum = head_checksum;
+        self.oldest = head + 1;
+        self.ringed = head;
+    }
+
+    /// The header of op `op`, once it is appended, while its slot holds it:
+    /// the header ring's once its append is done, the append's before.
+    pub fn header_of(&self, op: u64) -> Option<&Header> {
+        let slot = op % SLOTS;
+        let table = if self.steps[slot as usize] == Step::Idle {
+            &self.ring
+        } else {
+            &self.pending
+        };
+        Header::decode(&table[entry(slot)])
+            .ok()
+            .filter(|h| h.op.get() == op)
+    }
+
     /// Reads op `op` into `buffer`, which must not be shared. Its completion
     /// is [`Event::Read`].
     pub fn read<S: Storage>(

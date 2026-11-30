@@ -603,6 +603,34 @@ fn an_overwritten_op_is_not_present_across_three_wraps() {
     assert!(not_present > 3 * SLOTS);
 }
 
+/// A truncation drops the ops after its head: their headers are gone and a
+/// read finds them not present, the kept ops still read back, and the next
+/// append follows the head with another prepare in the dropped op's slot.
+#[test]
+fn a_truncated_log_drops_its_later_ops_and_appends_after_its_head() {
+    let mut sim = sim(11);
+    let disk = disk(&mut sim, 8, Faults::default());
+    let mut rig = Rig::new(sim, disk);
+    for _ in 0..5 {
+        rig.append();
+    }
+    rig.settle();
+    let kept = rig.checksums[2];
+    rig.wal.truncate(2, kept);
+    assert!((3..=5).all(|op| rig.wal.header_of(op).is_none() && rig.read(op).is_err()));
+    assert_eq!(rig.wal.header_of(2).map(|h| h.checksum.get()), Some(kept));
+    let buffer = rig.read(2).unwrap().expect("a clean read");
+    rig.assert_holds(2, &buffer);
+    // Another op 3, with a body of another length, on the kept head.
+    let (message, other) = prepare(&rig.pool, 3, kept, body_len(3) + 1);
+    assert_ne!(other, rig.checksums[3]);
+    rig.wal.append(&mut rig.io, message).expect("room");
+    rig.appended.truncate(3);
+    rig.appended.push(false);
+    rig.settle();
+    assert_eq!(rig.wal.header_of(3).map(|h| h.checksum.get()), Some(other));
+}
+
 /// A damaged header, a damaged body, another prepare in the slot and a
 /// failed read each give their typed error and no bytes.
 #[test]

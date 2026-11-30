@@ -1,6 +1,9 @@
 //! Deterministic simulator, fault injection, checkers and reference model.
 
+pub mod clients;
 pub mod counter;
+pub mod history;
+pub mod linearizability;
 pub mod model;
 pub mod network;
 pub mod node;

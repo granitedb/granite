@@ -139,6 +139,21 @@ struct ModelTable {
 }
 
 impl Model {
+    /// Undoes `op`, applied last at `ts` and having stored rows: removes the
+    /// rows it stored. The linearizability checker backtracks with it.
+    pub fn undo(&mut self, ts: u64, op: &Op) {
+        let Op::Insert { table, rows } = op else {
+            panic!("only an insert stores rows");
+        };
+        let t = self.table(*table).expect("it stored rows");
+        for row in rows {
+            let key = t.key_of(row);
+            if t.rows.get(&key).is_some_and(|r| r.ts == ts) {
+                t.rows.remove(&key);
+            }
+        }
+    }
+
     /// Empty tables of a valid catalog.
     pub fn new(catalog: &Catalog) -> Self {
         assert_eq!(

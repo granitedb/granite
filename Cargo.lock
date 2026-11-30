@@ -149,6 +149,7 @@ dependencies = [
  "granite-types",
  "granite-vsr",
  "granite-xshard",
+ "zerocopy",
 ]
 
 [[package]]

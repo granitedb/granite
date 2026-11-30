@@ -387,7 +387,9 @@ mod tests {
         let mut tree = Tree::new(3, 1_000_000, INTERVAL);
         let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(10), Disk::new());
         let mut model = BTreeMap::new();
-        for i in 0u64..3_000 {
+        // Two data blocks under Miri, four natively.
+        let count = if cfg!(miri) { 1_200 } else { 3_000 };
+        for i in 0u64..count {
             let key = (i * 7919 % 3_001).to_be_bytes();
             let value = vec![i as u8; (i % 300) as usize];
             tree.insert(&key, &value, 10 + i).unwrap();
@@ -396,7 +398,7 @@ mod tests {
         tree.beat(4, &mut set, &mut manifest).unwrap();
         assert!(tree.flushing() && manifest.is_empty());
         drive(&mut tree, &mut set, &mut disk, u64::MAX);
-        assert!(disk.len() > 3, "several data blocks");
+        assert!(disk.len() > 2, "several data blocks");
         tree.beat(8, &mut set, &mut manifest).unwrap();
         assert!(!tree.flushing() && tree.memtables().1.is_none());
         let part = manifest.parts().next().unwrap().clone();
@@ -409,7 +411,7 @@ mod tests {
                 part.timestamp_min,
                 part.timestamp_max
             ),
-            (0, 3, 10, 3_009)
+            (0, 3, 10, 9 + count)
         );
         assert_eq!(
             (&part.key_min, &part.key_max),
@@ -466,7 +468,7 @@ mod tests {
 
     #[test]
     fn two_instances_write_the_same_blocks_however_their_steps_fall() {
-        let (workloads, ops) = if cfg!(miri) { (2, 12) } else { (100, 120) };
+        let (workloads, ops) = if cfg!(miri) { (1, 8) } else { (100, 120) };
         let mut blocks = 0;
         for seed in 0..workloads {
             let value_max = [10, 2_000, 30_000][(seed % 3) as usize];

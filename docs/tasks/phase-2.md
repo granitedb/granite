@@ -255,6 +255,7 @@ Design reference for the whole phase: `docs/02-replication.md`. "Invariant N" be
 - [ ] An evicted client that retries is told to re-register and its old request is never executed a second time (test).
 - [ ] A reply of 4 KiB is stored inline and one of 4 KiB plus one byte in a block; both are returned intact (tests).
 - [ ] Removing the duplicate check, as a deliberate defect, violates invariant 4 within 1,000 seeds (injected bug).
+- [ ] No false alarm from the linearizability checker over seed gate 100,000 on the correct implementation with all faults (from T2.3.2).
 
 ## T2.2.12 Request coalescing: multi-frame prepares across clients and operations
 
@@ -301,6 +302,7 @@ Design reference for the whole phase: `docs/02-replication.md`. "Invariant N" be
 - [ ] A read performs zero WAL writes (counter).
 - [ ] When idle, added read latency is at most one heartbeat interval plus one round trip; under load it is under one round trip (simulator measurement; then confirmed on real hardware in a report).
 - [ ] The technique is in the model of T2.1.2 or in an extension of it, with the property that a deposed primary cannot answer.
+- [ ] The linearizability checker detects a stale read from a deposed primary and a read that sees an uncommitted write, each within 10,000 seeds (two injected bugs) (from T2.3.2).
 
 ## T2.2.14 Quorum-gated suspicion and failover timing
 
@@ -399,13 +401,12 @@ Design reference for the whole phase: `docs/02-replication.md`. "Invariant N" be
 - Use of the commit timestamp or op number as a hint to keep the search fast, with the result still verified independently.
 - A minimised history printed on failure.
 
-**Not in this card.** Cross-shard serializability (T5.4.1).
+**Not in this card.** Cross-shard serializability (T5.4.1). Detecting a stale read from a deposed primary or a read that sees an uncommitted write needs the read path (moved to T2.2.13). The seed gate with all faults needs client sessions, without which a duplicated request is executed twice (moved to T2.2.9).
 
-**Depends on.** T1.5.3, T2.2.2.
+**Depends on.** T1.5.3, T2.2.2, T2.2.3.
 
 **Gates.**
-- [ ] Each of these deliberate defects is detected within 10,000 seeds: a stale read from a deposed primary, a lost acknowledged write after a view change, a write executed twice, a read that sees an uncommitted write (four injected bugs).
-- [ ] No false alarm over seed gate 100,000 on the correct implementation with all faults.
+- [ ] Each of these deliberate defects is detected within 10,000 seeds: a lost acknowledged write after a view change, a write executed twice (two injected bugs).
 - [ ] Calls with no reply are treated as possibly executed, and a test covers both outcomes.
 - [ ] A history of 100,000 operations from 100 clients is checked in under 60 seconds.
 - [ ] On failure the output contains the seed, a minimised history and the first operation that cannot be placed.

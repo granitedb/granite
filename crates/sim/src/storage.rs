@@ -319,6 +319,8 @@ pub struct Disk {
     in_flight: Vec<Op>,
     log: Vec<Fault>,
     faults: Faults,
+    /// The zones whose reads and writes suffer faults, by zone.
+    faulty_zones: [bool; 4],
     random: SplitMix64,
     clock: Clock,
 }
@@ -357,8 +359,38 @@ impl Disk {
             in_flight: Vec::with_capacity(capacity),
             log: Vec::with_capacity(capacity),
             faults,
+            faulty_zones: [true; 4],
             random: SplitMix64(sim.next_u64()),
             clock: sim.clock(),
+        }
+    }
+
+    /// Injects read and write faults only in `zones`; the default is every
+    /// zone. Torn writes and latency stay in every zone.
+    pub fn limit_faults(&mut self, zones: &[Zone]) {
+        self.faulty_zones = [false; 4];
+        for &zone in zones {
+            self.faulty_zones[zone as usize] = true;
+        }
+    }
+
+    /// Injects `faults` from now on, as [`Disk::new`] checks them.
+    pub fn set_faults(&mut self, faults: Faults) {
+        let writes = [faults.bit_flip, faults.misdirected_write, faults.lost_write];
+        let reads = [faults.misdirected_read, faults.read_error];
+        assert!(writes.iter().map(|&c| u64::from(c)).sum::<u64>() <= u64::from(MILLION));
+        assert!(reads.iter().map(|&c| u64::from(c)).sum::<u64>() <= u64::from(MILLION));
+        assert!(faults.latency <= MILLION && (faults.latency == 0 || faults.latency_max > 0));
+        self.faults = faults;
+    }
+
+    /// A draw for a read or write fault on `zone`: [`MILLION`], which no
+    /// chance reaches, outside the zones that suffer faults.
+    fn roll_on(&mut self, zone: Zone) -> u64 {
+        if self.faulty_zones[zone as usize] {
+            self.roll()
+        } else {
+            u64::from(MILLION)
         }
     }
 
@@ -542,7 +574,7 @@ impl Disk {
         let bytes = &access.buffer.bytes()[..len as usize];
         let size = u64::from(len);
         let f = self.faults;
-        let roll = self.roll();
+        let roll = self.roll_on(zone);
         let lost = u64::from(f.lost_write);
         let misdirected = lost + u64::from(f.misdirected_write);
         let flipped = misdirected + u64::from(f.bit_flip);
@@ -567,7 +599,8 @@ impl Disk {
         if misdirected <= roll && roll < flipped {
             let bit = self.random.next_u64() % (size * 8);
             let byte = offset + bit / 8;
-            if self.allows(zone, byte, 1) {
+            // The whole sector is marked, so the whole sector must be allowed.
+            if self.allows(zone, byte / SECTOR * SECTOR, SECTOR) {
                 self.zones[zone as usize].flip(byte, 1 << (bit % 8));
                 self.mark(zone, byte / SECTOR * SECTOR, SECTOR, true);
                 self.record(FaultKind::BitFlip { bit }, Some(access));
@@ -577,7 +610,7 @@ impl Disk {
 
     fn deliver_read(&mut self, access: &mut Access) -> Result<(), StorageError> {
         let f = self.faults;
-        let roll = self.roll();
+        let roll = self.roll_on(access.zone);
         let misdirected = u64::from(f.misdirected_read);
         let mut from = access.offset;
         if roll < misdirected {

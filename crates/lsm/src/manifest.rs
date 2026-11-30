@@ -1,0 +1,786 @@
+//! The manifest (document 01 section 3, Manifest): which parts exist in which
+//! level of which tree, kept in memory and persisted as a log of changes in
+//! grid blocks of type `Manifest`.
+//!
+//! Level 0 may hold overlapping parts; in levels 1 and deeper an assertion
+//! rejects any part whose key range meets another's. A lookup visits level 0
+//! newest first, by descending timestamp maximum, then one level after the
+//! other, and in a level deeper than 0 inspects at most the one part whose
+//! range may hold the key.
+//!
+//! The log does no I/O. Changes since the last checkpoint wait in memory as
+//! set differences: a part added and removed in one interval leaves nothing.
+//! [`Manifest::checkpoint`] takes blocks from the free set for them and
+//! [`Manifest::encode`] fills each; every block references the one before it,
+//! and the superblock keeps the newest. When the log would hold more than
+//! twice the blocks its live parts take when written once, the checkpoint
+//! writes the live parts instead and releases the old log, so the log stays
+//! under `2 * ceil(parts / ENTRIES_MIN)` blocks. [`Loader`] reads the log back
+//! from the newest block; it yields a manifest only after the oldest, so a
+//! block that fails its read leaves nothing applied.
+//!
+//! Everything is kept in ordered maps and encoded in their order, with every
+//! unused byte zero, so two instances given the same changes write the same
+//! blocks.
+
+use std::collections::BTreeMap;
+use std::ops::Bound::{Excluded, Included, Unbounded};
+
+use granite_base::constants::FORMAT;
+use granite_storage::free_set::FreeSet;
+use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
+use granite_storage::growth::NoSpace;
+
+/// Levels of a tree: level 0, whose parts may overlap, and 1 to 6.
+pub const LEVELS: u8 = 7;
+/// Longest key a part's range may have: the largest primary key between a
+/// 64-bit token and a 64-bit timestamp (document 01 section 3, Keys).
+// shortcut: secondary index keys (document 01 section 6) may be longer;
+// raise this when their encoding is fixed.
+pub const KEY_SIZE_MAX: usize = FORMAT.primary_key_size_max as usize + 16;
+
+// The content of a manifest block, after the grid header: the reference of
+// the block before it (address `u64`, checksum `u128`; address 0 on the
+// oldest), the entry count (`u32`), four zero bytes, the entries, zero to the
+// end of the block.
+const COUNT: usize = 24;
+const ENTRIES: usize = 32;
+const CONTENT_SIZE: usize = BLOCK_SIZE - HEADER_SIZE;
+/// Bytes of a block's content that hold entries.
+const SPACE: usize = CONTENT_SIZE - ENTRIES;
+/// Bytes of an entry before its keys: change `u8`, level `u8`, tree `u32`,
+/// key lengths `u16` and `u16`, timestamp min and max, size, header address
+/// (`u64` each) and header checksum `u128`.
+const ENTRY: usize = 58;
+const ENTRY_SIZE_MAX: usize = ENTRY + 2 * KEY_SIZE_MAX;
+/// Entries a block holds at least, but the last of a checkpoint's.
+pub const ENTRIES_MIN: usize = SPACE / ENTRY_SIZE_MAX;
+
+/// A part as the manifest knows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub tree: u32,
+    pub level: u8,
+    /// The smallest and the largest key in the part.
+    pub key_min: Vec<u8>,
+    pub key_max: Vec<u8>,
+    pub timestamp_min: u64,
+    pub timestamp_max: u64,
+    /// Bytes of the part.
+    pub size: u64,
+    /// The part's header block.
+    pub header: Reference,
+}
+
+/// What names a part in the log.
+type Id = (u32, u8, u64, u128);
+
+impl Part {
+    fn id(&self) -> Id {
+        (
+            self.tree,
+            self.level,
+            self.header.address,
+            self.header.checksum,
+        )
+    }
+
+    /// The part's place in its level: newest first in level 0, by key below.
+    fn slot(&self) -> Vec<u8> {
+        if self.level > 0 {
+            return self.key_min.clone();
+        }
+        let mut slot = (u64::MAX - self.timestamp_max).to_be_bytes().to_vec();
+        slot.extend_from_slice(&self.header.address.to_be_bytes());
+        slot.extend_from_slice(&self.header.checksum.to_be_bytes());
+        slot
+    }
+
+    fn encoded_size(&self) -> usize {
+        ENTRY + self.key_min.len() + self.key_max.len()
+    }
+
+    fn check(&self) {
+        assert!(self.level < LEVELS, "level {} below {LEVELS}", self.level);
+        assert!(self.key_min.len() <= KEY_SIZE_MAX && self.key_max.len() <= KEY_SIZE_MAX);
+        assert!(self.key_min <= self.key_max, "the key range is ordered");
+        assert!(self.timestamp_min <= self.timestamp_max);
+        assert!(self.header.address != 0, "the header is a block");
+    }
+
+    fn contains(&self, key: &[u8]) -> bool {
+        self.key_min[..] <= *key && *key <= self.key_max[..]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Change {
+    Insert = 1,
+    Remove = 2,
+}
+
+/// The manifest holds as many parts as it was built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Full;
+
+/// Every part of every tree of a shard, and the log that persists them.
+pub struct Manifest {
+    /// By (tree, level), the parts by [`Part::slot`].
+    levels: BTreeMap<(u32, u8), BTreeMap<Vec<u8>, Part>>,
+    len: usize,
+    parts_max: usize,
+    /// Changes the log does not hold yet.
+    pending: BTreeMap<Id, (Change, Part)>,
+    /// The log's blocks, oldest first, and the newest's reference.
+    blocks: Vec<u64>,
+    root: Reference,
+    /// The entries of the checkpoint's blocks, and where each block's start
+    /// with how many; `written` of them are written.
+    staged: Vec<u8>,
+    cuts: Vec<(usize, u32)>,
+    written: usize,
+}
+
+impl Manifest {
+    /// An empty manifest of at most `parts_max` parts.
+    pub fn new(parts_max: usize) -> Manifest {
+        Manifest {
+            levels: BTreeMap::new(),
+            len: 0,
+            parts_max,
+            pending: BTreeMap::new(),
+            blocks: Vec::new(),
+            root: Reference::default(),
+            staged: Vec::new(),
+            cuts: Vec::new(),
+            written: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Every part, by tree, then level, then place in the level.
+    pub fn parts(&self) -> impl Iterator<Item = &Part> {
+        self.levels.values().flat_map(|level| level.values())
+    }
+
+    /// The log's blocks, oldest first.
+    pub fn blocks(&self) -> &[u64] {
+        &self.blocks
+    }
+
+    /// The newest block of the log, which the superblock keeps; address 0
+    /// for an empty log.
+    pub fn root(&self) -> Reference {
+        self.root
+    }
+
+    /// Adds `part`, which must not overlap a part of its level deeper than
+    /// level 0, or returns [`Full`] and changes nothing.
+    pub fn add(&mut self, part: Part) -> Result<(), Full> {
+        if self.len == self.parts_max {
+            return Err(Full);
+        }
+        let id = part.id();
+        self.insert(part.clone());
+        match self.pending.remove(&id) {
+            Some((Change::Remove, _)) => {}
+            None => {
+                self.pending.insert(id, (Change::Insert, part));
+            }
+            Some((Change::Insert, _)) => unreachable!("a part is added once"),
+        }
+        Ok(())
+    }
+
+    /// Removes `part`, which the manifest holds.
+    pub fn remove(&mut self, part: &Part) {
+        let at = (part.tree, part.level);
+        let level = self
+            .levels
+            .get_mut(&at)
+            .expect("the part's level has parts");
+        let old = level.remove(&part.slot()).expect("the part is held");
+        assert_eq!(&old, part, "the part is held");
+        if level.is_empty() {
+            self.levels.remove(&at);
+        }
+        self.len -= 1;
+        match self.pending.remove(&part.id()) {
+            Some((Change::Insert, _)) => {}
+            None => {
+                self.pending.insert(part.id(), (Change::Remove, old));
+            }
+            Some((Change::Remove, _)) => unreachable!("a part is removed once"),
+        }
+    }
+
+    fn insert(&mut self, part: Part) {
+        part.check();
+        let level = self.levels.entry((part.tree, part.level)).or_default();
+        if part.level > 0 {
+            let key = &part.key_min[..];
+            let below = level
+                .range::<[u8], _>((Unbounded, Included(key)))
+                .next_back();
+            let above = level.range::<[u8], _>((Excluded(key), Unbounded)).next();
+            assert!(
+                below.is_none_or(|(_, p)| p.key_max < part.key_min)
+                    && above.is_none_or(|(_, p)| part.key_max < p.key_min),
+                "a part overlaps another in level {} of tree {}",
+                part.level,
+                part.tree
+            );
+        }
+        let old = level.insert(part.slot(), part);
+        assert!(old.is_none(), "a part is added once");
+        self.len += 1;
+        assert!(self.len <= self.parts_max);
+    }
+
+    /// Calls `found` with every part of `tree` whose range holds `key`,
+    /// newest first, and returns how many parts it inspected: every part of
+    /// level 0, and at most one of each level below.
+    pub fn for_key(&self, tree: u32, key: &[u8], mut found: impl FnMut(&Part)) -> usize {
+        let mut inspected = 0;
+        for (&(_, level), parts) in self.levels.range((tree, 0)..(tree, LEVELS)) {
+            if level == 0 {
+                inspected += parts.len();
+                parts
+                    .values()
+                    .filter(|p| p.contains(key))
+                    .for_each(&mut found);
+            } else if let Some((_, part)) = parts
+                .range::<[u8], _>((Unbounded, Included(key)))
+                .next_back()
+            {
+                inspected += 1;
+                if part.contains(key) {
+                    found(part);
+                }
+            }
+        }
+        inspected
+    }
+
+    /// Calls `found` with every part of `tree` that overlaps the keys from
+    /// `min` to `max`, newest first, and in key order within a level.
+    pub fn for_range(&self, tree: u32, min: &[u8], max: &[u8], mut found: impl FnMut(&Part)) {
+        assert!(min <= max);
+        for (&(_, level), parts) in self.levels.range((tree, 0)..(tree, LEVELS)) {
+            let overlaps = |p: &&Part| p.key_min[..] <= *max && *min <= p.key_max[..];
+            if level == 0 {
+                parts.values().filter(overlaps).for_each(&mut found);
+                continue;
+            }
+            let first = parts
+                .range::<[u8], _>((Unbounded, Included(min)))
+                .next_back();
+            let rest = parts.range::<[u8], _>((Excluded(min), Included(max)));
+            first
+                .into_iter()
+                .chain(rest)
+                .map(|(_, p)| p)
+                .filter(overlaps)
+                .for_each(&mut found);
+        }
+    }
+
+    /// Starts a checkpoint: takes from `set` the blocks for the changes since
+    /// the last one, or for every live part if the log would grow past
+    /// twice what they take, releasing the old log. Returns how many blocks
+    /// to write, in order, with [`Manifest::encode`] and
+    /// [`Manifest::written`]; the next checkpoint starts after the last.
+    /// Returns [`NoSpace`] and changes nothing when `set` lacks the blocks.
+    /// Changes made meanwhile go to the next checkpoint.
+    pub fn checkpoint(&mut self, set: &mut FreeSet) -> Result<usize, NoSpace> {
+        assert_eq!(
+            self.written,
+            self.cuts.len(),
+            "the last checkpoint is written"
+        );
+        let changes = blocks_for(self.pending.values().map(|(_, p)| p.encoded_size()));
+        let live = blocks_for(self.parts().map(Part::encoded_size));
+        let rewrite = self.blocks.len() + changes > 2 * live;
+        let count = if rewrite { live } else { changes };
+        let reservation = match count {
+            0 => None,
+            _ => Some(set.reserve(count as u64)?),
+        };
+        self.staged.clear();
+        self.cuts.clear();
+        self.written = 0;
+        if rewrite {
+            for &address in &self.blocks {
+                set.release(address);
+            }
+            self.blocks.clear();
+            self.root = Reference::default();
+            for part in self.levels.values().flat_map(|level| level.values()) {
+                stage(&mut self.staged, &mut self.cuts, Change::Insert, part);
+            }
+        } else {
+            for (change, part) in self.pending.values() {
+                stage(&mut self.staged, &mut self.cuts, *change, part);
+            }
+        }
+        self.pending.clear();
+        if let Some(mut reservation) = reservation {
+            for _ in 0..count {
+                self.blocks.push(set.acquire_reserved(&mut reservation));
+            }
+            set.forfeit(reservation);
+        }
+        assert_eq!(
+            self.cuts.len(),
+            count,
+            "the blocks counted are the blocks staged"
+        );
+        assert!(self.blocks.len() <= 2 * live, "the log is bounded");
+        Ok(count)
+    }
+
+    /// Writes the next block of the checkpoint into `content`, the block
+    /// after its grid header, and returns the address to write it to.
+    pub fn encode(&self, content: &mut [u8]) -> u64 {
+        assert!(self.written < self.cuts.len() && content.len() == CONTENT_SIZE);
+        let (start, count) = self.cuts[self.written];
+        let end = self
+            .cuts
+            .get(self.written + 1)
+            .map_or(self.staged.len(), |c| c.0);
+        content[..8].copy_from_slice(&self.root.address.to_le_bytes());
+        content[8..COUNT].copy_from_slice(&self.root.checksum.to_le_bytes());
+        content[COUNT..COUNT + 4].copy_from_slice(&count.to_le_bytes());
+        content[COUNT + 4..ENTRIES].fill(0);
+        let entries = &mut content[ENTRIES..];
+        entries[..end - start].copy_from_slice(&self.staged[start..end]);
+        entries[end - start..].fill(0);
+        self.blocks[self.blocks.len() - self.cuts.len() + self.written]
+    }
+
+    /// The block [`Manifest::encode`] returned was handed to the grid, which
+    /// returned `reference`; it is the log's newest.
+    pub fn written(&mut self, reference: Reference) {
+        let address = self.blocks[self.blocks.len() - self.cuts.len() + self.written];
+        assert_eq!(reference.address, address, "the block encoded");
+        self.root = reference;
+        self.written += 1;
+    }
+}
+
+/// Blocks that hold entries of `sizes`, packed in order as [`stage`] packs
+/// them.
+fn blocks_for(sizes: impl Iterator<Item = usize>) -> usize {
+    let (mut blocks, mut used) = (0, SPACE);
+    for size in sizes {
+        if used + size > SPACE {
+            blocks += 1;
+            used = 0;
+        }
+        used += size;
+    }
+    blocks
+}
+
+/// Appends the entry of `change` to `part` to `staged`, in a new block of
+/// `cuts` when the last one has no room for it.
+fn stage(staged: &mut Vec<u8>, cuts: &mut Vec<(usize, u32)>, change: Change, part: &Part) {
+    let size = part.encoded_size();
+    if cuts
+        .last()
+        .is_none_or(|&(start, _)| staged.len() - start + size > SPACE)
+    {
+        cuts.push((staged.len(), 0));
+    }
+    cuts.last_mut().expect("a block").1 += 1;
+    let lengths =
+        [part.key_min.len(), part.key_max.len()].map(|n| u16::try_from(n).expect("a key length"));
+    staged.push(change as u8);
+    staged.push(part.level);
+    staged.extend_from_slice(&part.tree.to_le_bytes());
+    staged.extend_from_slice(&lengths[0].to_le_bytes());
+    staged.extend_from_slice(&lengths[1].to_le_bytes());
+    for value in [
+        part.timestamp_min,
+        part.timestamp_max,
+        part.size,
+        part.header.address,
+    ] {
+        staged.extend_from_slice(&value.to_le_bytes());
+    }
+    staged.extend_from_slice(&part.header.checksum.to_le_bytes());
+    staged.extend_from_slice(&part.key_min);
+    staged.extend_from_slice(&part.key_max);
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
+}
+
+fn u128_at(bytes: &[u8], at: usize) -> u128 {
+    u128::from_le_bytes(bytes[at..at + 16].try_into().expect("16 bytes"))
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> usize {
+    usize::from(u16::from_le_bytes(
+        bytes[at..at + 2].try_into().expect("2 bytes"),
+    ))
+}
+
+/// Decodes the entry at `at` of `entries`, and returns it with its end.
+fn entry(entries: &[u8], at: usize) -> (Change, Part, usize) {
+    let e = &entries[at..at + ENTRY];
+    let change = match e[0] {
+        1 => Change::Insert,
+        2 => Change::Remove,
+        other => panic!("manifest entry of change {other}"),
+    };
+    let (min, max) = (u16_at(e, 6), u16_at(e, 8));
+    let keys = at + ENTRY;
+    let part = Part {
+        tree: u32::from_le_bytes(e[2..6].try_into().expect("4 bytes")),
+        level: e[1],
+        key_min: entries[keys..keys + min].to_vec(),
+        key_max: entries[keys + min..keys + min + max].to_vec(),
+        timestamp_min: u64_at(e, 10),
+        timestamp_max: u64_at(e, 18),
+        size: u64_at(e, 26),
+        header: Reference {
+            address: u64_at(e, 34),
+            checksum: u128_at(e, 42),
+        },
+    };
+    part.check();
+    (change, part, keys + min + max)
+}
+
+/// Reads a manifest back from its log, newest block first. Read each block
+/// [`Loader::next`] names through the grid and hand its content to
+/// [`Loader::decode`]; [`Loader::finish`] yields the manifest once the
+/// oldest is decoded. A block that fails its read is repaired by its
+/// reference and read again; nothing of the log is applied before then.
+pub struct Loader {
+    next: Reference,
+    root: Reference,
+    /// The blocks read, newest first.
+    blocks: Vec<u64>,
+    /// Every part the blocks read name, live or removed by its newest entry.
+    seen: BTreeMap<Id, Option<Part>>,
+}
+
+impl Loader {
+    /// Reads the log whose newest block is `root`, from the superblock.
+    pub fn new(root: Reference) -> Loader {
+        Loader {
+            next: root,
+            root,
+            blocks: Vec::new(),
+            seen: BTreeMap::new(),
+        }
+    }
+
+    /// The block to read next; `None` once the whole log is read.
+    pub fn next(&self) -> Option<Reference> {
+        (self.next.address != 0).then_some(self.next)
+    }
+
+    /// Decodes `content`, the block [`Loader::next`] named, after its grid
+    /// header, as the grid verified it.
+    pub fn decode(&mut self, content: &[u8]) {
+        assert!(self.next.address != 0 && content.len() == CONTENT_SIZE);
+        let count = u32::from_le_bytes(content[COUNT..COUNT + 4].try_into().expect("4 bytes"));
+        assert!(
+            content[COUNT + 4..ENTRIES].iter().all(|&b| b == 0),
+            "zero after the count"
+        );
+        let entries = &content[ENTRIES..];
+        let mut at = 0;
+        for _ in 0..count {
+            let (change, part, end) = entry(entries, at);
+            at = end;
+            // The newest entry of a part decides; the blocks come newest first.
+            self.seen
+                .entry(part.id())
+                .or_insert((change == Change::Insert).then_some(part));
+        }
+        assert!(
+            entries[at..].iter().all(|&b| b == 0),
+            "zero after the entries"
+        );
+        self.blocks.push(self.next.address);
+        self.next = Reference {
+            address: u64_at(content, 0),
+            checksum: u128_at(content, 8),
+        };
+    }
+
+    /// The manifest of at most `parts_max` parts the log holds, which must be
+    /// read to its oldest block.
+    pub fn finish(self, parts_max: usize) -> Manifest {
+        assert!(self.next().is_none(), "the whole log is read");
+        let mut manifest = Manifest::new(parts_max);
+        for part in self.seen.into_values().flatten() {
+            manifest.insert(part);
+        }
+        manifest.blocks = self.blocks;
+        manifest.blocks.reverse();
+        manifest.root = self.root;
+        manifest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use granite_io::memory::SplitMix64;
+    use granite_storage::growth::GridSize;
+
+    const STEP: u64 = FORMAT.grid_growth_step;
+
+    fn part(tree: u32, level: u8, min: u64, max: u64, header: u64) -> Part {
+        Part {
+            tree,
+            level,
+            key_min: min.to_be_bytes().to_vec(),
+            key_max: max.to_be_bytes().to_vec(),
+            timestamp_min: header,
+            timestamp_max: header,
+            size: 1,
+            header: Reference {
+                address: header,
+                checksum: u128::from(header) << 64,
+            },
+        }
+    }
+
+    fn free_set() -> FreeSet {
+        FreeSet::new(GridSize::new(STEP, STEP))
+    }
+
+    /// Runs a whole checkpoint of `manifest` and `set`, with a reference
+    /// whose checksum is the content's first bytes (none is verified here),
+    /// and returns the blocks written: address and content.
+    fn checkpoint(manifest: &mut Manifest, set: &mut FreeSet) -> Vec<(u64, Vec<u8>)> {
+        let count = manifest.checkpoint(set).expect("room");
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let mut content = vec![0xa5; CONTENT_SIZE];
+            let address = manifest.encode(&mut content);
+            manifest.written(Reference {
+                address,
+                checksum: u128_at(&content, ENTRIES) ^ u128::from(address),
+            });
+            out.push((address, content));
+        }
+        set.checkpoint();
+        set.checkpoint_durable();
+        out
+    }
+
+    #[test]
+    #[should_panic(expected = "a part overlaps another in level 1")]
+    fn an_overlap_below_level_0_is_rejected() {
+        let mut manifest = Manifest::new(8);
+        manifest.add(part(0, 1, 10, 20, 1)).unwrap();
+        manifest.add(part(0, 1, 30, 40, 2)).unwrap();
+        manifest.add(part(0, 1, 20, 25, 3)).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "a part overlaps another in level 6")]
+    fn a_part_inside_another_below_level_0_is_rejected() {
+        let mut manifest = Manifest::new(8);
+        manifest.add(part(0, 6, 10, 40, 1)).unwrap();
+        manifest.add(part(0, 6, 20, 30, 2)).unwrap();
+    }
+
+    #[test]
+    fn level_0_and_other_trees_may_overlap() {
+        let mut manifest = Manifest::new(8);
+        manifest.add(part(0, 0, 10, 40, 1)).unwrap();
+        manifest.add(part(0, 0, 20, 30, 2)).unwrap();
+        manifest.add(part(0, 1, 10, 40, 3)).unwrap();
+        manifest.add(part(1, 1, 10, 40, 4)).unwrap();
+        manifest.add(part(0, 2, 10, 40, 5)).unwrap();
+        manifest.add(part(0, 1, 41, 50, 6)).unwrap();
+        let mut found = Vec::new();
+        manifest.for_key(0, &25u64.to_be_bytes(), |p| found.push(p.header.address));
+        assert_eq!(found, [2, 1, 3, 5], "newest first");
+    }
+
+    #[test]
+    fn a_full_manifest_refuses_a_part() {
+        let mut manifest = Manifest::new(2);
+        manifest.add(part(0, 0, 1, 2, 1)).unwrap();
+        manifest.add(part(0, 0, 1, 2, 2)).unwrap();
+        assert_eq!(manifest.add(part(0, 0, 1, 2, 3)), Err(Full));
+        assert_eq!(manifest.len(), 2);
+        manifest.remove(&part(0, 0, 1, 2, 1));
+        manifest.add(part(0, 0, 1, 2, 3)).unwrap();
+    }
+
+    /// 10,000 parts of one tree across 7 levels, each deeper level holding
+    /// more: a lookup inspects every part of level 0 and at most one in each
+    /// level below, and finds what a scan of every part finds.
+    #[test]
+    fn a_key_lookup_inspects_one_part_per_level_below_0() {
+        let seed = 0x1007_c0de;
+        let mut random = SplitMix64(seed);
+        let mut manifest = Manifest::new(10_000);
+        let counts = [4, 12, 60, 180, 600, 1_800, 7_344];
+        let mut header = 0;
+        for (level, &count) in counts.iter().enumerate() {
+            let width = u64::MAX / count;
+            for i in 0..count {
+                header += 1;
+                let (min, max) = if level == 0 {
+                    let [a, b] = [random.next_u64(), random.next_u64()];
+                    (a.min(b), a.max(b))
+                } else {
+                    // Disjoint ranges with gaps, so some keys hit no part.
+                    let start = i * width + random.next_u64() % (width / 4);
+                    (start, start + width / 2)
+                };
+                manifest
+                    .add(part(0, level as u8, min, max, header))
+                    .unwrap();
+            }
+        }
+        assert_eq!(manifest.len(), 10_000);
+        let mut most = 0;
+        for _ in 0..10_000 {
+            let key = random.next_u64().to_be_bytes();
+            let mut found = Vec::new();
+            let inspected = manifest.for_key(0, &key, |p| found.push(p.clone()));
+            assert!(
+                inspected <= counts[0] as usize + 6,
+                "{inspected} parts inspected"
+            );
+            most = most.max(inspected);
+            let mut expected: Vec<&Part> = manifest.parts().filter(|p| p.contains(&key)).collect();
+            expected.sort_by_key(|p| (p.level, u64::MAX - p.timestamp_max));
+            assert_eq!(found.iter().collect::<Vec<_>>(), expected);
+        }
+        println!(
+            "seed {seed:#x}: at most {most} parts inspected, {} in level 0",
+            counts[0]
+        );
+    }
+
+    /// Changes for the log tests: a random walk of the live parts between
+    /// none and `high`, with keys of every length up to the largest.
+    struct Churn {
+        random: SplitMix64,
+        live: Vec<Part>,
+        header: u64,
+        high: usize,
+    }
+
+    impl Churn {
+        /// The next change: a part to add, or one of the live parts to remove.
+        fn next(&mut self) -> (bool, Part) {
+            let grow =
+                self.random.next_u64() % (2 * self.high as u64 + 1) >= self.live.len() as u64;
+            if grow || self.live.is_empty() {
+                self.header += 1;
+                let len = 8 + (self.random.next_u64() % (KEY_SIZE_MAX as u64 - 7)) as usize;
+                let mut p = part(self.random.next_u64() as u32 % 4, 0, 0, 0, self.header);
+                p.key_min.resize(len, 0);
+                p.key_max = vec![0xff; len];
+                p.timestamp_max = self.random.next_u64();
+                p.timestamp_min = p.timestamp_max / 2;
+                self.live.push(p.clone());
+                (true, p)
+            } else {
+                let at = (self.random.next_u64() % self.live.len() as u64) as usize;
+                (false, self.live.swap_remove(at))
+            }
+        }
+    }
+
+    fn apply(manifest: &mut Manifest, (add, part): &(bool, Part)) {
+        if *add {
+            manifest.add(part.clone()).unwrap();
+        } else {
+            manifest.remove(part);
+        }
+    }
+
+    /// Two manifests, each with its own free set, given the same changes
+    /// write the same blocks, byte for byte, at the same addresses.
+    #[test]
+    fn the_same_changes_give_identical_blocks() {
+        let mut churn = Churn {
+            random: SplitMix64(0x1de7_1ca1),
+            live: Vec::new(),
+            header: 0,
+            high: 400,
+        };
+        let [mut a, mut b] = [Manifest::new(1_000), Manifest::new(1_000)];
+        let [mut sa, mut sb] = [free_set(), free_set()];
+        let mut blocks = 0;
+        for round in 0..200 {
+            for _ in 0..churn.random.next_u64() % 300 {
+                let change = churn.next();
+                apply(&mut a, &change);
+                apply(&mut b, &change);
+            }
+            let (x, y) = (checkpoint(&mut a, &mut sa), checkpoint(&mut b, &mut sb));
+            assert!(x == y, "round {round}: the blocks differ");
+            blocks += x.len();
+        }
+        assert!(blocks > 200, "{blocks} blocks written");
+    }
+
+    /// Over 1,000,000 changes, with a checkpoint every 1,000, the log holds
+    /// at most `2 * ceil(parts / ENTRIES_MIN)` blocks after every checkpoint.
+    #[test]
+    fn the_log_stays_under_its_bound_over_1_000_000_changes() {
+        let mut churn = Churn {
+            random: SplitMix64(0xb0_0d1e),
+            live: Vec::new(),
+            header: 0,
+            high: 3_000,
+        };
+        let mut manifest = Manifest::new(10_000);
+        let mut set = free_set();
+        let (mut most, mut rewrites, mut previous) = (0.0f64, 0, 0);
+        for change in 1..=1_000_000u32 {
+            // Phases of growth and shrinkage between none and 6,000 parts.
+            churn.high = [3_000, 50, 6_000, 0][(change / 125_000 % 4) as usize];
+            apply(&mut manifest, &churn.next());
+            if change % 1_000 == 0 {
+                checkpoint(&mut manifest, &mut set);
+                let blocks = manifest.blocks().len();
+                let bound = 2 * manifest.len().div_ceil(ENTRIES_MIN);
+                assert!(
+                    blocks <= bound,
+                    "change {change}: {blocks} blocks, bound {bound}"
+                );
+                if bound > 0 {
+                    most = most.max(blocks as f64 / bound as f64);
+                }
+                rewrites += usize::from(blocks < previous);
+                previous = blocks;
+            }
+        }
+        assert!(rewrites > 10, "the log was compacted {rewrites} times");
+        assert_eq!(
+            (ENTRIES_MIN, KEY_SIZE_MAX),
+            (117, 528),
+            "as document 01 states"
+        );
+        println!(
+            "{ENTRIES_MIN} entries per block at least; log at most {most:.2} of its bound, \
+             compacted {rewrites} times"
+        );
+    }
+}

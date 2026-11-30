@@ -9,8 +9,8 @@ use granite_sim::runner::{self, Log};
 
 /// With no fault every call is replied to, and with message faults or
 /// crashes some get no reply, executed or not; every history is
-/// linearizable. A crashed primary stays down (no view change yet), so its
-/// clients stop invoking.
+/// linearizable. The clients talk to replica 0 only, and a crashed replica
+/// stays down, so once replica 0 crashes the clients stop invoking.
 #[test]
 fn the_correct_group_gives_linearizable_histories_with_and_without_replies() {
     let pool = MessagePool::new(POOL);

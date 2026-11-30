@@ -5,12 +5,14 @@
 //! A group of replicas runs as in crate::replica, each on its own simulated
 //! node, but executes model operations: each replica's state machine holds
 //! its own [`Model`] and applies, in op order, the operation each committed
-//! request names. A client node opens one connection per client to the
-//! primary, replica 0. Each client has one call in flight: it draws an
-//! operation from a [`Workload`], records the invocation, sends a request,
-//! and records the reply's outcome, with the reply's op number as the hint.
-//! A call with no reply within [`TIMEOUT`] is given up and stays open; the
-//! client goes on with a new call.
+//! request names. A client node opens one connection per client to
+//! replica 0, the primary of view 0. The clients do not follow a view
+//! change: while another replica is primary, replica 0 ignores their
+//! requests, so their calls get no reply. Each client has one call in
+//! flight: it draws an operation from a [`Workload`], records the
+//! invocation, sends a request, and records the reply's outcome, with the
+//! reply's op number as the hint. A call with no reply within [`TIMEOUT`]
+//! is given up and stays open; the client goes on with a new call.
 //!
 //! Scaffolding, so that no codec of operations and outcomes is needed: a
 //! request's body is the call's id, which the state machines look up in a
@@ -35,9 +37,8 @@ use granite_io::conformance::seal;
 use granite_io::event_loop::EventLoop;
 use granite_io::memory::SplitMix64;
 use granite_io::message_pool::MessagePool;
-use granite_io::{Completion, Connection, Network, Peer, Zone};
+use granite_io::{Completion, Connection, Network, Peer};
 use granite_schema::{Catalog, Column, Kind, Layout, Partitioning, Retention, Table, TableGroup};
-use granite_storage::layout::zone_sizes;
 use granite_types::Type;
 use granite_types::key::Order;
 use granite_vsr::{Config, Replica, StateMachine};
@@ -49,20 +50,16 @@ use crate::model::workload::Workload;
 use crate::model::{Engine, Model, Op, Outcome};
 use crate::network::{self, Fabric, Latency, Nic};
 use crate::node;
-use crate::replica::{self, Faults};
+use crate::replica::{
+    self, BUDGETS, COMPLETIONS, DISK_CAPACITY, DURATION, Faults, MILLISECOND, NIC_CAPACITY, TICK,
+    zones,
+};
 use crate::runner::{Event as LogEvent, Failure, Log, Scenario};
 use crate::storage::{self, Disk, Group};
 use crate::{Node, Scheduler};
 
-const MILLISECOND: u64 = 1_000_000;
-const TICK: u64 = MILLISECOND;
-const DURATION: u64 = 1_000 * MILLISECOND;
-const BUDGETS: [u64; 6] = [400_000, 200_000, 100_000, 100_000, 150_000, 50_000];
-const COMPLETIONS: u32 = 16;
-const NIC_CAPACITY: u32 = 64;
-const DISK_CAPACITY: usize = 16;
 const HEADER: usize = size_of::<Header>();
-/// Clients, each with one connection to the primary and one call in flight.
+/// Clients, each with one connection to replica 0 and one call in flight.
 pub const CLIENTS: u32 = 4;
 /// Calls the clients invoke in a run.
 pub const CALLS: u64 = 200;
@@ -294,13 +291,6 @@ impl Clients {
         let tag = T_SEND << 48 | i as u64;
         let _ = self.nic.send(tag, connection, header.size.get(), message);
     }
-}
-
-/// The zones of a data file, with the grid cut to one sector.
-fn zones() -> [u64; 4] {
-    let mut zones = zone_sizes(FORMAT.grid_growth_step);
-    zones[Zone::Grid as usize] = FORMAT.sector_size;
-    zones
 }
 
 #[derive(Debug, Hash)]

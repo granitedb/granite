@@ -60,11 +60,13 @@ use crate::runner::{Event as LogEvent, Failure, Log, Scenario};
 use crate::storage::{self, Disk, Group};
 use crate::{Node, Scheduler};
 
-const MILLISECOND: u64 = 1_000_000;
-const TICK: u64 = MILLISECOND;
+// The group's environment, shared with crate::clients, which drives the
+// same group.
+pub(crate) const MILLISECOND: u64 = 1_000_000;
+pub(crate) const TICK: u64 = MILLISECOND;
 /// Virtual time each group runs: a hundred heartbeats, and more than ten
 /// suspicion timeouts.
-const DURATION: u64 = 1_000 * MILLISECOND;
+pub(crate) const DURATION: u64 = 1_000 * MILLISECOND;
 /// Virtual time a run with network or crash faults injects them.
 pub const FAULT_TIME: u64 = 1_000 * MILLISECOND;
 /// Longest virtual time, after the faults stop, for a group with a
@@ -81,10 +83,10 @@ pub const FAULT_DURATION: u64 = FAULT_TIME + RECOVERY + 500 * MILLISECOND;
 pub const FAULT_REQUESTS: u64 = 800;
 const FAULT_BURST_EVERY: u64 = 8;
 /// Nanoseconds per event-loop iteration, by class; 1 ms in all.
-const BUDGETS: [u64; 6] = [400_000, 200_000, 100_000, 100_000, 150_000, 50_000];
-const COMPLETIONS: u32 = 16;
-const NIC_CAPACITY: u32 = 64;
-const DISK_CAPACITY: usize = 16;
+pub(crate) const BUDGETS: [u64; 6] = [400_000, 200_000, 100_000, 100_000, 150_000, 50_000];
+pub(crate) const COMPLETIONS: u32 = 16;
+pub(crate) const NIC_CAPACITY: u32 = 64;
+pub(crate) const DISK_CAPACITY: usize = 16;
 /// Requests the load generator hands the primary in a run.
 pub const REQUESTS: u64 = 200;
 /// Most requests in one burst: more than the pipeline and the queue hold.
@@ -272,7 +274,7 @@ enum Event {
 
 /// The zones of a data file, with the grid cut to one sector: the replica
 /// writes only its WAL.
-fn zones() -> [u64; 4] {
+pub(crate) fn zones() -> [u64; 4] {
     let mut zones = zone_sizes(FORMAT.grid_growth_step);
     zones[Zone::Grid as usize] = FORMAT.sector_size;
     zones

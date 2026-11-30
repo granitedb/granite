@@ -629,13 +629,21 @@ mod tests {
 
     /// 10,000 parts of one tree across 7 levels, each deeper level holding
     /// more: a lookup inspects every part of level 0 and at most one in each
-    /// level below, and finds what a scan of every part finds.
+    /// level below, and finds what a scan of every part finds. Smaller under
+    /// Miri, as the sizes below say.
     #[test]
     fn a_key_lookup_inspects_one_part_per_level_below_0() {
         let seed = 0x1007_c0de;
         let mut random = SplitMix64(seed);
-        let mut manifest = Manifest::new(10_000);
-        let counts = [4, 12, 60, 180, 600, 1_800, 7_344];
+        // Under Miri, which runs some 1,000 times slower, 350 parts and 200
+        // lookups; natively the gate's 10,000 parts and 10,000 lookups.
+        let (counts, lookups) = if cfg!(miri) {
+            ([4, 6, 12, 24, 48, 96, 160], 200)
+        } else {
+            ([4, 12, 60, 180, 600, 1_800, 7_344], 10_000)
+        };
+        let parts: u64 = counts.iter().sum();
+        let mut manifest = Manifest::new(parts as usize);
         let mut header = 0;
         for (level, &count) in counts.iter().enumerate() {
             let width = u64::MAX / count;
@@ -654,9 +662,9 @@ mod tests {
                     .unwrap();
             }
         }
-        assert_eq!(manifest.len(), 10_000);
+        assert_eq!(manifest.len() as u64, parts);
         let mut most = 0;
-        for _ in 0..10_000 {
+        for _ in 0..lookups {
             let key = random.next_u64().to_be_bytes();
             let mut found = Vec::new();
             let inspected = manifest.for_key(0, &key, |p| found.push(p.clone()));
@@ -716,19 +724,26 @@ mod tests {
 
     /// Two manifests, each with its own free set, given the same changes
     /// write the same blocks, byte for byte, at the same addresses.
+    /// Smaller under Miri, as the sizes below say.
     #[test]
     fn the_same_changes_give_identical_blocks() {
+        // Under Miri a tenth of the rounds, changes and parts.
+        let (rounds, changes, high) = if cfg!(miri) {
+            (20, 30, 40)
+        } else {
+            (200, 300, 400)
+        };
         let mut churn = Churn {
             random: SplitMix64(0x1de7_1ca1),
             live: Vec::new(),
             header: 0,
-            high: 400,
+            high,
         };
         let [mut a, mut b] = [Manifest::new(1_000), Manifest::new(1_000)];
         let [mut sa, mut sb] = [free_set(), free_set()];
         let mut blocks = 0;
-        for round in 0..200 {
-            for _ in 0..churn.random.next_u64() % 300 {
+        for round in 0..rounds {
+            for _ in 0..churn.random.next_u64() % changes {
                 let change = churn.next();
                 apply(&mut a, &change);
                 apply(&mut b, &change);
@@ -737,11 +752,15 @@ mod tests {
             assert!(x == y, "round {round}: the blocks differ");
             blocks += x.len();
         }
-        assert!(blocks > 200, "{blocks} blocks written");
+        assert!(
+            blocks > rounds / 2,
+            "{blocks} blocks written in {rounds} rounds"
+        );
     }
 
     /// Over 1,000,000 changes, with a checkpoint every 1,000, the log holds
     /// at most `2 * ceil(parts / ENTRIES_MIN)` blocks after every checkpoint.
+    /// Smaller under Miri, as the sizes below say.
     #[test]
     fn the_log_stays_under_its_bound_over_1_000_000_changes() {
         let mut churn = Churn {
@@ -750,14 +769,21 @@ mod tests {
             header: 0,
             high: 3_000,
         };
+        // Under Miri 4,000 changes, a checkpoint every 40, up to 600 parts:
+        // still logs of several blocks, compacted many times.
+        let (changes, every, phase, highs) = if cfg!(miri) {
+            (4_000, 40, 500, [300, 5, 600, 0])
+        } else {
+            (1_000_000, 1_000, 125_000, [3_000, 50, 6_000, 0])
+        };
         let mut manifest = Manifest::new(10_000);
         let mut set = free_set();
-        let (mut most, mut rewrites, mut previous) = (0.0f64, 0, 0);
-        for change in 1..=1_000_000u32 {
-            // Phases of growth and shrinkage between none and 6,000 parts.
-            churn.high = [3_000, 50, 6_000, 0][(change / 125_000 % 4) as usize];
+        let (mut most, mut rewrites, mut previous, mut longest) = (0.0f64, 0, 0, 0);
+        for change in 1..=changes {
+            // Phases of growth and shrinkage between none and the highest.
+            churn.high = highs[(change / phase % 4) as usize];
             apply(&mut manifest, &churn.next());
-            if change % 1_000 == 0 {
+            if change % every == 0 {
                 checkpoint(&mut manifest, &mut set);
                 let blocks = manifest.blocks().len();
                 let bound = 2 * manifest.len().div_ceil(ENTRIES_MIN);
@@ -770,17 +796,19 @@ mod tests {
                 }
                 rewrites += usize::from(blocks < previous);
                 previous = blocks;
+                longest = longest.max(blocks);
             }
         }
         assert!(rewrites > 10, "the log was compacted {rewrites} times");
+        assert!(longest > 1, "logs of up to {longest} blocks");
         assert_eq!(
             (ENTRIES_MIN, KEY_SIZE_MAX),
             (117, 528),
             "as document 01 states"
         );
         println!(
-            "{ENTRIES_MIN} entries per block at least; log at most {most:.2} of its bound, \
-             compacted {rewrites} times"
+            "{changes} changes, {ENTRIES_MIN} entries per block at least; log at most \
+             {most:.2} of its bound and {longest} blocks, compacted {rewrites} times"
         );
     }
 }

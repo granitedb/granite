@@ -131,7 +131,7 @@ Design reference for the whole phase: `docs/02-replication.md`. "Invariant N" be
 - Repair driven by the hash chain: the replica always knows the checksum it needs.
 - Repair work in its own scheduling class, bounded in rate.
 
-**Not in this card.** Grid repair (T2.2.6), state sync (T2.2.7).
+**Not in this card.** Grid repair (T2.2.6), state sync (T2.2.7). Restarting a crashed replica, without which its log cannot be completed and an op whose only intact copy is on it cannot be repaired (moved to T2.2.5).
 
 **Depends on.** T2.2.3, T1.1.4.
 
@@ -139,7 +139,7 @@ Design reference for the whole phase: `docs/02-replication.md`. "Invariant N" be
 - [ ] Seed gate 100,000 with storage faults in the WAL (bit flips, torn writes, lost writes, misdirection), network faults and crashes: invariants 1, 2 and 3 hold.
 - [ ] A repaired prepare is accepted only if its checksum equals the one the chain requires (assertion; test with a wrong prepare offered).
 - [ ] A replica never sends nack_prepare for a prepare it might have held: slots classified corrupt are never nacked (assertion; injected bug that nacks corrupt slots fails within 10,000 seeds).
-- [ ] After faults stop, every replica's log is complete and identical within a bounded virtual time (liveness check in 10,000 seeds).
+- [ ] After faults stop, every live replica's log is complete and identical within a bounded virtual time, unless the only intact copy of an op is on a crashed replica (liveness check in 10,000 seeds).
 - [ ] Repair traffic never delays the commit path beyond its budget: with one replica repairing its whole WAL, commit latency p99 on the others rises by under 10% in the simulator's latency model.
 - [ ] Requests for ops outside the WAL window are answered with "not available", not silence (test).
 
@@ -162,6 +162,7 @@ Design reference for the whole phase: `docs/02-replication.md`. "Invariant N" be
 - [ ] Skipping `recovering_head` and voting immediately, as a deliberate defect, violates invariant 2 within 10,000 seeds (injected bug).
 - [ ] A replica with a certain head goes straight to normal recovery; `recovering_head` is entered only when needed (counter in a scenario test).
 - [ ] All replicas of a group crashing at once and restarting recover to a committed state that includes every op acknowledged to a client (seed gate 10,000).
+- [ ] After faults stop and crashed replicas restart, every replica's log is complete and identical within a bounded virtual time, including an op whose only intact copy was on a crashed replica (liveness check in 10,000 seeds) (from T2.2.4).
 - [ ] The status transition diagram is in document 02 and each edge has a test.
 
 ## T2.2.6 Grid repair and background scrubber

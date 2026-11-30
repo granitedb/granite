@@ -1673,7 +1673,21 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                 return; // The WAL finishes its appends first.
             }
             self.truncate(agree);
+            // Its headers past the cut chain on ops never committed.
+            self.log_headers.clear();
         }
+        // So do its headers from the first the selected log names with
+        // another checksum: dropped, so that the log's headers still chain
+        // once repair brings the selected log's prepares.
+        let kept = self
+            .log_headers
+            .iter()
+            .take_while(|h| {
+                self.target_header(h.op.get())
+                    .is_none_or(|t| t.checksum == h.checksum)
+            })
+            .count();
+        self.log_headers.truncate(kept);
         // This log is now a prefix of the selected one, which holds every
         // committed op: execute those it holds.
         self.commit_max = self.commit_max.max(commit);
@@ -3084,6 +3098,56 @@ mod tests {
             (r.op(), r.durable(), r.commit_min(), r.need()),
             (3, 3, 1, None)
         );
+    }
+
+    /// A new primary that cuts its log keeps none of its headers past it
+    /// that the selected log does not name: blocked on a nack, then moved
+    /// on to the next view, it reports a log whose headers chain.
+    #[test]
+    fn an_install_drops_the_headers_the_selected_log_does_not_name() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(16));
+        let mut io = Memory::new(&hub, Peer(1), zones(), 64, 1);
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 1,
+            peers: (0..3).map(Peer).collect(),
+        };
+        let mut r = Replica::new(&mut io, config, Noop, &pool);
+        drain(&mut io, &mut r);
+        let p1 = prepare(1, checksum(&CLUSTER.to_le_bytes()), b"a");
+        let c1 = Header::decode(&p1).unwrap().checksum.get();
+        let p2 = prepare(2, c1, b"b");
+        let c2 = Header::decode(&p2).unwrap().checksum.get();
+        r.receive(&mut io, &p1);
+        r.receive(&mut io, &p2);
+        drain(&mut io, &mut r);
+        // The primary's next header, whose prepare is still to come.
+        r.log_headers
+            .push_back(*Header::decode(&prepare(3, c2, b"c")).unwrap());
+        assert_eq!((r.op(), r.log_head()), (2, 3));
+        r.join(&mut io, 1);
+        drain(&mut io, &mut r);
+        // Replica 0 holds a longer log of view 0 that differs from op 2.
+        let mut other = vec![p1];
+        for op in 2..=4 {
+            let parent = Header::decode(&other[op as usize - 2])
+                .unwrap()
+                .checksum
+                .get();
+            other.push(prepare(op, parent, b"x"));
+        }
+        r.receive(&mut io, &do_view_change(0, &other, 4, 0));
+        drain(&mut io, &mut r);
+        assert_eq!((r.status(), r.log_view()), (Status::ViewChange, 0));
+        assert_eq!(
+            (r.op(), r.log_head()),
+            (1, 1),
+            "op 2 is cut, header 3 dropped"
+        );
+        r.join(&mut io, 2);
+        drain(&mut io, &mut r);
+        assert_eq!((r.view(), r.log_head()), (2, 1));
     }
 
     /// A request for an op outside the WAL window is answered "not

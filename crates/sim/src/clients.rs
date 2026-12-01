@@ -137,6 +137,10 @@ impl StateMachine for Machine {
         store.outcomes.push(outcome);
         8
     }
+
+    fn events(&self, _: Operation, _: &[u8]) -> u64 {
+        1
+    }
 }
 
 /// Tag kinds, in the high 16 bits of a tag; the client is below.

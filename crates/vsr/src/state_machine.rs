@@ -14,6 +14,8 @@ use granite_base::header::Operation;
 pub trait StateMachine {
     /// Executes committed op `op`, assigned `timestamp` by its primary,
     /// writes the reply into the start of `reply` and returns its length.
+    /// Event `i` of the body has timestamp `timestamp + i`; the next op's
+    /// timestamp is past them all (invariant 5).
     fn execute(
         &mut self,
         op: u64,
@@ -22,6 +24,11 @@ pub trait StateMachine {
         body: &[u8],
         reply: &mut [u8],
     ) -> u32;
+
+    /// The events in a body of `operation`, each of which takes its own
+    /// timestamp: the batch size of document 02 section 6. An op takes at
+    /// least one timestamp, whatever this says.
+    fn events(&self, operation: Operation, body: &[u8]) -> u64;
 }
 
 #[cfg(test)]
@@ -33,6 +40,10 @@ mod tests {
     impl StateMachine for Noop {
         fn execute(&mut self, _: u64, _: u64, _: Operation, _: &[u8], _: &mut [u8]) -> u32 {
             0
+        }
+
+        fn events(&self, _: Operation, _: &[u8]) -> u64 {
+            1
         }
     }
 

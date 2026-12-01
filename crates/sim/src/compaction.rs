@@ -19,9 +19,9 @@
 //! run without a crash.
 //!
 //! Injected bugs, both failing seed 0: an install that never releases the
-//! last input block, "the free set holds 511 blocks, the parts, the log and
-//! the free set 247"; a merge in which the older row wins on equal keys,
-//! "tree 0 reads 158 keys through its parts, 158 were written up to op 320,
+//! last input block, "the free set holds 524 blocks, the parts, the log and
+//! the free set 257"; a merge in which the older row wins on equal keys,
+//! "tree 0 reads 146 keys through its parts, 146 were written up to op 320,
 //! or other values".
 
 use std::collections::BTreeMap;

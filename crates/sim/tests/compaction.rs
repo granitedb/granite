@@ -20,13 +20,13 @@ use granite_io::histogram::Histogram;
 use granite_io::memory::SplitMix64;
 use granite_io::message_pool::MessagePool;
 use granite_io::metrics::SLICE;
-use granite_lsm::compaction::parts_bound;
+use granite_lsm::compaction::{Io, parts_bound};
 use granite_lsm::manifest::{KEY_SIZE_MAX, LEVELS, Manifest};
 use granite_sim::Faults;
 use granite_sim::compaction::{INTERVAL, KEYS, SHAPE, rows};
 use granite_sim::flush::{CAPACITY, Reader, Rows, Shape, Shard, TREES, model_range};
 use granite_sim::manifest::{PARTS_MAX, Store, draw};
-use granite_storage::grid::{BLOCK_SIZE, BlockType};
+use granite_storage::grid::{BLOCK_SIZE, BlockType, HEADER_SIZE};
 
 fn full() -> bool {
     std::env::var_os("GRANITE_FULL").is_some()
@@ -288,9 +288,10 @@ fn no_level_passes_its_bound_under_the_worst_case_workload() {
     );
 }
 
-/// The compaction steps of the worst-case workload as the shard thread
-/// runs them, one step a task, each with its I/O on the simulated disk:
-/// prints every task's time.
+/// The compaction steps of the worst-case workload, one step a task:
+/// prints the time of every step of the tree alone, the slice the shard
+/// thread spends compacting, and of the step with its I/O on the simulated
+/// disk, which is the simulator's work, not the shard's.
 #[test]
 #[ignore = "a measurement on the wall clock, run by hand in a release build"]
 fn the_slices_of_compaction() {
@@ -299,24 +300,46 @@ fn the_slices_of_compaction() {
     let store = Store::with_limit(1, Faults::default(), &pool, 8 << 30);
     let mut shard = Shard::with(store, Manifest::new(PARTS_MAX), &pool, WORST);
     let mut random = SplitMix64(0x0057_0125);
-    let mut tasks = Histogram::new();
+    let (mut steps, mut tasks) = (Histogram::new(), Histogram::new());
+    let mut over = 0;
     for op in 1..=ops {
         loop {
             let start = Instant::now();
-            let stepped = shard.compact_step(0).unwrap();
-            tasks.record(start.elapsed().as_nanos() as u64);
-            if !stepped {
-                break;
+            let mut block = pool.acquire().expect("a buffer");
+            let content = &mut block.bytes_mut().expect("unshared")[HEADER_SIZE..BLOCK_SIZE];
+            let io = shard.trees[0].compact_step(&mut shard.store.set, content);
+            let step = start.elapsed().as_nanos() as u64;
+            match io {
+                None => break,
+                Some(Io::Read(reference, kind)) => {
+                    drop(block);
+                    let read = shard.store.read(reference, kind).expect("reads back");
+                    shard.trees[0].compact_read(&read.bytes()[HEADER_SIZE..BLOCK_SIZE]);
+                }
+                Some(Io::Write(address, kind)) => {
+                    let reference = shard.store.write(address, kind, block).expect("no crash");
+                    shard.trees[0].compact_written(reference);
+                }
             }
+            steps.record(step);
+            tasks.record(start.elapsed().as_nanos() as u64);
+            over += u64::from(step >= SLICE);
         }
         shard.apply(1, op, &worst_row(&mut random, op)).unwrap();
     }
+    let quantiles = |h: &Histogram| {
+        format!(
+            "p50 {} ns, p99.9 {} ns, max {} ns",
+            h.quantile(500_000),
+            h.quantile(999_000),
+            h.max()
+        )
+    };
     println!(
-        "{ops} ops, {} tasks: p50 {} ns, p99.9 {} ns, max {} ns",
-        tasks.count(),
-        tasks.quantile(500_000),
-        tasks.quantile(999_000),
-        tasks.max()
+        "{ops} ops, {} steps; the tree's step: {}, {over} of 1 ms or more; with the simulated I/O: {}",
+        steps.count(),
+        quantiles(&steps),
+        quantiles(&tasks)
     );
-    assert!(tasks.max() < SLICE, "a task ran {} ns", tasks.max());
+    assert!(steps.max() < SLICE, "a step ran {} ns", steps.max());
 }

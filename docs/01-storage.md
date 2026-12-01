@@ -161,7 +161,7 @@ Differences from PAR:
   |---|---|
   | 0 | Checksum of bytes 16 to the end of the block, 128 bits |
   | 16 | The block's own address, `u64` |
-  | 24 | Block type, `u8`: 1 manifest, 2 free set, 3 client session table, 4 part header, 5 part data (4 and 5 hold the minimal part of section 3, Flush, until T1.3.1 defines the part format) |
+  | 24 | Block type, `u8`: 1 manifest, 2 free set, 3 client session table, 4 part header, 5 part data (4 and 5 hold the minimal part of section 3, Flush, until the tree writes parts of the format of section 4) |
   | 25 | Zero, 7 bytes |
 
   The layout is part of format version 2 (superblock) and needs no version bump: no file of that version held a block before it was defined. A write seals the header into the caller's buffer and writes the whole block from it. There is no read by address alone: a read takes the reference and the type it expects, reads the whole block into the caller's buffer with one device read, and checks it there, in this order, each failure its own typed error: the block matches its own checksum (bit rot, a torn write), that checksum is the reference's (a lost or misdirected write, a misdirected read), the address is the reference's, and the type is the expected one. The bytes reach the caller only after every check; a failed read reports the reference it expected, which is what repair from peers (T2.2.6) requests. The grid's table of operations in flight is sized when it is built; beyond it, or when the backend is full, a read or write is refused and handed back. A failed write stops the process (decision 0003). The grid does not fsync: a written block is durable only after a later fsync, which the checkpoint (section 7) issues before the superblock names the block.
@@ -271,11 +271,13 @@ part
  │                     level, per-column stats, references to the blocks below
  ├─ filter blocks:     split-block bloom (or ribbon) over primary keys
  ├─ key index blocks:  sparse: first key of each key chunk -> row ordinal
- ├─ group index blocks: per column group: ordinal -> (block ref, offset,
- │                     length, chunk checksum)
+ ├─ ordinal index blocks: per key chunk and per chunk of each column group:
+ │                     first ordinal -> (block, offset, length, chunk checksum)
  ├─ skip-index blocks: per chunk min/max per column; optional bloom/set
- └─ data blocks:       encoded chunks, several per block, one group per block
+ └─ data blocks:       encoded chunks, several per block, packed in order
 ```
+
+Version 1 of the format (T1.3.1) has the header, key index, ordinal index and data blocks; filters (T1.3.4) and skip indexes (T6.1.3) come later. Its field-by-field layout is under Format, version 1, below.
 
 ### Column groups and layout (revised 2026-11-17)
 
@@ -298,6 +300,65 @@ Expected device reads for a point read that misses the caches, per level that pa
 - **Hidden columns:** `_ts` (commit timestamp, u64) on every table; `_tombstone` (bool) on versioned tables.
 - **Nullable columns:** a validity bitmap chunk next to the value chunk.
 - **Variable-length columns:** offsets chunk plus bytes chunk.
+
+### Format, version 1
+
+`granite_columnar::part`. A part is written from rows in strictly ascending key order, each a key of at most 528 bytes (section 3, Manifest) and the values of every column. Column 0 is `_ts`, a `u64`; the table's columns follow in declaration order (document 03 section 1), each of a fixed width in bytes, at least 1, and a row of at most 65,536 bytes, `_ts` included. A part has 1 to 1,025 columns: the table's at most 1,024 and `_ts`. Its groups follow the table's layout: `row` is one group of every column, `_ts` first; `columnar` is one group per column, `_ts` the first; `groups(...)` is the declared groups in order, `_ts` added at the head of the first. Nullable and variable-length columns (T1.3.3) and every codec but plain (T1.3.2) are not in version 1.
+
+The rows are cut into chunks, numbered by row ordinal from 0:
+
+- Key chunks: the keys, each a length (`u16`) and its bytes, in order; a chunk takes keys while it stays within 32 KiB, and always at least one.
+- Group chunks: for each group, a run of consecutive rows: 8,192 rows, or fewer if they would not fit a block (131,040 bytes), for a group of one column; 32 KiB divided by the group's row width, at least 1, for a group of several. The last chunk takes the rows left. So a chunk of a group of several columns is at most 64 KiB. Inside a chunk the group's columns follow each other in the group's order, each its values for the chunk's rows, plain: the value's bytes, as document 03 section 2.2 stores them.
+
+The part's blocks besides its header are numbered from 0, in this order. Every block is a grid block of the part's type (section 2, Grid): the header block type 4, all others type 5. Every field is little-endian and every unused byte is zero.
+
+1. **Data blocks.** Every chunk in order, the key chunks first and then each group's chunks in group order, packed one after another from the start of a block; a chunk never spans two blocks, and one that does not fit the rest of a block starts the next. A block may hold chunks of several groups.
+2. **Key index blocks.** The first key of each key chunk, in order. A block holds an entry count (`u32`), at least 1, then the entries, each a key length (`u16`) and the key; an entry that does not fit starts the next block.
+3. **Ordinal index blocks.** One entry of 40 bytes per chunk, in the order of the data blocks: the key chunks, then each group's. Entry k is at byte 40 (k mod 3,276) of block k div 3,276 of the ordinal index.
+
+   | Offset | Field |
+   |---|---|
+   | 0 | First row ordinal of the chunk, `u64` |
+   | 8 | Rows in the chunk, `u32`, at least 1 |
+   | 12 | The data block holding the chunk, `u32` |
+   | 16 | Offset of the chunk in the block's content, `u32` |
+   | 20 | Length of the chunk, `u32`, at least 1 |
+   | 24 | Checksum of the chunk's bytes, `u128` |
+
+The header block, which the manifest names. A part has at most 4,644 blocks besides it, as many references as the largest header has room for.
+
+| Offset | Field |
+|---|---|
+| 0 | Format version, `u16`: 1 |
+| 2 | Level the part was written for, `u8`, 0 to 6 |
+| 3 | Zero, 1 byte |
+| 4 | Columns C, `u16`, 1 to 1,025 |
+| 6 | Groups G, `u16`, 1 to C |
+| 8 | Schema version the part was written with, `u64` |
+| 16 | Rows, `u64`, at least 1 |
+| 24 | Smallest `_ts`, `u64` |
+| 32 | Largest `_ts`, `u64` |
+| 40 | Data blocks, `u32`, at least 1 |
+| 44 | Key index blocks, `u32`, at least 1 |
+| 48 | Ordinal index blocks, `u32`: the entries divided by 3,276, rounded up |
+| 52 | Key chunks, `u32`, at least 1 |
+| 56 | Length of the first key, `u16` |
+| 58 | Length of the last key, `u16` |
+| 60 | Zero, 4 bytes |
+| 64 | The first key, then the last |
+| then | C columns in order, each: width in bytes `u16`, then its statistic: the bytes its values take in the part's chunks, `u64` |
+| then | G groups in order, each: its column count `u16`, its chunk count `u32` (at least 1), its columns (`u16` each) in the order stored |
+| then | The references of blocks 0 on, each: address `u64`, checksum `u128` |
+
+Every column is in exactly one group. The format version comes first so that a reader refuses a part of a version it does not know before it reads anything else.
+
+Reading. A reader is given the header block's content and the contents of the blocks it names, verified by the grid against their references, and still trusts nothing in them: every count, offset and length is checked before it is used, every chunk against the checksum of its entry before it is decoded, and a part that breaks any rule above is refused with a typed error, never a panic. Reading the whole part also checks that the chunks of each sequence follow each other from ordinal 0 to the part's rows, that the keys ascend and the key index matches the key chunks, and that the header's key range, timestamp range and statistics are those of the rows. A chunk is decoded from its entry, its block's bytes and the header's schema alone, so a chunk is read without reading any other.
+
+Schema changes. The header records the schema version and the columns the part was written with. After a column is added (document 03 section 1), a part written before it is read with the new column taking its default in every row; the columns are matched by position, so a part's columns are a prefix of the table's.
+
+Writing the same rows with the same schema and level gives the same bytes, and the same blocks give the same references once written at the same addresses. Rows that would need more than 4,644 blocks are refused with a typed error. Writing parts into the tree, in place of the minimal part of section 3, is not yet done: the flush and compaction still write the minimal part.
+
+Version 1 needs no superblock format bump: no file of format version 2 held a part block of this format before it was defined.
 
 ### Read paths
 

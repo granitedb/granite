@@ -13,3 +13,9 @@ workspace = true
 
 [dependencies]
 granite-lsm.workspace = true
+granite-base.workspace = true
+granite-storage.workspace = true
+
+[dev-dependencies]
+# SplitMix64 for the random tests.
+granite-io.workspace = true

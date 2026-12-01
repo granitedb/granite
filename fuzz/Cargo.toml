@@ -23,6 +23,7 @@ granite-storage = { path = "../crates/storage" }
 granite-query = { path = "../crates/query" }
 granite-protocol = { path = "../crates/protocol" }
 granite-types = { path = "../crates/types" }
+granite-columnar = { path = "../crates/columnar" }
 # The header decoder target writes and compares header bytes.
 zerocopy = "0.8.63"
 
@@ -94,6 +95,13 @@ bench = false
 [[bin]]
 name = "grid_read"
 path = "fuzz_targets/grid_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "part_read"
+path = "fuzz_targets/part_read.rs"
 test = false
 doc = false
 bench = false

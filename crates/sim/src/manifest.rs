@@ -65,6 +65,9 @@ pub struct Committed {
 /// `flush` scenario (`crate::flush`) writes its parts through it too.
 pub struct Store<'a> {
     pub disk: Disk,
+    /// The disk's clock, moved on when a completion waits for latency.
+    sim: Scheduler<()>,
+    limit: u64,
     grid: Grid,
     pub set: FreeSet,
     pool: &'a MessagePool,
@@ -78,13 +81,20 @@ pub struct Store<'a> {
 impl<'a> Store<'a> {
     /// An empty store on a fresh disk of one replica, with `faults`.
     pub fn new(seed: u64, faults: Faults, pool: &'a MessagePool) -> Store<'a> {
+        Store::with_limit(seed, faults, pool, LIMIT)
+    }
+
+    /// The same, with a grid of at most `limit` bytes.
+    pub fn with_limit(seed: u64, faults: Faults, pool: &'a MessagePool, limit: u64) -> Store<'a> {
         let mut sim = Scheduler::<()>::new(seed, 1);
         let s = FORMAT.sector_size;
         let group = Group::new(1, 1, [s, s, s, 0]);
         Store {
             disk: Disk::new(&group, 0, GRID_OPS as usize + 1, faults, &mut sim),
+            sim,
+            limit,
             grid: Grid::new(TAG, GRID_OPS),
-            set: FreeSet::new(GridSize::new(0, LIMIT)),
+            set: FreeSet::new(GridSize::new(0, limit)),
             pool,
             in_flight: 0,
             committed: Committed::default(),
@@ -103,16 +113,27 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
+    /// The next completion, moving the clock on to it when it waits for
+    /// latency.
+    fn poll(&mut self) -> Completion {
+        loop {
+            if let Some(completion) = self.disk.poll() {
+                return completion;
+            }
+            let at = self.disk.ready_at().expect("an operation in flight");
+            self.sim.schedule(at, ()).expect("room");
+            self.sim.step().expect("the wake-up");
+        }
+    }
+
     /// Grows the grid when the free set asks to, before an op.
     pub fn grow(&mut self) -> Result<(), Crashed> {
         if let Some(size) = self.set.growth() {
+            self.wait()?;
             self.disk.grow_grid(GROW, size).expect("room");
             self.step()?;
-            let grown = self.disk.poll();
-            assert!(matches!(
-                grown,
-                Some(Completion::Grown { result: Ok(()), .. })
-            ));
+            let grown = self.poll();
+            assert!(matches!(grown, Completion::Grown { result: Ok(()), .. }));
             self.set.grown();
         }
         Ok(())
@@ -121,7 +142,7 @@ impl<'a> Store<'a> {
     /// Completes one write in flight.
     fn complete(&mut self) -> Result<(), Crashed> {
         self.step()?;
-        let completion = self.disk.poll().expect("a write is due");
+        let completion = self.poll();
         assert!(matches!(
             self.grid.complete(completion),
             Event::Written { .. }
@@ -189,8 +210,8 @@ impl<'a> Store<'a> {
         self.disk.fsync(FSYNC).expect("room");
         self.step()?;
         assert!(matches!(
-            self.disk.poll(),
-            Some(Completion::Fsync { result: Ok(()), .. })
+            self.poll(),
+            Completion::Fsync { result: Ok(()), .. }
         ));
         self.step()?;
         self.committed = Committed {
@@ -204,13 +225,15 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
-    /// Reads the block `reference` names, of `kind`.
+    /// Reads the block `reference` names, of `kind`, after the writes in
+    /// flight, which must not reach the crash step.
     pub fn read(&mut self, reference: Reference, kind: BlockType) -> Result<Message, ReadError> {
+        self.wait().expect("no crash before a read");
         let buffer = self.buffer();
         self.grid
             .read(&mut self.disk, reference, kind, buffer)
             .expect("room");
-        let completion = self.disk.poll().expect("a read is due");
+        let completion = self.poll();
         let Event::Read { result, .. } = self.grid.complete(completion) else {
             panic!("a read");
         };
@@ -222,7 +245,7 @@ impl<'a> Store<'a> {
     pub fn recover(&mut self) {
         self.grid = Grid::new(TAG, GRID_OPS);
         self.in_flight = 0;
-        self.set = FreeSet::new(GridSize::new(0, LIMIT));
+        self.set = FreeSet::new(GridSize::new(0, self.limit));
         let mut next = self.committed.free_set;
         while next.address != 0 {
             let block = self

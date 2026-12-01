@@ -273,24 +273,49 @@ impl Manifest {
     /// Calls `found` with every part of `tree` that overlaps the keys from
     /// `min` to `max`, newest first, and in key order within a level.
     pub fn for_range(&self, tree: u32, min: &[u8], max: &[u8], mut found: impl FnMut(&Part)) {
-        assert!(min <= max);
-        for (&(_, level), parts) in self.levels.range((tree, 0)..(tree, LEVELS)) {
-            let overlaps = |p: &&Part| p.key_min[..] <= *max && *min <= p.key_max[..];
-            if level == 0 {
-                parts.values().filter(overlaps).for_each(&mut found);
-                continue;
-            }
-            let first = parts
-                .range::<[u8], _>((Unbounded, Included(min)))
-                .next_back();
-            let rest = parts.range::<[u8], _>((Excluded(min), Included(max)));
-            first
-                .into_iter()
-                .chain(rest)
-                .map(|(_, p)| p)
-                .filter(overlaps)
-                .for_each(&mut found);
+        for level in 0..LEVELS {
+            self.overlapping(tree, level, min, max).for_each(&mut found);
         }
+    }
+
+    /// The parts of `level` of `tree`, newest first in level 0, by key below.
+    pub fn level(&self, tree: u32, level: u8) -> impl DoubleEndedIterator<Item = &Part> {
+        self.levels
+            .get(&(tree, level))
+            .into_iter()
+            .flat_map(BTreeMap::values)
+    }
+
+    /// The parts of `level` of `tree` that overlap the keys from `min` to
+    /// `max`, in the order of [`Manifest::level`]; below level 0 it looks up
+    /// only those.
+    pub fn overlapping<'a>(
+        &'a self,
+        tree: u32,
+        level: u8,
+        min: &'a [u8],
+        max: &'a [u8],
+    ) -> impl Iterator<Item = &'a Part> {
+        assert!(min <= max);
+        let overlaps = move |p: &&Part| p.key_min[..] <= *max && *min <= p.key_max[..];
+        let parts = self.levels.get(&(tree, level));
+        let all = parts
+            .filter(|_| level == 0)
+            .into_iter()
+            .flat_map(BTreeMap::values);
+        let below = parts
+            .filter(|_| level > 0)
+            .into_iter()
+            .flat_map(move |parts| {
+                let first = parts
+                    .range::<[u8], _>((Unbounded, Included(min)))
+                    .next_back();
+                first
+                    .into_iter()
+                    .chain(parts.range::<[u8], _>((Excluded(min), Included(max))))
+                    .map(|(_, p)| p)
+            });
+        all.chain(below).filter(overlaps)
     }
 
     /// Starts a checkpoint: takes from `set` the blocks for the changes since

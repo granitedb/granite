@@ -3,7 +3,8 @@
 //! `Error`.
 //!
 //! The first 8 input bytes seed a small random part: a layout, 1 to 8
-//! columns of 1 to 16 bytes and 1 to 300 rows. The rest are edits of six
+//! columns of 1 to 15 bytes or now and then up to 2,000, 1 to 300 rows
+//! with keys of up to 9, 65 or 528 bytes, and a level. The rest are edits of six
 //! bytes: a block (`u8`, modulo the part's blocks, 0 the header), an offset
 //! in it (`u32`, little-endian, modulo the content size) and a mask to xor
 //! there. The part is read as edited, and again after every ordinal index
@@ -33,8 +34,13 @@ fuzz_target!(|data: &[u8]| {
     }
     let mut rng = SplitMix64(u64::from_le_bytes(data[..8].try_into().unwrap()));
     let columns = 1 + rng.next_u64() % 8;
+    // Now and then a wide column, so a single-column group needs several
+    // chunks and the data several blocks.
     let widths: Vec<u16> = (0..columns)
-        .map(|_| 1 + (rng.next_u64() % 16) as u16)
+        .map(|_| match rng.next_u64() % 16 {
+            0 => 1 + (rng.next_u64() % 2_000) as u16,
+            n => n as u16,
+        })
         .collect();
     let layout = match rng.next_u64() % 3 {
         0 => Layout::Row,
@@ -50,10 +56,12 @@ fuzz_target!(|data: &[u8]| {
         ),
     };
     let schema = Schema::new(rng.next_u64(), &widths, layout);
+    // Long keys make several key chunks.
+    let key_max = [8, 64, 527][rng.next_u64() as usize % 3];
     let rows: Vec<(Vec<u8>, Vec<u8>)> = (0..1 + rng.next_u64() % 300)
         .map(|i| {
             let mut key = (i as u16).to_be_bytes().to_vec();
-            key.extend((0..rng.next_u64() % 8).map(|_| rng.next_u64() as u8));
+            key.extend((0..rng.next_u64() % key_max).map(|_| rng.next_u64() as u8));
             (
                 key,
                 (0..schema.width()).map(|_| rng.next_u64() as u8).collect(),
@@ -61,7 +69,7 @@ fuzz_target!(|data: &[u8]| {
         })
         .collect();
     let borrowed: Vec<(&[u8], &[u8])> = rows.iter().map(|(k, v)| (&k[..], &v[..])).collect();
-    let mut part = write(&schema, 0, &borrowed).unwrap();
+    let mut part = write(&schema, (rng.next_u64() % 7) as u8, &borrowed).unwrap();
     part.header.blocks = (1..=part.blocks.len() as u64)
         .zip(&part.blocks)
         .map(|(address, b)| Reference {

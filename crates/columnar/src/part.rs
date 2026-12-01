@@ -512,6 +512,10 @@ impl Header {
             || blocks > BLOCKS_MAX as u64
             || header.chunks.contains(&0)
             || u64::from(ordinal_index_blocks) != header.entries().div_ceil(ENTRIES as u64)
+            // Every value is in a data block, so a reader never allocates
+            // more for the rows than the blocks hold.
+            || rows.saturating_mul(header.schema.width() as u64)
+                > u64::from(data_blocks) * CONTENT_SIZE as u64
         {
             return Err(Error::Corrupt("block and chunk counts"));
         }

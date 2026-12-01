@@ -270,7 +270,8 @@ part
  ├─ part header block: schema version, row count, key range, timestamp range,
  │                     level, per-column stats, references to the blocks below
  ├─ filter blocks:     split-block bloom (or ribbon) over primary keys
- ├─ key index blocks:  sparse: first key of each key chunk -> row ordinal
+ ├─ key index blocks:  sparse: first key of each key chunk; the chunk's
+ │                     ordinal index entry gives its first row ordinal
  ├─ ordinal index blocks: per key chunk and per chunk of each column group:
  │                     first ordinal -> (block, offset, length, chunk checksum)
  ├─ skip-index blocks: per chunk min/max per column; optional bloom/set
@@ -352,7 +353,7 @@ The header block, which the manifest names. A part has at most 4,644 blocks besi
 
 Every column is in exactly one group. The format version comes first so that a reader refuses a part of a version it does not know before it reads anything else.
 
-Reading. A reader is given the header block's content and the contents of the blocks it names, verified by the grid against their references, and still trusts nothing in them: every count, offset and length is checked before it is used, every chunk against the checksum of its entry before it is decoded, and a part that breaks any rule above is refused with a typed error, never a panic. Reading the whole part also checks that the chunks of each sequence follow each other from ordinal 0 to the part's rows, that the keys ascend and the key index matches the key chunks, and that the header's key range, timestamp range and statistics are those of the rows. A chunk is decoded from its entry, its block's bytes and the header's schema alone, so a chunk is read without reading any other.
+Reading. A reader is given the header block's content and the contents of the blocks it names, verified by the grid against their references, and still trusts nothing in them: every count, offset and length is checked before it is used, every chunk against the checksum of its entry before it is decoded, the header's rows times the row width may not exceed the bytes of the data blocks, so no allocation is larger than the blocks justify, and a part that breaks a rule the reader relies on is refused with a typed error, never a panic. The rules that only the writer keeps (where chunks are cut and packed, and the zero bytes outside the header) are not checked by the reader; the block checksums cover them. Reading the whole part also checks that the chunks of each sequence follow each other from ordinal 0 to the part's rows, that the keys ascend and the key index matches the key chunks, and that the header's key range, timestamp range and statistics are those of the rows. A chunk is decoded from its entry, its block's bytes and the header's schema alone, so a chunk is read without reading any other.
 
 Schema changes. The header records the schema version and the columns the part was written with. After a column is added (document 03 section 1), a part written before it is read with the new column taking its default in every row; the columns are matched by position, so a part's columns are a prefix of the table's.
 

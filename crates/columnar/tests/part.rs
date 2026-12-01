@@ -187,17 +187,33 @@ fn round_trips(kind: u64) {
             "case {case}"
         );
 
-        // The chunk bounds.
+        // The chunk bounds, and the chunking rule exactly.
         let h = &part.header;
         let entries = entries(&part);
+        for e in &entries[..h.key_chunks as usize] {
+            let next = rows.get((e.first + u64::from(e.rows)) as usize);
+            assert!(e.rows == 1 || e.length as usize <= TARGET);
+            assert!(next.is_none_or(|(key, _)| e.length as usize + 2 + key.len() > TARGET));
+        }
         let mut k = h.key_chunks as usize;
         for (group, &chunks) in schema.groups.iter().zip(&h.chunks) {
-            for e in &entries[k..k + chunks as usize] {
+            let w: usize = group
+                .iter()
+                .map(|&c| usize::from(schema.widths[usize::from(c)]))
+                .sum();
+            let per = if group.len() == 1 {
+                CHUNK_ROWS_MAX.min(CONTENT_SIZE / w)
+            } else {
+                (TARGET / w).max(1)
+            };
+            for (i, e) in entries[k..k + chunks as usize].iter().enumerate() {
                 if group.len() == 1 {
                     assert!(e.rows as usize <= CHUNK_ROWS_MAX);
                 } else {
                     assert!(e.length as usize <= 2 * TARGET);
                 }
+                let last = i + 1 == chunks as usize;
+                assert!(e.rows as usize == per || (last && e.rows as usize <= per));
             }
             k += chunks as usize;
         }
@@ -374,6 +390,22 @@ fn an_unknown_version_is_refused() {
         header[..2].copy_from_slice(&version.to_le_bytes());
         assert_eq!(Header::decode(&header), Err(Error::Version(version)));
     }
+}
+
+/// A header whose rows would not fit its data blocks is refused, so a
+/// reader never allocates for rows the blocks cannot hold.
+#[test]
+fn rows_wider_than_the_data_blocks_are_refused() {
+    let rows = golden_rows();
+    let mut part = write(&Schema::new(3, &[4, 1, 8], Layout::Row), 0, &borrow(&rows)).unwrap();
+    let mut header = part.header.clone();
+    seal(&mut part);
+    header.blocks = part.header.blocks.clone();
+    header.rows = CONTENT_SIZE as u64 / header.schema.width() as u64 + 1;
+    assert_eq!(
+        Header::decode(&header.encode()),
+        Err(Error::Corrupt("block and chunk counts"))
+    );
 }
 
 #[test]

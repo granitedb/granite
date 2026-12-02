@@ -232,9 +232,48 @@ A part has at most 5,459 data blocks, so a memtable holds at most what fills the
 
 ### Levels
 
-- Level 0: parts flushed from the memtable, may overlap.
-- Levels 1..L: non-overlapping parts, each level 8x the previous (growth factor to benchmark).
-- Tiered-into-levelled compaction: a part from level N is merged with overlapping parts in level N+1.
+- Level 0: parts flushed from the memtable, may overlap; it is kept at 1 part.
+- Levels 1 to 6: non-overlapping parts, each level 8x the previous (growth factor to benchmark): level N is kept at 8^N parts.
+- Levelled compaction: a part from level N is merged with the overlapping parts in level N+1 (Compaction, below).
+
+### Compaction
+
+`granite_lsm::compaction`, driven by `granite_lsm::tree`. A compaction merges one part of level N with every part of level N+1 that overlaps it, and writes the result as new parts of level N+1. On equal keys the row of level N wins, since it is newer. The inputs are read block by block in key order. Output parts are cut at a fixed number of rows per tree, `rows_max`. A flushed part has at most `rows_max` rows too, because the memtable refuses a new key beyond that with the same typed error as when its arena is full. So a compaction of k + 1 inputs writes at most k + 1 parts.
+
+**Which part.** Each level has a target: 1 part for level 0, 8^N parts for level N. A compaction starts out of a level only when the level holds more parts than its target. From level 0 it takes the oldest part (the largest timestamp maximum comes first, so the last part). From a deeper level it takes the part that overlaps the fewest parts of the next level, and the first in key order when several tie. The choice reads only the manifest.
+
+**When.** Each compaction interval (32 ops) is split into two halves:
+
+- The first half compacts out of levels 0, 2 and 4.
+- The second half compacts out of levels 1, 3 and 5.
+
+So no level is read by one compaction while another writes it. At the start of a half, after the beat (section 3, Flush), the tree starts a compaction out of each such level that is over its target, in level order. Each compaction reserves its blocks in the free set before it starts, in that same order:
+
+- a header block and at most `rows_max` data blocks for each input part;
+- and no more than the bytes can need: for D input data blocks and m inputs, `floor(D * S / (S - L + 1)) + 2m`, where S = 131,032 is the bytes of rows a data block holds and L the longest row.
+
+The beat at the end of the half installs each compaction. One manifest change removes the inputs and adds the outputs. The inputs' blocks are released (free once the next checkpoint is durable, section 2), and the rest of the reservation is given back. If the manifest lacks room for the outputs, the beat is refused with a typed error and changes nothing. At a checkpoint op the half's compactions start after the checkpoint is durable, so no reservation spans a checkpoint.
+
+**Pacing.** Between the start and the end of a half, the compaction runs in steps. A step reads one input block or writes one output block, so it copies at most one block of rows. After every op the shard runs a fixed quota of steps for each tree. There is no timer and no load feedback. The steps take a reservation's blocks lowest first, so every replica writes the same bytes at the same addresses, however its steps fall. The quota is the most steps the compactions of one half can take, divided by the half's 16 ops. A step that is still left at the end of the half runs before the beat, which is backpressure on the commit path.
+
+**Bounds.** Let G_N be the target of level N.
+
+- Level N ≥ 1 never holds more than G_N + 1 parts.
+  - Between two starts of the compaction out of level N, one compaction into it is installed. That compaction removes k parts of level N and adds at most k + 1, so the level gains at most 1 part.
+  - The compaction out of level N removes 1 part whenever the level is over its target.
+- Level 0 never holds more than G_0 + 2 = 3 parts. It gains one flushed part per interval, and two in the interval of a checkpoint, whose flush lands at the same op as the beat's.
+- A compaction out of level 0 takes at most 1 + (G_1 + 1) = 10 parts.
+- A compaction out of a level N ≥ 1 takes at most 9 parts.
+  - In two levels of disjoint parts, the overlapping pairs number at most the parts of both levels minus 1.
+  - Out of n > G_N parts, the part with the fewest overlaps therefore overlaps at most (n + 8 G_N) / n < 9 parts of the next level.
+- A compaction of i inputs takes at most 2 i (rows_max + 1) steps. The quota covers the larger half:
+  - first half: 2 (10 + 9 + 9)(rows_max + 1) steps;
+  - quota: 56 (rows_max + 1) / 16 steps per op, rounded up.
+
+  An assertion checks every step against this bound.
+- The last level, 6, has no compaction out of it. It holds the tree's data, at most 8^6 + 1 parts. A tree whose data needs more parts there fails the assertion that a compaction out of level 5 takes at most 9 parts.
+
+`bench/results/t1-2-4-compaction.md` gives the full argument and the measurements.
 
 ### Manifest
 
@@ -260,6 +299,8 @@ Like the block header, the layout needs no version bump: no file of format versi
 Compaction is driven by op number, not by time or load. Every committed op grants a fixed quota of compaction work, and flushes happen at fixed op intervals. Checkpoints happen every fixed number of ops. Two replicas that have committed the same ops have performed the same compaction steps and allocated the same blocks. This is what makes the grid byte-identical.
 
 Consequence: compaction must be provisioned for the worst case, and it cannot fall behind. If the quota cannot be met by the disk, commit latency rises; that is backpressure by design.
+
+The quota and the half intervals are in "Compaction" above.
 
 ## 4. Part format
 
@@ -412,7 +453,7 @@ Time segments (phase 7): a table may declare a time bucket on a timestamp column
 ## 7. Checkpoint
 
 Every fixed number of ops (bounded by WAL size minus the pipeline and one compaction interval):
-1. Finish the flush the checkpoint op's beat started (section 3, Flush), so the parts hold every row up to the checkpoint op. Then flush pending manifest changes and then the free set to grid blocks (the manifest takes its blocks from the free set before the free set is encoded).
+1. Finish the flush the checkpoint op's beat started (section 3, Flush), so the parts hold every row up to the checkpoint op. The beat has installed the compactions of the half that ends at the checkpoint op. The next half's compactions start only after the checkpoint is durable (section 3, Compaction). Then flush pending manifest changes and then the free set to grid blocks (the manifest takes its blocks from the free set before the free set is encoded).
 2. Write the client-session table.
 3. Write the superblock with the new roots and checkpoint op.
 4. Released blocks become reusable.

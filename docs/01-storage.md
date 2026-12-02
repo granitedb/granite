@@ -211,7 +211,7 @@ Between beats the flush runs in steps of one block each, the data blocks in key 
 
 The checkpoint (section 7) holds every row up to its op: at the checkpoint op, the shard runs the flush the beat started to its end and finishes it before step 1, so no reservation spans the checkpoint. Recovery rebuilds the memtables by replaying the ops after the checkpoint; a flush cut short by a crash leaves blocks that the recovered free set holds as free.
 
-Until the part format of section 4 exists (T1.3.1), a flush writes a minimal part: its rows, in key order, packed into data blocks, a row never split across two, and a header block that lists them. A row is at most 6 + 528 + 65,536 bytes, so it always fits a data block. Content of a data block (type 5), after the block header, little-endian, every unused byte zero:
+Until the tree writes parts of the format of section 4, a flush and a compaction (Compaction, below) write a minimal part: its rows, in key order, packed into data blocks, a row never split across two, and a header block that lists them. A row is at most 6 + 528 + 65,536 bytes, so it always fits a data block. Content of a data block (type 5), after the block header, little-endian, every unused byte zero:
 
 | Offset | Field |
 |---|---|
@@ -469,4 +469,5 @@ All pools sized at startup from configuration: block cache, memtable arenas, com
 - TigerBeetle's free-set reservation scheme and compaction pacing ("beats" and "bars"), as a reference for deterministic allocation.
 - Gate G1 experiment, redefined: for tables of 20, 50 and 100 columns at about 1 KiB per row, with point reads uniformly distributed over data of all ages, measure point-read latency, write amplification, space and scan speed for the `row`, `columnar` and a two-group layout. The outcome sets the recommended layout per workload and the chunk byte targets, and tells us whether the columnar projection is needed earlier than phase 6.
 - Filter memory at scale: bits per key against cache budget for a shard holding billions of rows.
+- The row limit and `_ts` (T1.3.3): a row of a part is at most 65,536 bytes with `_ts` (section 4, Format, version 1), but document 03 section 8 allows a table row of 64 KiB without it, so the widest table row does not fit a part. T1.3.3, which maps table rows with variable-length columns into parts, settles it: count `_ts` in the row limit of document 03, or bound a chunk of one row apart.
 - Relocatable parts (T1.3.10) against the grid block header: a block header carries its own grid address, which its checksum covers (section 2, Grid), so moving a part to other addresses rewrites every block's header and checksum, not only the part header. Section 4 must settle this, for example by verifying the part-relative index instead of the grid address for blocks inside a part.

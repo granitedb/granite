@@ -47,9 +47,9 @@ const MAX: [u8; KEY_SIZE_MAX] = [0xff; KEY_SIZE_MAX];
 pub enum Step<'a> {
     /// The next key in order and its newest value.
     Row(&'a [u8], &'a [u8]),
-    /// Read the block and hand its content to [`Scan::read`]. The read
-    /// completes before a checkpoint started after this step is durable,
-    /// which may free the block.
+    /// Read the block and hand its content to [`Scan::read`], which drops
+    /// it if a checkpoint started meanwhile: the block may have been reused.
+    /// A read of an expired scan that fails is not damage.
     Read(Reference, BlockType),
     /// Every row in the range is returned.
     End,

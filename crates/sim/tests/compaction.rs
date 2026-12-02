@@ -8,7 +8,9 @@
 //! The full runs, in a release build:
 //! `GRANITE_FULL=1 cargo test --release --locked -p granite-sim --test compaction -- --nocapture`
 //! runs the model test and the byte identity at their gate sizes;
-//! `GRANITE_WORKLOADS=<first>,<count>` runs part of the 100 workloads.
+//! `GRANITE_WORKLOADS=<first>,<count>` runs part of the 100 workloads, and
+//! `GRANITE_OPS=<n>` and `GRANITE_CASES=<n>` run them, and the model test,
+//! at other sizes.
 //! The worst case and the slices are ignored by default:
 //! `cargo test --release --locked -p granite-sim --test compaction -- --ignored --nocapture`,
 //! with `GRANITE_OPS=<n>` for fewer than 10,000,000 ops.
@@ -48,7 +50,7 @@ fn env(name: &str) -> Option<u64> {
 fn model_test_reads_through_compactions_give_the_model() {
     let seed = 0xc0_4ac7;
     println!("model test seed {seed:#x}");
-    let cases = if full() { 1_000 } else { 2 };
+    let cases = env("GRANITE_CASES").unwrap_or(if full() { 1_000 } else { 2 });
     let pool = MessagePool::new(20);
     let (mut checks, mut reads, mut deepest, mut installed) = (0u64, 0u64, 0, 0u64);
     for case in 0..cases {
@@ -192,7 +194,7 @@ fn instance(
 /// writes complete in other orders and their grids carry other loads.
 #[test]
 fn two_instances_have_byte_identical_files_at_every_checkpoint() {
-    let (first, count, ops) = match std::env::var("GRANITE_WORKLOADS") {
+    let (first, count, mut ops) = match std::env::var("GRANITE_WORKLOADS") {
         Ok(range) => {
             let (first, count) = range.split_once(',').expect("first,count");
             (first.parse().unwrap(), count.parse().unwrap(), 1_000_000)
@@ -200,6 +202,7 @@ fn two_instances_have_byte_identical_files_at_every_checkpoint() {
         Err(_) if full() => (0, 100, 1_000_000),
         Err(_) => (0, 2, 3 * IDENTITY.checkpoint),
     };
+    ops = env("GRANITE_OPS").map_or(ops, |n| n / IDENTITY.checkpoint * IDENTITY.checkpoint);
     let pool = MessagePool::new(20);
     for workload in first..first + count {
         let start = Instant::now();

@@ -1,0 +1,12 @@
+--- a/crates/lsm/src/scan.rs
++++ b/crates/lsm/src/scan.rs
+@@ -188,7 +188,8 @@
+         let (low, high) = (&self.low[..], &self.high[..]);
+         let parts = |level| {
+             manifest
+-                .overlapping(self.tree, level, low, high)
++                .level(self.tree, level)
++                .filter(move |p| p.key_min[..] <= *high && *low <= p.key_max[..] || true)
+                 .filter(|p| within(p.timestamp_min, p.timestamp_max))
+         };
+         for part in parts(0) {

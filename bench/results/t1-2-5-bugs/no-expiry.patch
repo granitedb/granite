@@ -1,0 +1,11 @@
+--- a/crates/lsm/src/scan.rs
++++ b/crates/lsm/src/scan.rs
+@@ -219,7 +219,7 @@
+     pub fn step(&mut self, manifest: &Manifest) -> Step<'_> {
+         assert!(self.pending.is_none(), "the block asked for is read");
+         assert!(self.used > 0, "the scan is started");
+-        if self.expired(manifest) {
++        if self.expired(manifest) && false {
+             return Step::Expired;
+         }
+         for (i, source) in self.sources[..self.used].iter_mut().enumerate() {

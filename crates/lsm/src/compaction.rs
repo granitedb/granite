@@ -25,15 +25,15 @@ const GROWTH: usize = FORMAT.lsm_growth_factor as usize;
 /// Parts level `level` of a tree is kept at: a compaction takes a part out
 /// of it whenever it holds more, at the start of the level's half of the
 /// interval. Level 0 holds 1, each level below 8 times the one above.
-pub fn target(level: u8) -> usize {
-    GROWTH.pow(u32::from(level))
+pub const fn target(level: u8) -> usize {
+    GROWTH.pow(level as u32)
 }
 
 /// Parts level `level` holds at most, at any instant: its target and the
 /// part a flush or a compaction adds before the next compaction out of it
 /// starts, and one more in level 0, where the checkpoint's flush lands in
 /// the same interval as the beat's.
-pub fn parts_bound(level: u8) -> usize {
+pub const fn parts_bound(level: u8) -> usize {
     target(level) + if level == 0 { 2 } else { 1 }
 }
 
@@ -92,8 +92,9 @@ pub fn choose(manifest: &Manifest, tree: u32, level: u8) -> Option<&Part> {
     })
 }
 
-/// The parts of one level read in key order, row by row.
-struct Source {
+/// The parts of one level read in key order, row by row; a scan also
+/// keeps its copy of the memtables' rows in one.
+pub(crate) struct Source {
     /// The parts' headers, and the part being read.
     parts: Vec<Reference>,
     part: usize,
@@ -111,7 +112,7 @@ struct Source {
 }
 
 impl Source {
-    fn new(parts: usize, blocks: usize) -> Source {
+    pub(crate) fn new(parts: usize, blocks: usize) -> Source {
         Source {
             parts: Vec::with_capacity(parts),
             part: 0,
@@ -125,15 +126,15 @@ impl Source {
         }
     }
 
-    fn start(&mut self, parts: &[Part]) {
+    pub(crate) fn start<'a>(&mut self, parts: impl IntoIterator<Item = &'a Part>) {
         self.parts.clear();
-        self.parts.extend(parts.iter().map(|p| p.header));
+        self.parts.extend(parts.into_iter().map(|p| p.header));
         (self.part, self.header, self.left) = (0, false, 0);
     }
 
     /// The block to read before the next row, if any: `None` when a row is
     /// ready or every part is read.
-    fn wants(&mut self) -> Option<(Reference, BlockType)> {
+    pub(crate) fn wants(&mut self) -> Option<(Reference, BlockType)> {
         if self.left > 0 {
             return None;
         }
@@ -149,14 +150,16 @@ impl Source {
     }
 
     /// Takes the block [`Source::wants`] named, noting its address and, for
-    /// a header, those of its data blocks in `blocks`.
-    fn read(&mut self, content: &[u8], blocks: &mut Vec<u64>) {
+    /// a header, those of its data blocks in `blocks`, if given.
+    pub(crate) fn read(&mut self, content: &[u8], blocks: Option<&mut Vec<u64>>) {
         if !self.header {
             let (rows, data) = part::header(content);
             self.data.clear();
             self.data.extend(data);
-            blocks.push(self.parts[self.part].address);
-            blocks.extend(self.data.iter().map(|r| r.address));
+            if let Some(blocks) = blocks {
+                blocks.push(self.parts[self.part].address);
+                blocks.extend(self.data.iter().map(|r| r.address));
+            }
             (self.header, self.block, self.rows) = (true, 0, rows);
             return;
         }
@@ -168,14 +171,36 @@ impl Source {
         self.block += 1;
     }
 
-    fn peek(&self) -> Option<(&[u8], &[u8])> {
+    /// Makes the `count` rows the caller wrote into [`Source::buffer`], in
+    /// strict key order, the source's only rows.
+    pub(crate) fn preload(&mut self, count: u32) {
+        self.parts.clear();
+        (self.part, self.header, self.at, self.left) = (0, false, 0, count);
+    }
+
+    pub(crate) fn buffer(&mut self) -> &mut Vec<u8> {
+        &mut self.buffer
+    }
+
+    /// The row at `at` of the block being read.
+    pub(crate) fn row(&self, at: usize) -> (&[u8], &[u8]) {
+        let (key, value, _) = part::row(&self.buffer, at);
+        (key, value)
+    }
+
+    /// Where the next row starts, if one is ready.
+    pub(crate) fn at(&self) -> Option<usize> {
+        (self.left > 0).then_some(self.at)
+    }
+
+    pub(crate) fn peek(&self) -> Option<(&[u8], &[u8])> {
         (self.left > 0).then(|| {
             let (key, value, _) = part::row(&self.buffer, self.at);
             (key, value)
         })
     }
 
-    fn advance(&mut self) {
+    pub(crate) fn advance(&mut self) {
         let (key, _, end) = part::row(&self.buffer, self.at);
         if self.left > 1 {
             assert!(
@@ -410,8 +435,8 @@ impl Compaction {
     /// header, as the grid verified it.
     pub fn read(&mut self, content: &[u8]) {
         match self.pending.take() {
-            Some(Pending::Upper) => self.upper.read(content, &mut self.blocks),
-            Some(Pending::Lower) => self.lower.read(content, &mut self.blocks),
+            Some(Pending::Upper) => self.upper.read(content, Some(&mut self.blocks)),
+            Some(Pending::Lower) => self.lower.read(content, Some(&mut self.blocks)),
             _ => panic!("a read was asked for"),
         }
     }

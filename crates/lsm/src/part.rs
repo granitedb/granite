@@ -27,6 +27,13 @@ const REFERENCES: usize = 16;
 const REFERENCE: usize = 24;
 /// Data blocks a part has at most: as many as its header lists.
 pub const DATA_BLOCKS_MAX: usize = (CONTENT_SIZE - REFERENCES) / REFERENCE;
+static ZERO: [u8; CONTENT_SIZE] = [0; CONTENT_SIZE];
+
+/// Whether every byte of `bytes`, at most a block's content, is zero; one
+/// comparison, not a loop over bytes, which Miri would run byte by byte.
+pub(crate) fn zero(bytes: &[u8]) -> bool {
+    *bytes == ZERO[..bytes.len()]
+}
 
 /// Writes into `content` the rows of `memtable` from `node` on, as many as
 /// fit, and returns the node after the last written (`0` when every row
@@ -125,10 +132,7 @@ pub fn header(content: &[u8]) -> (u64, impl Iterator<Item = Reference> + '_) {
     );
     let end = REFERENCES + REFERENCE * count;
     assert!(
-        content[12..REFERENCES]
-            .iter()
-            .chain(&content[end..])
-            .all(|&b| b == 0),
+        zero(&content[12..REFERENCES]) && zero(&content[end..]),
         "zero outside the references"
     );
     let references = content[REFERENCES..end]
@@ -146,7 +150,7 @@ pub fn rows(content: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     let (mut left, mut at) = count(content);
     std::iter::from_fn(move || {
         if left == 0 {
-            assert!(content[at..].iter().all(|&b| b == 0), "zero after the rows");
+            assert!(zero(&content[at..]), "zero after the rows");
             return None;
         }
         left -= 1;

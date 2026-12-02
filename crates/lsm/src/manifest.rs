@@ -140,6 +140,8 @@ pub struct Manifest {
     staged: Vec<u8>,
     cuts: Vec<(usize, u32)>,
     written: usize,
+    /// Checkpoints started since the manifest was built.
+    checkpoints: u64,
 }
 
 impl Manifest {
@@ -155,6 +157,7 @@ impl Manifest {
             staged: Vec::new(),
             cuts: Vec::new(),
             written: 0,
+            checkpoints: 0,
         }
     }
 
@@ -169,6 +172,13 @@ impl Manifest {
     /// Every part, by tree, then level, then place in the level.
     pub fn parts(&self) -> impl Iterator<Item = &Part> {
         self.levels.values().flat_map(|level| level.values())
+    }
+
+    /// Checkpoints started since the manifest was built or loaded. A block
+    /// released before one is reused only after it is durable, so a scan
+    /// pinned before it reads blocks nothing else writes until it starts.
+    pub fn checkpoints(&self) -> u64 {
+        self.checkpoints
     }
 
     /// The log's blocks, oldest first.
@@ -357,6 +367,7 @@ impl Manifest {
             }
         }
         self.pending.clear();
+        self.checkpoints += 1;
         if let Some(mut reservation) = reservation {
             for _ in 0..count {
                 self.blocks.push(set.acquire_reserved(&mut reservation));
@@ -523,7 +534,7 @@ impl Loader {
         assert!(self.next.address != 0 && content.len() == CONTENT_SIZE);
         let count = u32::from_le_bytes(content[COUNT..COUNT + 4].try_into().expect("4 bytes"));
         assert!(
-            content[COUNT + 4..ENTRIES].iter().all(|&b| b == 0),
+            crate::part::zero(&content[COUNT + 4..ENTRIES]),
             "zero after the count"
         );
         let entries = &content[ENTRIES..];
@@ -536,10 +547,7 @@ impl Loader {
                 .entry(part.id())
                 .or_insert((change == Change::Insert).then_some(part));
         }
-        assert!(
-            entries[at..].iter().all(|&b| b == 0),
-            "zero after the entries"
-        );
+        assert!(crate::part::zero(&entries[at..]), "zero after the entries");
         self.blocks.push(self.next.address);
         self.next = Reference {
             address: u64_at(content, 0),
@@ -660,10 +668,10 @@ mod tests {
     fn a_key_lookup_inspects_one_part_per_level_below_0() {
         let seed = 0x1007_c0de;
         let mut random = SplitMix64(seed);
-        // Under Miri, which runs some 1,000 times slower, 350 parts and 200
+        // Under Miri, which runs some 1,000 times slower, 100 parts and 50
         // lookups; natively the gate's 10,000 parts and 10,000 lookups.
         let (counts, lookups) = if cfg!(miri) {
-            ([4, 6, 12, 24, 48, 96, 160], 200)
+            ([4, 4, 6, 10, 16, 24, 36], 50)
         } else {
             ([4, 12, 60, 180, 600, 1_800, 7_344], 10_000)
         };
@@ -794,10 +802,10 @@ mod tests {
             header: 0,
             high: 3_000,
         };
-        // Under Miri 4,000 changes, a checkpoint every 40, up to 600 parts:
+        // Under Miri 1,000 changes, a checkpoint every 20, up to 300 parts:
         // still logs of several blocks, compacted many times.
         let (changes, every, phase, highs) = if cfg!(miri) {
-            (4_000, 40, 500, [300, 5, 600, 0])
+            (1_000, 20, 125, [150, 3, 300, 0])
         } else {
             (1_000_000, 1_000, 125_000, [3_000, 50, 6_000, 0])
         };

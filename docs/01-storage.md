@@ -415,7 +415,16 @@ Because point reads hit data of any age uniformly, deep levels matter as much as
 - **Row cache:** a fixed-size cache of decoded latest versions by primary key, per shard, for hot rows such as balances in derived tables. Invalidated by writes on the same thread, so it needs no locking.
 - **Parallel I/O:** all chunk reads for one lookup, and all lookups in one batch, are submitted to io_uring together.
 
-Scan: merge iterators across memtables and parts, with granule pruning by skip indexes, reading only requested column chunks.
+Scan: `granite_lsm::scan`, a k-way merge of a tree's memtables and parts, the newest source first on equal keys: the memtables, the level-0 parts newest first, then one source per deeper level, whose parts are disjoint and read in key order. A range has a lower and an upper bound, each absent, inclusive or exclusive, and a time range.
+
+- Snapshot. When it starts, a scan pins the parts whose key range meets its range and whose timestamp range meets its time range, and copies the memtables' rows in its range (the memtable delta of document 05 section 4). The copy goes into a buffer of twice a memtable's capacity, allocated when the scan is built; a row takes fewer bytes there than in a memtable's arena, so the copy always fits. A part outside the ranges is never opened. A write, flush or compaction after the start changes nothing the scan returns.
+- Steps. The scan does no I/O. A step returns the next row or a block to read. It merges one row, or skips at most one data block's rows below the range, so the caller yields between steps. After the start it allocates nothing.
+- Expiry: one snapshot per checkpoint interval. A compaction releases the blocks of the parts it removes, and a released block is reused only after the next checkpoint is durable (section 2, Free set). So a scan reads its snapshot until a checkpoint starts. It checks twice:
+  - when a step would ask for a block, it returns `Expired` instead;
+  - when a read completes, the scan drops the bytes and returns `Expired` if a checkpoint has started since the pin. A read issued before the checkpoint may complete after it is durable and after a write to the reused block. An expired scan's read that fails its checksum is therefore not taken for damage.
+
+  The caller starts a new scan after the last key it returned and gets every later row once. Holding blocks back for open scans instead would make the free set depend on which scans ran on a replica, and the grids would differ.
+- Until rows carry `_ts`, a time range selects whole memtables and parts. The minimal part of section 3 has no key index, so a seek reads a part from its first data block. Granule pruning by skip indexes (T6.1.3) and reading only the requested column chunks come with the part format.
 
 ### Level-dependent encoding
 
@@ -456,7 +465,7 @@ Every fixed number of ops (bounded by WAL size minus the pipeline and one compac
 1. Finish the flush the checkpoint op's beat started (section 3, Flush), so the parts hold every row up to the checkpoint op. The beat has installed the compactions of the half that ends at the checkpoint op. The next half's compactions start only after the checkpoint is durable (section 3, Compaction). Then flush pending manifest changes and then the free set to grid blocks (the manifest takes its blocks from the free set before the free set is encoded).
 2. Write the client-session table.
 3. Write the superblock with the new roots and checkpoint op.
-4. Released blocks become reusable.
+4. Released blocks become reusable. A scan pinned before the checkpoint started has expired by then (section 4, Read paths).
 
 Recovery: open superblock, load manifest and free set, replay WAL prepares after the checkpoint op.
 

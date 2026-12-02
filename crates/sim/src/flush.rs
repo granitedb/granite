@@ -23,6 +23,7 @@
 use std::collections::BTreeMap;
 
 use granite_io::message_pool::MessagePool;
+use granite_lsm::compaction::Io;
 use granite_lsm::manifest::{Manifest, Part};
 use granite_lsm::part;
 use granite_lsm::tree::Tree;
@@ -65,34 +66,109 @@ pub fn rows(seed: u64, op: u64, long: bool) -> Vec<(usize, Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
+/// How a [`Shard`] runs: the ops between beats and between checkpoints,
+/// the bytes of a memtable, the rows of a part, and whether its trees
+/// compact (`crate::compaction`).
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub interval: u64,
+    pub capacity: u32,
+    pub checkpoint: u64,
+    pub rows_max: u64,
+    pub compact: bool,
+}
+
+/// The `flush` scenario's shape: no compaction.
+pub const FLUSH: Shape = Shape {
+    interval: INTERVAL,
+    capacity: CAPACITY,
+    checkpoint: CHECKPOINT,
+    rows_max: part::DATA_BLOCKS_MAX as u64,
+    compact: false,
+};
+
 /// A shard's trees and manifest on a [`Store`].
 pub struct Shard<'a> {
     pub store: Store<'a>,
     pub manifest: Manifest,
     pub trees: Vec<Tree>,
+    pub shape: Shape,
     pool: &'a MessagePool,
-    /// Steps the store took while a flush was in progress.
+    /// Steps the store took while a flush was in progress, and while a
+    /// compaction was.
     pub flushing: Vec<u64>,
+    pub compacting: Vec<u64>,
+    /// Blocks the flushes and the compactions wrote, and read.
+    pub written: u64,
+    pub read: u64,
 }
 
 impl<'a> Shard<'a> {
     pub fn new(store: Store<'a>, manifest: Manifest, pool: &'a MessagePool) -> Shard<'a> {
+        Shard::with(store, manifest, pool, FLUSH)
+    }
+
+    pub fn with(
+        store: Store<'a>,
+        manifest: Manifest,
+        pool: &'a MessagePool,
+        shape: Shape,
+    ) -> Shard<'a> {
         Shard {
             store,
             manifest,
             trees: (0..TREES)
-                .map(|id| Tree::new(id, CAPACITY, INTERVAL))
+                .map(|id| Tree::new(id, shape.capacity, shape.interval, shape.rows_max))
                 .collect(),
+            shape,
             pool,
             flushing: Vec::new(),
+            compacting: Vec::new(),
+            written: 0,
+            read: 0,
         }
     }
 
-    /// Records the steps from `from` on as taken during a flush, if one is
-    /// in progress.
+    /// Records the steps from `from` on as taken during a flush, or a
+    /// compaction, if one is in progress.
     fn note(&mut self, from: u64) {
         if self.trees.iter().any(Tree::flushing) {
             self.flushing.extend(from + 1..=self.store.steps);
+        }
+        if self.trees.iter().any(Tree::compacting) {
+            self.compacting.extend(from + 1..=self.store.steps);
+        }
+    }
+
+    /// Runs one compaction step of tree `t`; `false` once it has none left.
+    /// A read waits for the writes in flight first, as the store reads one
+    /// block at a time.
+    pub fn compact_step(&mut self, t: usize) -> Result<bool, Crashed> {
+        let mut block = self.pool.acquire().expect("a buffer");
+        let content = &mut block.bytes_mut().expect("unshared")[HEADER_SIZE..BLOCK_SIZE];
+        let from = self.store.steps;
+        match self.trees[t].compact_step(&mut self.store.set, content) {
+            None => Ok(false),
+            Some(Io::Read(reference, kind)) => {
+                drop(block);
+                let waited = self.store.wait();
+                self.note(from);
+                waited?;
+                let block = self
+                    .store
+                    .read(reference, kind)
+                    .expect("an input reads back");
+                self.trees[t].compact_read(&block.bytes()[HEADER_SIZE..BLOCK_SIZE]);
+                self.read += 1;
+                Ok(true)
+            }
+            Some(Io::Write(address, kind)) => {
+                let reference = self.store.write(address, kind, block);
+                self.note(from);
+                self.trees[t].compact_written(reference?);
+                self.written += 1;
+                Ok(true)
+            }
         }
     }
 
@@ -108,6 +184,7 @@ impl<'a> Shard<'a> {
         let reference = self.store.write(address, kind, block);
         self.note(from);
         self.trees[t].written(reference?);
+        self.written += 1;
         Ok(true)
     }
 
@@ -122,32 +199,73 @@ impl<'a> Shard<'a> {
         waited
     }
 
-    /// Op `op` of seed `seed`: its rows, a few flush steps as the slices
-    /// fall, the beat, and the checkpoint, which finishes the beat's flush
-    /// first so that it holds every row up to `op`.
+    /// Op `op` of seed `seed`, with the rows of the `flush` scenario's
+    /// workload: see [`Shard::apply`].
     pub fn op(&mut self, seed: u64, op: u64, long: bool) -> Result<(), Crashed> {
+        self.apply(seed, op, &rows(seed, op, long))
+    }
+
+    /// Op `op`: `rows` into their trees, a few flush steps drawn from `seed`
+    /// as the slices fall, each tree's quota of compaction steps, the beat,
+    /// the checkpoint, which finishes the beat's flush first so that it
+    /// holds every row up to `op`, and the compactions that start at `op`.
+    #[allow(clippy::type_complexity, reason = "rows")]
+    pub fn apply(
+        &mut self,
+        seed: u64,
+        op: u64,
+        rows: &[(usize, Vec<u8>, Vec<u8>)],
+    ) -> Result<(), Crashed> {
         self.store.grow()?;
-        for (t, key, value) in rows(seed, op, long) {
-            self.trees[t].insert(&key, &value, op).expect("room");
+        for (t, key, value) in rows {
+            self.trees[*t].insert(key, value, op).expect("room");
         }
         let mut steps = draw(seed ^ STEPS, op);
         for _ in 0..steps.next_u64() % 4 {
             self.step((steps.next_u64() % u64::from(TREES)) as usize)?;
         }
-        if op.is_multiple_of(INTERVAL) {
-            self.flush()?;
+        let Shape {
+            interval,
+            checkpoint,
+            compact,
+            ..
+        } = self.shape;
+        for t in 0..self.trees.len() {
+            for _ in 0..if compact { self.trees[t].quota() } else { 0 } {
+                if !self.compact_step(t)? {
+                    break;
+                }
+            }
+        }
+        if op.is_multiple_of(interval / 2) {
+            for t in 0..self.trees.len() {
+                assert!(!self.compact_step(t)?, "the quota suffices");
+            }
+            if op.is_multiple_of(interval) {
+                self.flush()?;
+            }
+            let from = self.store.steps;
+            let waited = self.store.wait();
+            self.note(from);
+            waited?;
             for tree in &mut self.trees {
                 tree.beat(op, &mut self.store.set, &mut self.manifest)
                     .expect("room");
             }
         }
-        if op.is_multiple_of(CHECKPOINT) {
+        if op.is_multiple_of(checkpoint) {
             self.flush()?;
             for tree in &mut self.trees {
                 tree.finish(&mut self.store.set, &mut self.manifest)
                     .expect("room");
             }
             self.store.checkpoint(&mut self.manifest, op)?;
+        }
+        if compact {
+            for tree in &mut self.trees {
+                tree.compact(op, &mut self.store.set, &self.manifest)
+                    .expect("room");
+            }
         }
         Ok(())
     }
@@ -182,6 +300,85 @@ pub fn read(store: &mut Store, part: &Part) -> Result<(Vec<u64>, Vec<(Vec<u8>, V
     Ok((blocks, rows))
 }
 
+pub type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+pub type Found<'a> = BTreeMap<&'a [u8], &'a [u8]>;
+
+/// Reads through the memtables and the parts of one shard; each part is
+/// read from the disk once, as parts never change.
+#[derive(Default)]
+pub struct Reader {
+    parts: BTreeMap<(u64, u128), Rows>,
+}
+
+impl Reader {
+    /// Reads every part `parts` names that is not read yet.
+    pub fn read(&mut self, store: &mut Store, parts: &[Part]) {
+        for part in parts {
+            let id = (part.header.address, part.header.checksum);
+            self.parts.entry(id).or_insert_with(|| {
+                let (_, rows) = read(store, part).expect("the part reads back");
+                rows.into_iter().collect()
+            });
+        }
+    }
+
+    pub fn rows(&self, part: &Part) -> &Rows {
+        &self.parts[&(part.header.address, part.header.checksum)]
+    }
+
+    /// The newest value of `key` in tree `t`.
+    pub fn get<'a>(&'a mut self, shard: &'a mut Shard, t: usize, key: &[u8]) -> Option<&'a [u8]> {
+        let mut parts = Vec::new();
+        shard
+            .manifest
+            .for_key(t as u32, key, |p| parts.push(p.clone()));
+        self.read(&mut shard.store, &parts);
+        let (this, shard) = (&*self, &*shard);
+        shard.trees[t].get(key).or_else(|| {
+            parts
+                .iter()
+                .find_map(|p| this.rows(p).get(key).map(Vec::as_slice))
+        })
+    }
+
+    /// The newest value of every key of tree `t` from `min` to `max`.
+    pub fn range<'a>(
+        &'a mut self,
+        shard: &'a mut Shard,
+        t: usize,
+        min: &[u8],
+        max: &[u8],
+    ) -> Found<'a> {
+        let mut parts = Vec::new();
+        shard
+            .manifest
+            .for_range(t as u32, min, max, |p| parts.push(p.clone()));
+        self.read(&mut shard.store, &parts);
+        let (this, shard) = (&*self, &*shard);
+        let mut found = Found::new();
+        let (mutable, frozen) = shard.trees[t].memtables();
+        for memtable in [Some(mutable), frozen].into_iter().flatten() {
+            for (key, value) in memtable.iter_from(min).take_while(|(k, _)| *k <= max) {
+                found.entry(key).or_insert(value);
+            }
+        }
+        for part in &parts {
+            for (key, value) in this.rows(part).range(min.to_vec()..=max.to_vec()) {
+                found.entry(key).or_insert(value);
+            }
+        }
+        found
+    }
+}
+
+/// The model's rows from `min` to `max`.
+pub fn model_range<'a>(model: &'a Rows, min: &[u8], max: &[u8]) -> Found<'a> {
+    model
+        .range(min.to_vec()..=max.to_vec())
+        .map(|(k, v)| (&k[..], &v[..]))
+        .collect()
+}
+
 fn fail(message: String) -> Failure {
     Failure {
         checker: "flush",
@@ -191,7 +388,7 @@ fn fail(message: String) -> Failure {
 
 /// Checks that the free set holds exactly the blocks of the live parts, the
 /// manifest's log and the free set's own encoding.
-fn blocks_held(shard: &mut Shard) -> Result<(), Failure> {
+pub(crate) fn blocks_held(shard: &mut Shard) -> Result<(), Failure> {
     let mut known = shard.manifest.blocks().len() as u64;
     for part in shard.manifest.parts().cloned().collect::<Vec<_>>() {
         let (blocks, _) = read(&mut shard.store, &part).map_err(fail)?;

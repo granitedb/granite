@@ -15,8 +15,10 @@ use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
 
 use crate::memtable::Memtable;
 
-const CONTENT_SIZE: usize = BLOCK_SIZE - HEADER_SIZE;
-const ROWS: usize = 8;
+/// Bytes of a block's content, after its grid header.
+pub const CONTENT_SIZE: usize = BLOCK_SIZE - HEADER_SIZE;
+/// Where a data block's first row starts.
+pub(crate) const ROWS: usize = 8;
 /// Bytes of a data block's content that hold rows.
 pub const SPACE: usize = CONTENT_SIZE - ROWS;
 /// Bytes of a row before its key and value.
@@ -37,23 +39,64 @@ pub(crate) fn encode_data<'a>(
     assert_eq!(content.len(), CONTENT_SIZE);
     let (mut at, mut rows, mut last) = (ROWS, 0u32, &[][..]);
     while let Some((key, value, next)) = memtable.entry(node) {
-        let size = ROW + key.len() + value.len();
-        if at + size > CONTENT_SIZE {
+        let Some(end) = put(content, at, key, value) else {
             break;
-        }
-        let key_len = u16::try_from(key.len()).expect("a key length");
-        let value_len = u32::try_from(value.len()).expect("a value length");
-        content[at..at + 2].copy_from_slice(&key_len.to_le_bytes());
-        content[at + 2..at + ROW].copy_from_slice(&value_len.to_le_bytes());
-        content[at + ROW..at + ROW + key.len()].copy_from_slice(key);
-        content[at + ROW + key.len()..at + size].copy_from_slice(value);
-        (at, rows, last, node) = (at + size, rows + 1, key, next);
+        };
+        (at, rows, last, node) = (end, rows + 1, key, next);
     }
+    seal(content, rows, at);
+    (node, rows, last)
+}
+
+/// Writes the row `key`, `value` at `at` of the data block `content` and
+/// returns its end, or `None` when it does not fit.
+pub(crate) fn put(content: &mut [u8], at: usize, key: &[u8], value: &[u8]) -> Option<usize> {
+    let end = at + ROW + key.len() + value.len();
+    if end > CONTENT_SIZE {
+        return None;
+    }
+    let key_len = u16::try_from(key.len()).expect("a key length");
+    let value_len = u32::try_from(value.len()).expect("a value length");
+    content[at..at + 2].copy_from_slice(&key_len.to_le_bytes());
+    content[at + 2..at + ROW].copy_from_slice(&value_len.to_le_bytes());
+    content[at + ROW..at + ROW + key.len()].copy_from_slice(key);
+    content[at + ROW + key.len()..end].copy_from_slice(value);
+    Some(end)
+}
+
+/// Finishes the data block `content` of `rows` rows, which end at `at`.
+pub(crate) fn seal(content: &mut [u8], rows: u32, at: usize) {
     assert!(rows > 0, "a row always fits in an empty block");
     content[..4].copy_from_slice(&rows.to_le_bytes());
     content[4..ROWS].fill(0);
     content[at..].fill(0);
-    (node, rows, last)
+}
+
+/// The row count of the data block `content` and where its first row
+/// starts.
+pub(crate) fn count(content: &[u8]) -> (u32, usize) {
+    assert_eq!(content.len(), CONTENT_SIZE);
+    assert!(
+        content[4..ROWS].iter().all(|&b| b == 0),
+        "zero after the count"
+    );
+    let count = u32::from_le_bytes(content[..4].try_into().expect("4 bytes"));
+    (count, ROWS)
+}
+
+/// The key and value of the row at `at` of a data block, and its end.
+pub(crate) fn row(content: &[u8], at: usize) -> (&[u8], &[u8], usize) {
+    let key = usize::from(u16::from_le_bytes(
+        content[at..at + 2].try_into().expect("2"),
+    ));
+    let value = u32::from_le_bytes(content[at + 2..at + ROW].try_into().expect("4")) as usize;
+    let start = at + ROW;
+    let end = start + key + value;
+    (
+        &content[start..start + key],
+        &content[start + key..end],
+        end,
+    )
 }
 
 /// Writes into `content` the header of a part of `rows` rows in `data`.
@@ -100,27 +143,16 @@ pub fn header(content: &[u8]) -> (u64, impl Iterator<Item = Reference> + '_) {
 /// The rows of the data block `content`, after its grid header, as the grid
 /// verified it, in key order.
 pub fn rows(content: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
-    assert_eq!(content.len(), CONTENT_SIZE);
-    let count = u32::from_le_bytes(content[..4].try_into().expect("4 bytes"));
-    assert!(
-        content[4..ROWS].iter().all(|&b| b == 0),
-        "zero after the count"
-    );
-    let mut at = ROWS;
-    let mut left = count;
+    let (mut left, mut at) = count(content);
     std::iter::from_fn(move || {
         if left == 0 {
             assert!(content[at..].iter().all(|&b| b == 0), "zero after the rows");
             return None;
         }
         left -= 1;
-        let key = usize::from(u16::from_le_bytes(
-            content[at..at + 2].try_into().expect("2"),
-        ));
-        let value = u32::from_le_bytes(content[at + 2..at + ROW].try_into().expect("4")) as usize;
-        let start = at + ROW;
-        at = start + key + value;
-        Some((&content[start..start + key], &content[start + key..at]))
+        let (key, value, end) = row(content, at);
+        at = end;
+        Some((key, value))
     })
 }
 

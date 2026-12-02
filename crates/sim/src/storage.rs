@@ -42,6 +42,7 @@ use std::mem;
 use std::ops::Range;
 use std::rc::Rc;
 
+use granite_base::checksum::checksum;
 use granite_base::constants::FORMAT;
 use granite_io::memory::SplitMix64;
 use granite_io::message_pool::{MESSAGE_SIZE, Message, SECTOR_SIZE};
@@ -437,6 +438,24 @@ impl Disk {
                 result,
             }
         })
+    }
+
+    /// A hash of the whole data file: the size of each zone and every
+    /// stored byte, a chunk of zeros counting as never written, so two
+    /// files with the same bytes hash alike however they were written.
+    pub fn hash(&self) -> u128 {
+        let mut chunks = Vec::new();
+        for (z, zone) in self.zones.iter().enumerate() {
+            chunks.extend_from_slice(&[z as u8]);
+            chunks.extend_from_slice(&zone.len.to_le_bytes());
+            for (c, chunk) in zone.chunks.iter().enumerate() {
+                if let Some(bytes) = chunk.as_ref().filter(|b| b.iter().any(|&x| x != 0)) {
+                    chunks.extend_from_slice(&(c as u64).to_le_bytes());
+                    chunks.extend_from_slice(&checksum(bytes).to_le_bytes());
+                }
+            }
+        }
+        checksum(&chunks)
     }
 
     /// The earliest virtual time at which an operation in flight may

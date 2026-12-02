@@ -1,0 +1,13 @@
+--- a/crates/lsm/src/compaction.rs
++++ b/crates/lsm/src/compaction.rs
+@@ -359,8 +359,8 @@
+                 (Some(_), None) => true,
+                 (None, Some(_)) => false,
+                 (Some((a, _)), Some((b, _))) if a == b => {
+-                    // The row of the upper level is newer.
+-                    self.lower.advance();
++                    // Injected bug: the row of the lower level, the older, wins.
++                    self.upper.advance();
+                     continue;
+                 }
+                 (Some((a, _)), Some((b, _))) => a < b,

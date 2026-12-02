@@ -1,0 +1,12 @@
+--- a/crates/lsm/src/compaction.rs
++++ b/crates/lsm/src/compaction.rs
+@@ -459,7 +459,8 @@
+         for part in &self.inputs {
+             manifest.remove(part);
+         }
+-        for &block in &self.blocks {
++        // Injected bug: the last input block is never released.
++        for &block in &self.blocks[1..] {
+             set.release(block);
+         }
+         for part in self.outputs.drain(..) {

@@ -1,0 +1,19 @@
+--- a/crates/lsm/src/compaction.rs
++++ b/crates/lsm/src/compaction.rs
+@@ -81,6 +81,16 @@
+     }
+     if level == 0 {
+         return manifest.level(tree, 0).next_back();
++    }
++    // Injected bug: on odd microseconds of the wall clock, the last of the
++    // parts with the fewest overlaps instead of the first.
++    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
++    if now.expect("after 1970").subsec_micros() % 2 == 1 {
++        return manifest.level(tree, level).rev().min_by_key(|p| {
++            manifest
++                .overlapping(tree, level + 1, &p.key_min, &p.key_max)
++                .count()
++        });
+     }
+     // shortcut: counts the overlaps of every part, O(n log n) at the beat;
+     // a level of tens of thousands of parts takes more than a slice. Look

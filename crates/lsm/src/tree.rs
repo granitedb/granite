@@ -14,18 +14,30 @@
 //! points fixed by the op number, and a reservation's blocks are taken
 //! lowest first, so every replica writes the same blocks at the same
 //! addresses however its steps fall between ops.
+//!
+//! Compaction (document 01 section 3, Compaction) is paced the same way.
+//! The interval is split in two halves. At the start of a half,
+//! [`Tree::compact`] starts a compaction out of every level of the half's
+//! parity (0, 2, 4 in the first, 1, 3, 5 in the second) that holds more
+//! than its target, so no level is read by one compaction and written by
+//! another at once; the beat at the end of the half installs them. The
+//! steps in between, [`Tree::compact_step`], [`Tree::compact_read`] and
+//! [`Tree::compact_written`], are paced by op: the caller runs
+//! [`Tree::quota`] steps after each op, which covers the worst case, so
+//! every compaction ends within its half.
 
 use granite_base::constants::FORMAT;
 use granite_storage::free_set::{FreeSet, Reservation};
 use granite_storage::grid::{BLOCK_SIZE, BlockType, Reference};
 use granite_storage::growth::NoSpace;
 
-use crate::manifest::{self, KEY_SIZE_MAX, Manifest, Part};
+use crate::compaction::{self, Compaction, Io};
+use crate::manifest::{self, KEY_SIZE_MAX, LEVELS, Manifest, Part};
 use crate::memtable::{Full, Memtable, Memtables};
 use crate::part::{self, DATA_BLOCKS_MAX, ROW, SPACE};
 
 /// The longest row a part holds, with its length fields.
-const LONGEST: usize = ROW + KEY_SIZE_MAX + FORMAT.row_size_max as usize;
+pub(crate) const LONGEST: usize = ROW + KEY_SIZE_MAX + FORMAT.row_size_max as usize;
 const _: () = assert!(LONGEST < SPACE, "a row fits in a data block");
 
 /// Why a beat did not happen; it changed nothing that a retry repeats.
@@ -72,6 +84,12 @@ pub struct Tree {
     flush: Option<Flush>,
     /// The data blocks the flush wrote, in key order.
     data: Vec<Reference>,
+    /// Rows a part holds at most, the memtable's too.
+    rows_max: u64,
+    /// The compactions of a half interval, one per level of its parity, and
+    /// the one whose step waits for its block.
+    compactions: Vec<Compaction>,
+    pending: Option<usize>,
 }
 
 /// The most data blocks rows of `total` bytes, none longer than `longest`,
@@ -83,10 +101,13 @@ fn blocks_max(total: u64, longest: usize) -> u64 {
 }
 
 impl Tree {
-    /// Tree `id`, with two memtables of `capacity` bytes, flushed every
-    /// `interval` ops.
-    pub fn new(id: u32, capacity: u32, interval: u64) -> Tree {
-        assert!(interval > 0);
+    /// Tree `id`, with two memtables of `capacity` bytes and at most
+    /// `rows_max` rows, flushed every `interval` ops, an even number, into
+    /// parts of at most `rows_max` rows.
+    pub fn new(id: u32, capacity: u32, interval: u64, rows_max: u64) -> Tree {
+        assert!(interval > 0 && interval.is_multiple_of(2));
+        // A data block holds a row at least.
+        assert!((1..=DATA_BLOCKS_MAX as u64).contains(&rows_max));
         // A memtable's rows take fewer bytes in a part than in its arena.
         let data_max = blocks_max(u64::from(capacity), LONGEST);
         assert!(
@@ -100,13 +121,31 @@ impl Tree {
             mutable: Rows::default(),
             floor: 0,
             flush: None,
-            data: Vec::with_capacity(data_max as usize),
+            data: Vec::with_capacity(data_max.min(rows_max) as usize),
+            rows_max,
+            compactions: (0..LEVELS / 2)
+                .map(|_| Compaction::new(id, rows_max))
+                .collect(),
+            pending: None,
         }
+    }
+
+    /// Compaction steps the caller runs after each op: the most steps the
+    /// compactions of a half interval take, spread over its ops.
+    pub fn quota(&self) -> u64 {
+        let half = |parity: u8| -> u64 {
+            (parity..LEVELS - 1)
+                .step_by(2)
+                .map(|level| compaction::steps_max(level, self.rows_max))
+                .sum()
+        };
+        half(0).max(half(1)).div_ceil(self.interval / 2)
     }
 
     /// Inserts `key` with `value`, written at `timestamp`, no older than any
     /// before, into the mutable memtable, or returns [`Full`] and changes
-    /// nothing.
+    /// nothing: when its arena has no room, or when it holds `rows_max`
+    /// rows and `key` is new.
     pub fn insert(&mut self, key: &[u8], value: &[u8], timestamp: u64) -> Result<(), Full> {
         assert!(key.len() <= KEY_SIZE_MAX, "a key of {} bytes", key.len());
         assert!(value.len() <= FORMAT.row_size_max as usize);
@@ -114,7 +153,11 @@ impl Tree {
             timestamp >= self.floor,
             "timestamps grow, past a frozen memtable's"
         );
-        let first = self.memtables.mutable().is_empty();
+        let mutable = self.memtables.mutable();
+        let first = mutable.is_empty();
+        if u64::from(mutable.len()) == self.rows_max && mutable.get(key).is_none() {
+            return Err(Full);
+        }
         self.memtables.insert(key, value)?;
         self.floor = timestamp;
         if first {
@@ -141,21 +184,103 @@ impl Tree {
         self.flush.is_some()
     }
 
-    /// The beat at `op`, after its writes: on every `interval`-th op,
-    /// finishes the last flush, whose steps must all have run, and starts
-    /// the next, unless the mutable memtable is empty.
+    /// The beat at `op`, after its writes: at the end of each half
+    /// interval, installs the half's compactions, whose steps must all have
+    /// run and whose writes must have completed; on every `interval`-th op, then finishes the last flush, whose
+    /// steps must all have run too, and starts the next, unless the mutable
+    /// memtable is empty. Call [`Tree::compact`] after it.
     pub fn beat(
         &mut self,
         op: u64,
         set: &mut FreeSet,
         manifest: &mut Manifest,
     ) -> Result<(), Refused> {
+        if !op.is_multiple_of(self.interval / 2) {
+            return Ok(());
+        }
+        // An install adds no more parts than it removes.
+        for compaction in self.compactions.iter_mut().filter(|c| c.active()) {
+            compaction.install(set, manifest);
+        }
         if !op.is_multiple_of(self.interval) {
             return Ok(());
         }
         self.finish(set, manifest)
             .map_err(|manifest::Full| Refused::ManifestFull)?;
         self.freeze(set).map_err(|NoSpace| Refused::NoSpace)
+    }
+
+    /// At the start of each half interval, after the beat at `op` and, at a
+    /// checkpoint, after the checkpoint is durable: starts a compaction out
+    /// of every level of the half's parity that holds more parts than its
+    /// target, in level order, each reserving its blocks. Returns
+    /// [`NoSpace`] when `set` lacks them; the compactions this call started
+    /// are then given back, and every replica does the same.
+    pub fn compact(
+        &mut self,
+        op: u64,
+        set: &mut FreeSet,
+        manifest: &Manifest,
+    ) -> Result<(), NoSpace> {
+        if !op.is_multiple_of(self.interval / 2) {
+            return Ok(());
+        }
+        assert!(
+            self.compactions.iter().all(|c| !c.active()),
+            "the last half's compactions are installed"
+        );
+        let parity = u8::from(!op.is_multiple_of(self.interval));
+        for level in (parity..LEVELS - 1).step_by(2) {
+            let Some(part) = compaction::choose(manifest, self.id, level) else {
+                continue;
+            };
+            let started = self.compactions[usize::from(level / 2)].start(manifest, part, set);
+            if started.is_err() {
+                for compaction in self.compactions.iter_mut().filter(|c| c.active()) {
+                    compaction.abandon(set);
+                }
+                return started;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a compaction is started and not installed yet.
+    pub fn compacting(&self) -> bool {
+        self.compactions.iter().any(Compaction::active)
+    }
+
+    /// The next step of the compactions: the block to read, or the block
+    /// encoded into `content`, the block after its grid header, to write;
+    /// `None` once every compaction's blocks are written. Hand the block
+    /// read to [`Tree::compact_read`], or the grid's reference to
+    /// [`Tree::compact_written`], before the next step.
+    pub fn compact_step(&mut self, set: &mut FreeSet, content: &mut [u8]) -> Option<Io> {
+        assert!(self.pending.is_none(), "the last step is done");
+        for (i, compaction) in self.compactions.iter_mut().enumerate() {
+            if !compaction.active() {
+                continue;
+            }
+            if let Some(io) = compaction.step(set, content) {
+                self.pending = Some(i);
+                return Some(io);
+            }
+        }
+        None
+    }
+
+    /// The content of the block the last step asked to read, after its grid
+    /// header, as the grid verified it.
+    pub fn compact_read(&mut self, content: &[u8]) {
+        let i = self.pending.take().expect("a step");
+        self.compactions[i].read(content);
+    }
+
+    /// The block the last step encoded was handed to the grid, which
+    /// returned `reference`.
+    pub fn compact_written(&mut self, reference: Reference) {
+        let i = self.pending.take().expect("a step");
+        self.compactions[i].written(reference);
     }
 
     /// Freezes the mutable memtable and reserves the blocks of its part.
@@ -304,6 +429,31 @@ mod tests {
         }
     }
 
+    /// Runs up to `steps` compaction steps, reading from and writing to
+    /// `disk`; returns whether steps were left.
+    fn compact(tree: &mut Tree, set: &mut FreeSet, disk: &mut Disk, steps: u64) -> bool {
+        for _ in 0..steps {
+            let mut content = vec![0; BLOCK_SIZE - HEADER_SIZE];
+            match tree.compact_step(set, &mut content) {
+                None => return false,
+                Some(Io::Read(reference, kind)) => {
+                    let (stored, content) = &disk[&reference.address];
+                    assert_eq!((*stored, checksum(content)), (kind, reference.checksum));
+                    tree.compact_read(content);
+                }
+                Some(Io::Write(address, kind)) => {
+                    let reference = Reference {
+                        address,
+                        checksum: checksum(&content),
+                    };
+                    assert!(disk.insert(address, (kind, content)).is_none());
+                    tree.compact_written(reference);
+                }
+            }
+        }
+        true
+    }
+
     /// The rows of `part`, read from `disk`.
     fn read(disk: &Disk, part: &Part) -> Vec<(Vec<u8>, Vec<u8>)> {
         let (kind, header) = &disk[&part.header.address];
@@ -323,18 +473,23 @@ mod tests {
     }
 
     /// A random workload of `ops` ops, a multiple of [`INTERVAL`], on two
-    /// trees: rows of up to `value_max` bytes of value, a beat every
-    /// [`INTERVAL`] ops, and the last flushes finished at the end. Between
-    /// ops each tree runs a number of flush steps drawn from `schedule`,
-    /// trees in an order drawn from it too, all steps before a beat. Returns
-    /// the (op, tree) of each flush started, the model of each tree, the
-    /// manifest, the blocks written and the free set's free blocks.
+    /// trees of parts of at most `rows_max` rows: rows of up to `value_max`
+    /// bytes of value, a beat every half [`INTERVAL`], compactions started
+    /// after it but at the last op, and the last flushes finished at the
+    /// end. Between ops each tree runs a number of flush and compaction
+    /// steps drawn from `schedule`, trees in an order drawn from it too, all
+    /// steps before the beat that needs them; schedule 0 runs exactly the
+    /// quota of compaction steps instead and checks that it suffices, and
+    /// that no level holds more than its bound. Returns the (op, tree) of
+    /// each flush started, the model of each tree, the manifest, the blocks
+    /// written and the free set's free blocks.
     #[allow(clippy::type_complexity, reason = "a test's results")]
     fn run(
         seed: u64,
         schedule: u64,
         ops: u64,
         value_max: u64,
+        rows_max: u64,
     ) -> (
         Vec<(u64, u32)>,
         [BTreeMap<Vec<u8>, Vec<u8>>; 2],
@@ -344,14 +499,14 @@ mod tests {
     ) {
         let mut random = SplitMix64(seed);
         let mut steps = SplitMix64(schedule);
-        let mut trees = [0, 1].map(|id| Tree::new(id, 1_000_000, INTERVAL));
+        let mut trees = [0, 1].map(|id| Tree::new(id, 1_000_000, INTERVAL, rows_max));
         let mut set = free_set();
         let mut manifest = Manifest::new(1_000);
         let mut disk = Disk::new();
         let mut models = [BTreeMap::new(), BTreeMap::new()];
         let mut flushes = Vec::new();
         for op in 1..=ops {
-            for _ in 0..random.next_u64() % 8 {
+            for _ in 0..random.next_u64() % 4 {
                 let t = (random.next_u64() % 2) as usize;
                 let key = (random.next_u64() % 200).to_be_bytes().to_vec();
                 let value = vec![op as u8; (random.next_u64() % value_max) as usize];
@@ -361,15 +516,45 @@ mod tests {
             for _ in 0..4 {
                 let t = (steps.next_u64() % 2) as usize;
                 drive(&mut trees[t], &mut set, &mut disk, steps.next_u64() % 2);
+                let quota = trees[t].quota();
+                let count = if schedule == 0 {
+                    0
+                } else {
+                    steps.next_u64() % quota
+                };
+                compact(&mut trees[t], &mut set, &mut disk, count);
             }
             let beat = op.is_multiple_of(INTERVAL);
+            let half = op.is_multiple_of(INTERVAL / 2);
             for tree in &mut trees {
+                if schedule == 0 {
+                    let quota = tree.quota();
+                    compact(tree, &mut set, &mut disk, quota);
+                    let mut content = vec![0; BLOCK_SIZE - HEADER_SIZE];
+                    if half {
+                        assert!(
+                            tree.compact_step(&mut set, &mut content).is_none(),
+                            "the quota suffices"
+                        );
+                    }
+                }
                 drive(tree, &mut set, &mut disk, if beat { u64::MAX } else { 0 });
+                compact(tree, &mut set, &mut disk, if half { u64::MAX } else { 0 });
                 let before = disk.len();
                 tree.beat(op, &mut set, &mut manifest).unwrap();
                 assert_eq!(disk.len(), before, "a beat writes nothing");
-                if tree.flushing() {
+                if op < ops {
+                    tree.compact(op, &mut set, &manifest).unwrap();
+                }
+                if tree.flushing() && beat {
                     flushes.push((op, tree.id));
+                }
+                for level in 0..LEVELS {
+                    let parts = manifest.level(tree.id, level).count();
+                    assert!(
+                        parts <= compaction::parts_bound(level),
+                        "level {level}: {parts} parts"
+                    );
                 }
             }
         }
@@ -384,7 +569,7 @@ mod tests {
 
     #[test]
     fn a_flushed_part_holds_the_memtable_rows_in_order() {
-        let mut tree = Tree::new(3, 1_000_000, INTERVAL);
+        let mut tree = Tree::new(3, 1_000_000, INTERVAL, DATA_BLOCKS_MAX as u64);
         let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(10), Disk::new());
         let mut model = BTreeMap::new();
         // Two data blocks under Miri, four natively.
@@ -422,7 +607,7 @@ mod tests {
 
     #[test]
     fn an_empty_memtable_produces_no_part() {
-        let mut tree = Tree::new(0, 60_000, INTERVAL);
+        let mut tree = Tree::new(0, 60_000, INTERVAL, DATA_BLOCKS_MAX as u64);
         let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(10), Disk::new());
         let free = set.free();
         for op in 1..=12 {
@@ -444,7 +629,7 @@ mod tests {
 
     #[test]
     fn writes_are_accepted_during_a_flush() {
-        let mut tree = Tree::new(0, 1_000_000, INTERVAL);
+        let mut tree = Tree::new(0, 1_000_000, INTERVAL, DATA_BLOCKS_MAX as u64);
         let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(10), Disk::new());
         for i in 0u64..1_000 {
             tree.insert(&i.to_be_bytes(), &[1; 200], 1).unwrap();
@@ -472,9 +657,9 @@ mod tests {
         let mut blocks = 0;
         for seed in 0..workloads {
             let value_max = [10, 2_000, 30_000][(seed % 3) as usize];
-            let (flushes, models, manifest, disk, free) = run(seed, seed ^ 1, ops, value_max);
+            let (flushes, models, manifest, disk, free) = run(seed, 0, ops, value_max, 16);
             let (other_flushes, _, other, other_disk, other_free) =
-                run(seed, seed ^ 0xdead, ops, value_max);
+                run(seed, seed | 1 << 32, ops, value_max, 16);
             assert_eq!(
                 flushes, other_flushes,
                 "workload {seed}: flushed at other ops"
@@ -499,7 +684,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "timestamps grow, past a frozen memtable's")]
     fn a_write_after_the_beat_at_its_op_is_rejected() {
-        let mut tree = Tree::new(0, 60_000, INTERVAL);
+        let mut tree = Tree::new(0, 60_000, INTERVAL, DATA_BLOCKS_MAX as u64);
         let (mut set, mut manifest) = (free_set(), Manifest::new(10));
         tree.insert(b"a", b"1", 4).unwrap();
         tree.beat(4, &mut set, &mut manifest).unwrap();
@@ -509,7 +694,7 @@ mod tests {
     #[test]
     fn exhaustion_is_refused_with_a_typed_error_and_changes_nothing() {
         // A full memtable refuses the insert.
-        let mut tree = Tree::new(0, 4_000, INTERVAL);
+        let mut tree = Tree::new(0, 4_000, INTERVAL, DATA_BLOCKS_MAX as u64);
         let mut inserted = 0u32;
         while tree.insert(&inserted.to_be_bytes(), &[0; 100], 1).is_ok() {
             inserted += 1;
@@ -545,5 +730,21 @@ mod tests {
             .for_each(|p| bigger.add(p.clone()).unwrap());
         tree.beat(16, &mut set, &mut bigger).unwrap();
         assert!(!tree.flushing() && bigger.len() == 2 && tree.get(b"y").is_none());
+
+        // Level 0 is over its target; a free set without room refuses the
+        // compaction and keeps nothing of it, one with room starts it.
+        let mut empty = FreeSet::new(GridSize::new(0, FORMAT.grid_growth_step));
+        assert_eq!(tree.compact(16, &mut empty, &bigger), Err(NoSpace));
+        assert!(!tree.compacting() && empty.free() == 0);
+        tree.compact(16, &mut set, &bigger).unwrap();
+        assert!(tree.compacting());
+
+        // A memtable of `rows_max` rows refuses a new key, not an overwrite.
+        let mut tree = Tree::new(1, 60_000, INTERVAL, 2);
+        tree.insert(b"a", b"1", 1).unwrap();
+        tree.insert(b"b", b"1", 1).unwrap();
+        assert_eq!(tree.insert(b"c", b"1", 1), Err(Full));
+        tree.insert(b"a", b"2", 1).unwrap();
+        assert_eq!(tree.get(b"a"), Some(&b"2"[..]));
     }
 }

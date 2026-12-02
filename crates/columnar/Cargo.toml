@@ -15,7 +15,6 @@ workspace = true
 granite-lsm.workspace = true
 granite-base.workspace = true
 granite-storage.workspace = true
-
-[dev-dependencies]
-# SplitMix64 for the random tests.
+# Buffers and the storage trait of the grid's chunk reads (crate::read);
+# already below granite-storage, so no new crate in the build.
 granite-io.workspace = true

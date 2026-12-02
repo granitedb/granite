@@ -105,3 +105,10 @@ path = "fuzz_targets/part_read.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "chunk_read"
+path = "fuzz_targets/chunk_read.rs"
+test = false
+doc = false
+bench = false

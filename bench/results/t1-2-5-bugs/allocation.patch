@@ -1,0 +1,10 @@
+--- a/crates/lsm/src/scan.rs
++++ b/crates/lsm/src/scan.rs
+@@ -242,6 +242,7 @@
+             }
+         }
+         self.sources[best].advance();
++        std::hint::black_box(self.high.clone());
+         let (key, value) = self.sources[best].row(at);
+         Step::Row(key, value)
+     }

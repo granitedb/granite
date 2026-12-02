@@ -1,0 +1,11 @@
+--- a/crates/lsm/src/scan.rs
++++ b/crates/lsm/src/scan.rs
+@@ -222,7 +222,7 @@
+         let mut best: Option<(usize, &[u8])> = None;
+         for (i, source) in self.sources[..self.used].iter().enumerate() {
+             if let Some((key, _)) = source.peek()
+-                && best.is_none_or(|(_, smallest)| key < smallest)
++                && best.is_none_or(|(_, smallest)| key <= smallest)
+             {
+                 best = Some((i, key));
+             }

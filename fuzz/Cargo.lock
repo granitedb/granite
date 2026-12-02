@@ -60,7 +60,9 @@ dependencies = [
 name = "granite-columnar"
 version = "0.0.0"
 dependencies = [
+ "granite-base",
  "granite-lsm",
+ "granite-storage",
 ]
 
 [[package]]
@@ -68,6 +70,7 @@ name = "granite-fuzz"
 version = "0.0.0"
 dependencies = [
  "granite-base",
+ "granite-columnar",
  "granite-io",
  "granite-protocol",
  "granite-query",

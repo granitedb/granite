@@ -1,14 +1,17 @@
 # T1.2.5 range scans: evidence
 
-Commit 66bb3e4 (`granite_lsm::scan`). The machine is an Apple M4 Pro laptop with 24 GiB of memory, shared with other work (load average 10 to 21). That is laptop evidence, not real hardware.
+Commits 66bb3e4 (`granite_lsm::scan`) and the follow-up that adds the expiry check at read completion; the model test and the 10,000,000-row measurement ran on 66bb3e4, before that check, which only drops reads that complete after a checkpoint started and none does in those runs. The machine is an Apple M4 Pro laptop with 24 GiB of memory, shared with other work (load average 10 to 21). That is laptop evidence, not real hardware.
 
 ## Design
 
 - `Scan::start` pins a snapshot:
   - the parts whose key range meets the scan's range and whose timestamps meet its time range;
-  - a copy of the memtables' rows in its range.
+  - a copy of the memtables' rows in its range, into a buffer of twice a memtable's capacity allocated by `Scan::new`. A row takes fewer bytes there than in an arena, so the copy always fits and a start never allocates for it.
 - `Scan::step` merges the sources k ways, the newest first on equal keys: the memtables, the level-0 parts newest first, then one source per deeper level. A step returns one row or one block to read.
-- Blocks that a compaction releases are reused only after the next checkpoint is durable. So a scan reads its snapshot until a checkpoint starts (`Manifest::checkpoints` changes), and then returns `Step::Expired`. The caller starts again after the last key it got.
+- One snapshot per checkpoint interval. Blocks that a compaction releases are reused only after the next checkpoint is durable. The scan checks twice whether a checkpoint has started since its pin (`Manifest::checkpoints` changed):
+  - `Scan::step` returns `Step::Expired` instead of asking for a block;
+  - `Scan::read` drops the bytes of a read that completes after that and returns the typed `Expired`. A read issued before the checkpoint can complete after it is durable and after a write to the reused block. `Scan::expired` tells a caller that a checksum failure on such a read is not damage.
+- The caller starts again after the last key it got and receives every later row once.
 - Why not hold released blocks back for open scans: that would make the free set depend on which scans ran on a replica, and the grids would no longer be byte-identical.
 
 ## Gates
@@ -51,7 +54,16 @@ Test: `crates/lsm/src/scan.rs::a_scan_pinned_before_a_compaction_keeps_its_view_
 - Two scans are pinned while a compaction is in progress.
 - The compaction installs (a pinned part leaves the manifest) and more overwrites are flushed.
 - The first scan returns the model as it was at the pin, and every block it read is still acquired in the free set.
-- After a checkpoint is durable, some of those blocks are free, and the second scan, still open, returns `Expired`.
+- After a checkpoint is durable, some of those blocks are free, and the second scan, still open, returns `Expired` without asking for another block.
+
+How "not reused until it ends" is shown, with `Expired` counted as an end:
+- A part in the snapshot is live at the pin, so its blocks are released after the pin. They become reusable only when a checkpoint started after the release is durable, which is after the scan's epoch changed.
+- Until then the scan ends normally. The first scan reached `End` with every block it read still acquired.
+- Once the epoch changed, no step asks for a block. The second scan returned `Expired` with its count of blocks asked for unchanged.
+- A read already in flight returns no bytes. Test `an_expired_scan_resumes_after_its_last_key_with_each_row_once`: a read issued before a checkpoint, completed after it is durable, gives `Err(Expired)`, and the next step returns `Expired`.
+- So no scan returns bytes of a block after it may have been reused.
+
+The same test resumes the scan after its last key: the rows of both scans together are in strict key order, each key once, the first part matching the model at the pin and the rest the model at the resume.
 
 ### 3. Empty ranges, single-key ranges, ranges before the first key and after the last key
 
@@ -97,10 +109,11 @@ The gate stays open: it asks for real hardware.
 
 ## Injected bugs
 
-The patches are in `bench/results/t1-2-5-bugs/`. Each was applied to 66bb3e4 and failed as shown, then reverted.
+The patches are in `bench/results/t1-2-5-bugs/`. Each was applied to the follow-up commit and failed as shown, then reverted.
 
-- `older.patch`: on equal keys the oldest source wins and the newer rows are not skipped. Three scan tests fail, for example edge ranges, `(Unbounded, Unbounded)`: rows of key 20 appear twice, `[1, 1]` before `[2, 2, 2]`.
-- `no-expiry.patch`: no expiry at a checkpoint. The pinned-scan test fails: `left: Some(End)`, `right: Some(Expired)`.
+- `older.patch`: on equal keys the oldest source wins and the newer rows are not skipped. Four scan tests fail, for example edge ranges, `(Unbounded, Unbounded)`: rows of key 20 appear twice, `[1, 1]` before `[2, 2, 2]`.
+- `no-expiry.patch`: steps do not expire. The pinned-scan test fails: "no block asked for once expired", `left: 2`, `right: 1`.
+- `no-read-expiry.patch`: a read completing after a checkpoint started keeps its bytes. The resume test fails: `left: Ok(())`, `right: Err(Expired)`.
 - `no-pruning.patch`: every part of a level is pinned. The counter test fails: "one part meets the keys", `left: 3`, `right: 1`.
 - `allocation.patch`: one allocation per row. The allocation test fails: "allocations during a scan of 4996 rows", `left: 4996`, `right: 0`.
 
@@ -118,4 +131,4 @@ What dominated was work done byte by byte over 128 KiB blocks: the checksum the 
 - `a_key_lookup_inspects_one_part_per_level_below_0` uses 100 parts and 50 lookups under Miri (was 350 and 200).
 - `the_log_stays_under_its_bound_over_1_000_000_changes` uses 1,000 changes with a checkpoint every 20 under Miri (was 4,000 and 40).
 
-Proxy, unit tests: 48 ms before, 18 ms after, including the 4 new scan tests at about 1 ms each. Estimated Miri time of the job: about 14 minutes, down from 24.4. That is an estimate from the proxy, not a Miri run.
+Proxy, unit tests: 48 ms before, 18 ms after, including the 5 new scan tests at about 1 ms each. Estimated Miri time of the job: about 14 minutes, down from 24.4. That is an estimate from the proxy, not a Miri run.

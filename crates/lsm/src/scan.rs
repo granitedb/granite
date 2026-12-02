@@ -15,12 +15,16 @@
 //! most one data block's rows below the range, so the caller yields between
 //! steps as its slice allows. After [`Scan::start`] it allocates nothing.
 //!
-//! The parts' blocks stay as they are while the scan runs: a part a
-//! compaction removes is released, and a released block is reused only
-//! after the next checkpoint is durable (document 01 section 2, Free set).
-//! So a scan reads its snapshot until a checkpoint starts; after that a
-//! step returns [`Step::Expired`], and the caller starts a new scan after
-//! the last key it got.
+//! A snapshot lasts one checkpoint interval. A part a compaction removes
+//! is released, and a released block is reused only after the next
+//! checkpoint is durable (document 01 section 2, Free set). So once a
+//! checkpoint has started since the scan did, a step returns
+//! [`Step::Expired`] instead of asking for a block, and [`Scan::read`]
+//! drops the bytes of a read that completes after it with [`Expired`]: a
+//! read issued before the checkpoint may complete after a write to the
+//! reused block. The caller starts a new scan after the last key it got,
+//! and gets every later row once. Holding released blocks back for open
+//! scans would make the free set, and so the grid, differ between replicas.
 
 use std::iter::Peekable;
 use std::ops::{Bound, RangeInclusive};
@@ -54,6 +58,11 @@ pub enum Step<'a> {
     Expired,
 }
 
+/// A checkpoint started since the scan did, so the block read may have been
+/// reused; its bytes are dropped and the scan returns nothing more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Expired;
+
 /// A range scan of one tree, built once with its buffers and started again
 /// for each range.
 pub struct Scan {
@@ -80,7 +89,9 @@ impl Scan {
     pub fn new(tree: &Tree) -> Scan {
         let blocks = usize::try_from(tree.rows_max).expect("rows");
         let mut sources: Vec<Source> = (0..SOURCES).map(|_| Source::new(1, blocks)).collect();
-        // A row takes more bytes in a memtable's arena than in a block.
+        // The copy of the memtables' rows: each row takes fewer bytes in it
+        // than in a memtable's arena, so the rows of the two memtables take
+        // at most twice an arena's capacity, and a start never allocates.
         let (memtable, _) = tree.memtables();
         sources[0]
             .buffer()
@@ -208,7 +219,7 @@ impl Scan {
     pub fn step(&mut self, manifest: &Manifest) -> Step<'_> {
         assert!(self.pending.is_none(), "the block asked for is read");
         assert!(self.used > 0, "the scan is started");
-        if manifest.checkpoints() != self.epoch {
+        if self.expired(manifest) {
             return Step::Expired;
         }
         for (i, source) in self.sources[..self.used].iter_mut().enumerate() {
@@ -247,9 +258,14 @@ impl Scan {
     }
 
     /// The content of the block the last step asked to read, after its grid
-    /// header, as the grid verified it.
-    pub fn read(&mut self, content: &[u8]) {
-        let source = &mut self.sources[self.pending.take().expect("a read was asked for")];
+    /// header, as the grid verified it, or [`Expired`] if a checkpoint has
+    /// started since the scan did: the block may have been reused.
+    pub fn read(&mut self, manifest: &Manifest, content: &[u8]) -> Result<(), Expired> {
+        let pending = self.pending.take().expect("a read was asked for");
+        if self.expired(manifest) {
+            return Err(Expired);
+        }
+        let source = &mut self.sources[pending];
         source.read(content, None);
         // shortcut: the minimal part has no key index, so a part is read from
         // its first data block; the part format's key index (document 01
@@ -260,6 +276,14 @@ impl Scan {
         {
             source.advance();
         }
+        Ok(())
+    }
+
+    /// Whether a checkpoint has started since the scan did. A block it asked
+    /// for that fails its checksum may then have been reused, which is not
+    /// damage.
+    pub fn expired(&self, manifest: &Manifest) -> bool {
+        manifest.checkpoints() != self.epoch
     }
 
     /// The parts whose header the scan has read since it started.
@@ -384,7 +408,9 @@ mod tests {
                     let (stored, content) = &shard.disk[&reference.address];
                     assert_eq!(*stored, kind);
                     seen.blocks.push(reference.address);
-                    scan.read(content);
+                    if scan.read(&shard.manifest, content).is_err() {
+                        seen.end = Some(Step::Expired);
+                    }
                 }
                 Step::End => seen.end = Some(Step::End),
                 Step::Expired => seen.end = Some(Step::Expired),
@@ -553,8 +579,67 @@ mod tests {
             shard.op(&[(op % 6, op as u8)]);
         }
         assert!(seen.blocks.iter().any(|&b| !shard.set.is_acquired(b)));
+        let asked = other.blocks.len();
         run(&mut second, &shard, &mut other, u64::MAX);
         assert_eq!(other.end, Some(Step::Expired));
+        assert_eq!(other.blocks.len(), asked, "no block asked for once expired");
+    }
+
+    /// A scan whose read is in flight while a checkpoint starts and becomes
+    /// durable drops the block with `Expired`; started again after the last
+    /// key it returned, it returns every later row once, as the model holds
+    /// them then.
+    #[test]
+    fn an_expired_scan_resumes_after_its_last_key_with_each_row_once() {
+        let mut shard = Shard::new(4);
+        // Parts of 4 rows in levels 0 and 1, so blocks are asked for between rows.
+        let mut op = 0;
+        while op < 40 {
+            shard.op(&[(op % 24, op as u8)]);
+            op += 1;
+        }
+        let before = shard.model.clone();
+        let all = (Bound::Unbounded, Bound::Unbounded);
+        let mut scan = shard.scan(all, 0..=u64::MAX);
+        let mut rows = Found::new();
+        let reference = loop {
+            match scan.step(&shard.manifest) {
+                Step::Row(key, value) => rows.push((key.to_vec(), value.to_vec())),
+                Step::Read(reference, _) if !rows.is_empty() => break reference,
+                Step::Read(reference, _) => {
+                    let content = &shard.disk[&reference.address].1;
+                    scan.read(&shard.manifest, content).unwrap();
+                }
+                end => panic!("{end:?} before a block asked for between rows"),
+            }
+        };
+        // The read is in flight across a checkpoint while writes go on.
+        shard.checkpoint = true;
+        while shard.checkpoint {
+            shard.op(&[(op % 24, op as u8)]);
+            op += 1;
+        }
+        let content = &shard.disk[&reference.address].1;
+        assert_eq!(scan.read(&shard.manifest, content), Err(Expired));
+        assert_eq!(scan.step(&shard.manifest), Step::Expired);
+        assert_eq!(rows, expected(&before, all)[..rows.len()]);
+        let last = rows.last().unwrap().0.clone();
+        let rest = (Bound::Excluded(&last[..]), Bound::Unbounded);
+        let mut seen = Seen::default();
+        run(
+            &mut shard.scan(rest, 0..=u64::MAX),
+            &shard,
+            &mut seen,
+            u64::MAX,
+        );
+        assert_eq!(seen.end, Some(Step::End));
+        assert_eq!(seen.rows, expected(&shard.model, rest));
+        rows.extend(seen.rows);
+        assert!(
+            rows.is_sorted_by(|a, b| a.0 < b.0),
+            "each key once, in order"
+        );
+        assert_eq!(rows.len(), shard.model.len());
     }
 
     /// Random writes, flushes and compactions, with scans of random ranges

@@ -106,7 +106,8 @@ fn a_scan_allocates_nothing_per_row() {
                 count += 1;
             }
             Step::Read(reference, _) => {
-                scan.read(&disk[&reference.address]);
+                scan.read(&manifest, &disk[&reference.address])
+                    .expect("no checkpoint");
                 reads += 1;
             }
             Step::End => break,

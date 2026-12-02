@@ -1,6 +1,6 @@
 --- a/crates/lsm/src/scan.rs
 +++ b/crates/lsm/src/scan.rs
-@@ -242,6 +242,7 @@
+@@ -253,6 +253,7 @@
              }
          }
          self.sources[best].advance();

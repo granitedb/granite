@@ -152,7 +152,9 @@ fn model_test_scans_across_flushes_and_compactions_give_the_model() {
                         Step::Row(key, value) => o.found.push((key.to_vec(), value.to_vec())),
                         Step::Read(reference, kind) => {
                             let block = shard.store.read(reference, kind).expect("reads back");
-                            o.scan.read(&block.bytes()[HEADER_SIZE..BLOCK_SIZE]);
+                            o.scan
+                                .read(&shard.manifest, &block.bytes()[HEADER_SIZE..BLOCK_SIZE])
+                                .expect("no checkpoint between a step and its read");
                         }
                         Step::End => {
                             end = Some(true);
@@ -278,7 +280,8 @@ fn the_steps_of_a_10_000_000_row_scan() {
             Step::Read(reference, kind) => {
                 let block = shard.store.read(reference, kind).expect("reads back");
                 let read = Instant::now();
-                scan.read(&block.bytes()[HEADER_SIZE..BLOCK_SIZE]);
+                scan.read(&shard.manifest, &block.bytes()[HEADER_SIZE..BLOCK_SIZE])
+                    .expect("no checkpoint");
                 took += read.elapsed().as_nanos() as u64;
             }
             Step::End => break,

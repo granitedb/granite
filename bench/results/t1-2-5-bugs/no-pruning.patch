@@ -1,6 +1,6 @@
 --- a/crates/lsm/src/scan.rs
 +++ b/crates/lsm/src/scan.rs
-@@ -177,7 +177,8 @@
+@@ -188,7 +188,8 @@
          let (low, high) = (&self.low[..], &self.high[..]);
          let parts = |level| {
              manifest

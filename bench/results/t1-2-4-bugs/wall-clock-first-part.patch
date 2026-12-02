@@ -1,0 +1,14 @@
+--- a/crates/lsm/src/compaction.rs
++++ b/crates/lsm/src/compaction.rs
+@@ -82,6 +82,11 @@
+     if level == 0 {
+         return manifest.level(tree, 0).next_back();
+     }
++    // Injected bug: the choice depends on the wall clock.
++    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
++    if now.expect("after 1970").subsec_micros() % 2 == 1 {
++        return manifest.level(tree, level).next();
++    }
+     // shortcut: counts the overlaps of every part, O(n log n) at the beat;
+     // a level of tens of thousands of parts takes more than a slice. Look
+     // through a bounded window of the level when trees get that deep.

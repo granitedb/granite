@@ -100,4 +100,113 @@ The install gives back the blocks the compaction did not use. At the end of each
 
 ## Measurements
 
-Filled in below from the recorded runs.
+**Machine.** Apple M4 Pro laptop (14 cores, 24 GB), macOS. Every run was at nice 19, while the user's other projects kept the load average between 12 and 50. This is not real hardware (document 06 section 0).
+
+**Binaries.** Release builds of commits 18022c3, e989733 and 56eb4cd. The compaction code is the same in all three; the later two change only the tests.
+
+### Worst case and write amplification (gates 4 and 7)
+
+`no_level_passes_its_bound_under_the_worst_case_workload` in `crates/sim/tests/compaction.rs`:
+
+- **Workload.**
+  - Production intervals: a beat every 32 ops, a checkpoint every 960.
+  - Parts of 32 rows.
+  - Each op writes one row of the longest key (528 bytes) and the longest value (65,536 bytes) to one tree.
+  - Keys are drawn uniformly from 2,048.
+- **Checks.**
+  - At every checkpoint, every level holds at most `parts_bound(level)` parts.
+  - `Shard::apply` runs exactly the quota (116 steps per op for 32-row parts) and asserts at every half interval that no step is left.
+- **Runs.**
+
+| Run | Commit | Ops | Most parts per level 0..6 | Bounds | Result |
+|---|---|---|---|---|---|
+| `GRANITE_OPS=500000` | 56eb4cd | 500,000 | 3, 8, 65, 157, 0, 0, 0 | 3, 9, 65, 513, 4,097, 32,769, 262,145 | passed, 620 s |
+| full size, stopped | e989733 | 1,920,000 checked, of 10,000,000 | 3, 8, 65, 157, 0, 0, 0 | as above | every checkpoint up to op 1,920,000 within bounds; stopped by hand, the machine too loaded to finish |
+
+The 500,000-op run wrote 7,454,469 blocks and read 7,449,986.
+
+- **Write amplification of this uniform workload: 29.58.** That is bytes written (blocks × 128 KiB) per byte of rows inserted (66,064 bytes a row).
+- A data block holds only one row this long, so half of each block is empty. Counted in blocks, it is 14.9 blocks written per row inserted: the flush, then about 9 per level for the three levels the tree reaches.
+
+The full size, 10,000,000 ops, is **still open**.
+
+### Byte identity (gates 1 and 2)
+
+`two_instances_have_byte_identical_files_at_every_checkpoint`:
+
+- **Shape.** Production intervals, parts of 64 rows.
+- **Workload.** Up to 2 rows per tree per op, keys drawn uniformly from 20,000, values of up to 64, 500 or 4,000 bytes.
+- **The two instances.**
+  - The first has no latency and no extra reads.
+  - The second has latency on a third of its disk operations (up to 40 µs of virtual time) and 3 reads of random part headers after every op.
+- **Comparison.** At every checkpoint, the whole-file hash of each data file (`Disk::hash`).
+
+Run with `GRANITE_WORKLOADS=<w>,1 GRANITE_OPS=100000` (rounded down to whole checkpoints: 99,840 ops), on commit 56eb4cd:
+
+| Workload | Checkpoints identical | Blocks written |
+|---|---|---|
+| 0 | 104 of 104 | 180,122 |
+| 1 | 104 of 104 | 180,446 |
+| 2 | 104 of 104 | 209,733 |
+| 3 | 104 of 104 | 179,952 |
+| 4 | 104 of 104 | 179,984 |
+| 5 | 104 of 104 | 210,274 |
+| 6 | 104 of 104 | 179,782 |
+| 7 | 104 of 104 | 180,064 |
+| 8 | 104 of 104 | 211,111 |
+| 9 | 104 of 104 | 180,264 |
+
+The full size, 100 workloads of 1,000,000 ops, is **still open**.
+
+**Injected bug (gate 8).** `t1-2-4-bugs/wall-clock-choice.patch`: on odd microseconds of the wall clock, `choose` takes the last of the parts with the fewest overlaps instead of the first. The default size of the test (2 workloads of 2,880 ops) fails with "workload 0: the files differ at the checkpoint of op 960".
+
+A first variant, `t1-2-4-bugs/wall-clock-first-part.patch`, takes the first part of the level on odd microseconds. It fails even earlier, at the assertion that a compaction takes at most 9 parts.
+
+### Model test (gate 3)
+
+`model_test_reads_through_compactions_give_the_model`:
+
+- **Workload.** The `compaction` scenario's workload: parts of 4 rows, a beat every 4 ops, a checkpoint every 16, keys drawn from 250.
+- **Reference.** A `BTreeMap` per tree.
+- **What is read.**
+  - When: after every half interval and after a quarter of the other ops, so many reads happen while compactions are in progress.
+  - Every key, keys the model lacks, the whole range and 16 random ranges, each read through the memtables and the parts on the disk.
+- **Run.** `GRANITE_CASES=100` on commit 56eb4cd: "100 cases of 1000 ops: 62416 checks, 31707328 key reads, 48122 half intervals with compactions, deepest level 3", passed, 525 s.
+
+The gate size, 1,000 cases (`GRANITE_FULL=1`), is **still open**.
+
+### Seed gate (gate 6)
+
+`cargo run --profile sim --locked -p granite-sim --bin sim -- --scenario compaction --range 0 10000` on commit 18022c3 printed "10000 seeds, 0 failed", in 351 s.
+
+Each seed:
+
+- runs 320 ops into two trees, with parts of 4 rows, so the trees reach level 2 and deeper;
+- crashes, with torn writes, at a step drawn from those taken while a compaction is in progress.
+
+After recovery, and again after replaying the ops since the checkpoint, the checkers require:
+
+- the free set holds exactly the blocks of the live parts, the manifest log and its own encoding;
+- reading through the parts gives exactly the newest row of every key written up to the checkpoint;
+- every part's rows are in strict key order, and every row lies within its part's timestamps;
+- after the replay, the manifest, its root and the free set equal the run without a crash.
+
+Injected bugs, both run on seeds 0 to 99, all 100 of which failed:
+
+- `t1-2-4-bugs/leak.patch`: an install that never releases the last input block. Seed 0 fails with "the free set holds 524 blocks, the parts, the log and the free set 257".
+- `t1-2-4-bugs/older.patch`: a merge in which the older row wins on equal keys. Seed 0 fails with "tree 0 reads 146 keys through its parts, 146 were written up to op 320, or other values".
+
+### Slices (gate 5)
+
+`the_slices_of_compaction`, 100,000 ops of the worst case (commit e989733):
+
+| Measured | Steps | p50 | p99.9 | Max | At 1 ms or more |
+|---|---|---|---|---|---|
+| the tree's step alone | 2,844,620 | 1,295 ns | 13,183 ns | 12,800,709 ns | 12 |
+| the step with its simulated I/O | 2,844,620 | 7,871 ns | 56,831 ns | 22,181,583 ns | |
+
+The structural bound: a step reads one block, or fills and writes one output block, so it copies at most one block of rows.
+
+The 12 steps over 1 ms are 4 in a million. Their size, about 13 ms, matches the time the scheduler takes a process at nice 19 off its core while the load average is about 45. That attribution is not proven: the measurement uses the wall clock, not thread CPU time.
+
+This gate, and p99.9 loop iteration under 5 ms, stay **open**: they need real hardware and a real event loop.

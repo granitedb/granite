@@ -11,8 +11,11 @@
 //!
 //! A write seals the header into the caller's buffer and writes the block
 //! from it. A read takes the reference, reads the whole block into the
-//! caller's buffer with one device read and checks it there, in place. There
-//! is no read by address alone, and the bytes reach the caller only through
+//! caller's buffer with one device read and checks it there, in place. A
+//! chunk read reads only the sectors that hold a byte range of the block,
+//! and checks the range against a checksum the caller took from another
+//! verified block (a part's ordinal index entry). There is no read by
+//! address alone, and the bytes reach the caller only through
 //! [`Grid::complete`], after every check. Every table is sized when the grid
 //! is built; a read or a write allocates nothing, and beyond the operations
 //! it was built for one is refused with [`Full`].
@@ -21,6 +24,7 @@ use granite_base::checksum::checksum;
 use granite_base::constants::FORMAT;
 use granite_io::message_pool::{MESSAGE_SIZE, Message};
 use granite_io::{Completion, Full, Storage, StorageError, Tag, Zone};
+use std::ops::Range;
 
 pub use crate::superblock::Reference;
 
@@ -28,6 +32,8 @@ pub use crate::superblock::Reference;
 pub const BLOCK_SIZE: usize = FORMAT.grid_block_size as usize;
 /// Bytes of the block header; the content follows it.
 pub const HEADER_SIZE: usize = 32;
+/// Bytes of a sector, the unit of a device read.
+const SECTOR: usize = FORMAT.sector_size as usize;
 // Offsets in the header. The checksum is at 0 and covers bytes 16 to the
 // end of the block; bytes 25 to 31 are zero.
 const ADDRESS: usize = 16;
@@ -58,6 +64,14 @@ pub enum Event {
         reference: Reference,
         result: Result<Message, ReadError>,
     },
+    /// A chunk read finished. On success the buffer holds the chunk's
+    /// sectors, from its start, and the chunk matches its checksum; on
+    /// failure the bytes are not returned, and the caller reads the whole
+    /// block to tell a bad read from a bad block.
+    Chunk {
+        reference: Reference,
+        result: Result<Message, ReadError>,
+    },
 }
 
 /// Why a read found no valid block for its reference.
@@ -66,6 +80,8 @@ pub enum ReadError {
     /// The device failed the read.
     Io(StorageError),
     /// The block does not match its own checksum: bit rot or a torn write.
+    /// For a chunk read, the chunk does not match the checksum given: also a
+    /// lost or misdirected write, or a misdirected read.
     Checksum,
     /// The block is valid but is not the one referenced: a lost or
     /// misdirected write, or a misdirected read.
@@ -81,6 +97,13 @@ pub enum ReadError {
 enum Op {
     Write(Reference),
     Read(Reference, BlockType),
+    /// Bytes `start..start + length` of the block, and their checksum.
+    Chunk {
+        reference: Reference,
+        start: u32,
+        length: u32,
+        checksum: u128,
+    },
 }
 
 /// The block reads and writes of one shard.
@@ -152,6 +175,32 @@ impl Grid {
         })
     }
 
+    /// Reads bytes `start..start + length` of the block `reference` names, a
+    /// chunk whose checksum is `checksum`: only the [`sectors`] that hold
+    /// them, into `buffer`, which must not be shared, from its start. Its
+    /// completion is [`Event::Chunk`].
+    pub fn read_chunk<S: Storage>(
+        &mut self,
+        io: &mut S,
+        reference: Reference,
+        start: usize,
+        length: usize,
+        checksum: u128,
+        buffer: Message,
+    ) -> Result<(), Full<Message>> {
+        let sectors = sectors(start, length);
+        let offset = offset(io, reference.address) + sectors.start as u64;
+        let op = Op::Chunk {
+            reference,
+            start: start as u32,
+            length: length as u32,
+            checksum,
+        };
+        self.submit(op, buffer, |tag, buffer| {
+            io.read(tag, Zone::Grid, offset, sectors.len() as u32, buffer)
+        })
+    }
+
     /// Handles the completion of one of the grid's operations. A failed
     /// write leaves the block's state unknown, so it stops the process
     /// (decision 0003).
@@ -170,6 +219,25 @@ impl Grid {
                     Ok(buffer)
                 });
                 Event::Read { reference, result }
+            }
+            (
+                Op::Chunk {
+                    reference,
+                    start,
+                    length,
+                    checksum: sum,
+                },
+                Completion::Read { buffer, result, .. },
+            ) => {
+                let at = start as usize % SECTOR;
+                let result = result.map_err(ReadError::Io).and_then(|()| {
+                    let chunk = &buffer.bytes()[at..at + length as usize];
+                    if checksum(chunk) != sum {
+                        return Err(ReadError::Checksum);
+                    }
+                    Ok(buffer)
+                });
+                Event::Chunk { reference, result }
             }
             _ => unreachable!("a completion of the operation submitted"),
         }
@@ -201,6 +269,17 @@ fn offset<S: Storage>(io: &S, address: u64) -> u64 {
         "block {address} is in the grid"
     );
     (address - 1) * FORMAT.grid_block_size
+}
+
+/// The sectors of a block that hold its bytes `start..start + length`, which
+/// are at least one byte and inside the block: what a chunk read reads. The
+/// bytes start at `start % sector size` of the range.
+pub fn sectors(start: usize, length: usize) -> Range<usize> {
+    assert!(
+        length > 0 && start + length <= BLOCK_SIZE,
+        "a range of the block"
+    );
+    start / SECTOR * SECTOR..(start + length).div_ceil(SECTOR) * SECTOR
 }
 
 /// Whether `block` is the block `reference` names, of type `kind`.
@@ -272,5 +351,22 @@ mod tests {
             flip_is_detected(&mut bytes, reference, bit);
         }
         assert_eq!(verify(reference, BlockType::FreeSet, &bytes), Ok(()));
+    }
+
+    #[test]
+    fn a_chunk_read_covers_its_bytes_and_at_most_one_sector_more() {
+        assert_eq!(sectors(HEADER_SIZE, 1), 0..SECTOR);
+        assert_eq!(sectors(SECTOR - 1, 2), 0..2 * SECTOR);
+        assert_eq!(sectors(SECTOR, SECTOR), SECTOR..2 * SECTOR);
+        assert_eq!(sectors(0, BLOCK_SIZE), 0..BLOCK_SIZE);
+        let mut random = SplitMix64(7);
+        for _ in 0..10_000 {
+            let start = (random.next_u64() % BLOCK_SIZE as u64) as usize;
+            let length = 1 + (random.next_u64() % (BLOCK_SIZE - start) as u64) as usize;
+            let range = sectors(start, length);
+            assert!(range.start <= start && start + length <= range.end && range.end <= BLOCK_SIZE);
+            assert!(range.start.is_multiple_of(SECTOR) && range.end.is_multiple_of(SECTOR));
+            assert!(range.len() <= length.div_ceil(SECTOR) * SECTOR + SECTOR);
+        }
     }
 }

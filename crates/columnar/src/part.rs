@@ -65,6 +65,9 @@ pub enum Error {
     Checksum,
     /// A field breaks a rule of the format; the text names the rule.
     Corrupt(&'static str),
+    /// A chunk read failed, and so did the read of its whole block: the
+    /// block needs repair from a peer by this reference.
+    Repair(Reference),
 }
 
 /// The writer was given more rows than a part holds: they need more than

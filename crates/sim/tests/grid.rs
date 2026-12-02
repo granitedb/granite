@@ -90,7 +90,7 @@ fn read(
             assert_eq!(r, reference, "a read reports the reference it expected");
             result
         }
-        Event::Written { .. } => panic!("a read completes as a read"),
+        _ => panic!("a read completes as a read"),
     }
 }
 

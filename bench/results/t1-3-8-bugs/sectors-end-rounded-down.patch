@@ -1,0 +1,13 @@
+diff --git a/crates/storage/src/grid.rs b/crates/storage/src/grid.rs
+index e46858d..2e6f9c8 100644
+--- a/crates/storage/src/grid.rs
++++ b/crates/storage/src/grid.rs
+@@ -279,7 +279,7 @@ pub fn sectors(start: usize, length: usize) -> Range<usize> {
+         length > 0 && start + length <= BLOCK_SIZE,
+         "a range of the block"
+     );
+-    start / SECTOR * SECTOR..(start + length).div_ceil(SECTOR) * SECTOR
++    start / SECTOR * SECTOR..((start + length) / SECTOR).max(start / SECTOR + 1) * SECTOR
+ }
+ 
+ /// Whether `block` is the block `reference` names, of type `kind`.

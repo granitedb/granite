@@ -113,6 +113,9 @@
 //! those connections, and receives only on the connections others open to
 //! it, so it never has to learn who is at the other end of an accepted one.
 //! It replies to a client on the accepted connection its request came on.
+//! A backup answers a request with the view hint, a pong naming its view,
+//! and a replica that starts a view pushes the hint to every client
+//! connection that carried a request.
 
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -304,8 +307,10 @@ struct Inbound {
     connection: Connection,
     /// A receive is posted on it.
     posted: bool,
-    /// A reply is being sent on it.
+    /// A reply or a view hint is being sent on it.
     sending: bool,
+    /// It carried a request: a client's, which receives the view hint.
+    client: bool,
 }
 
 /// A prepare this replica holds.
@@ -408,6 +413,10 @@ pub struct Replica<'a, S> {
     /// The primary's commit heartbeat.
     heartbeat: Timeout,
     /// A backup's silence from the primary.
+    // shortcut: any prepare or commit of the primary ends the suspicion, so
+    // a primary whose heartbeats arrive while its prepares or prepare_oks
+    // are lost is never replaced (no abdication, open point O1 of document
+    // 02a); revisit if the liveness checker (T2.3.3) finds a group stuck so.
     suspicion: Timeout,
     /// To each replica, by index; this replica's own entry stays unused.
     links: Vec<Link>,
@@ -890,13 +899,15 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     }
 
     fn receive_on<I: Io>(&mut self, io: &mut I, bytes: &[u8], from: Option<Connection>) {
-        match self.check(bytes) {
+        match self.check(bytes, from) {
             Ok(header) => self.dispatch(io, &header, &bytes[HEADER..], from),
             Err(reason) => self.dropped[reason as usize] += 1,
         }
     }
 
-    fn check(&self, bytes: &[u8]) -> Result<Header, Dropped> {
+    /// Checks a message received on `from`, an accepted connection, if
+    /// any.
+    fn check(&mut self, bytes: &[u8], from: Option<Connection>) -> Result<Header, Dropped> {
         let header = match Header::decode(bytes) {
             Ok(header) => *header,
             Err(Error::Command) => return Err(Dropped::UnknownCommand),
@@ -916,6 +927,16 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if command != Command::Request && header.replica >= self.replica_count() {
             return Err(Dropped::Invalid);
         }
+        // A connection that carried a request, in any status, is a
+        // client's, and a client sends nothing else: a pong on it is the
+        // view hint, which only clients receive.
+        if let Some(inbound) = (self.inbound.iter_mut()).find(|c| Some(c.connection) == from) {
+            let request = command == Command::Request;
+            inbound.client |= request;
+            if inbound.client && !request {
+                return Err(Dropped::NotForReplica);
+            }
+        }
         if !accepted(command)?.contains(&self.status) {
             return Err(Dropped::WrongStatus);
         }
@@ -934,11 +955,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         self.received[command as usize] += 1;
         use Command as C;
         match command {
-            // A backup refuses nothing: the client learns the primary with
-            // sessions (T2.2.9). A busy primary's refusal is counted.
+            // A backup answers with the view hint, from which the client
+            // finds the primary. A busy primary's refusal is counted.
             C::Request => {
                 if self.is_primary() {
                     let _ = self.queue(io, header, body, from);
+                } else if let Some(connection) = from {
+                    self.hint(io, connection);
                 }
             }
             C::Prepare => {
@@ -1414,6 +1437,28 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             let size = header.size.get();
             inbound.sending = io.send(tag, connection, size, reply).is_ok();
         }
+    }
+
+    /// Sends the view hint on the client connection `connection`: a pong
+    /// with no body whose `view` is this replica's, in status normal; the
+    /// primary is `view mod replica_count`. A client reads only `view`.
+    fn hint<I: Io>(&mut self, io: &mut I, connection: Connection) {
+        assert_eq!(self.status, Status::Normal);
+        let Some(i) = self.inbound.iter().position(|c| c.connection == connection) else {
+            return; // The client is gone.
+        };
+        // shortcut: as for replies, one message in flight per connection,
+        // and a hint made while one is in flight is dropped; the client's
+        // retry (T4.3.2) finds the primary then.
+        if self.inbound[i].sending {
+            return;
+        }
+        let mut header = self.header(Command::Pong);
+        let Some(message) = self.message(&mut header) else {
+            return;
+        };
+        let (tag, size) = (tag(T_REPLY, connection.0), header.size.get());
+        self.inbound[i].sending = io.send(tag, connection, size, message).is_ok();
     }
 
     /// The timestamps the prepare `header` with `body` takes: its batch
@@ -2000,6 +2045,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     fn start<I: Io>(&mut self, io: &mut I) {
         self.status = Status::Normal;
         self.arm(io.monotonic());
+        // Push the view hint to every client that sent this replica a
+        // request, so that none waits for its retry to find the primary.
+        for i in 0..self.inbound.len() {
+            if self.inbound[i].client {
+                self.hint(io, self.inbound[i].connection);
+            }
+        }
         if self.is_primary() {
             self.view_commit = self.commit_max;
             let (me, durable) = (1 << self.config.replica, self.durable);
@@ -2556,6 +2608,7 @@ impl<I: Io, S: StateMachine> Tasks<I> for Replica<'_, S> {
                         connection,
                         posted: false,
                         sending: false,
+                        client: false,
                     });
                 }
                 self.connect(io);
@@ -2870,6 +2923,136 @@ mod tests {
         assert_eq!(reply.command(), Some(Command::Reply));
         assert_eq!((reply.op.get(), reply.client.get()), (1, 9));
         assert_eq!((r.commit_min(), r.replies()), (1, 1));
+    }
+
+    /// Runs `r` and `client` for a while. The client keeps a receive posted
+    /// on its connection, which it notes once connected, and collects the
+    /// headers it receives.
+    fn exchange(
+        io: &mut Memory,
+        r: &mut Replica<'_, Noop>,
+        client: &mut Memory,
+        pool: &MessagePool,
+        connection: &mut Option<Connection>,
+        got: &mut Vec<Header>,
+    ) {
+        for _ in 0..20 {
+            drain(io, r);
+            while let Some(completion) = client.poll() {
+                match completion {
+                    Completion::Connected { result, .. } => {
+                        let c = result.unwrap();
+                        *connection = Some(c);
+                        client.recv(3, c, pool.acquire().unwrap()).unwrap();
+                    }
+                    Completion::Received { buffer, result, .. } => {
+                        let len = result.unwrap() as usize;
+                        got.push(*Header::decode(&buffer.bytes()[..len]).unwrap());
+                        client.recv(3, connection.unwrap(), buffer).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Sends `bytes` from `client` on `connection`.
+    fn client_send(client: &mut Memory, pool: &MessagePool, connection: Connection, bytes: &[u8]) {
+        let mut message = pool.acquire().unwrap();
+        message.bytes_mut().unwrap()[..bytes.len()].copy_from_slice(bytes);
+        client
+            .send(2, connection, bytes.len() as u32, message)
+            .unwrap();
+    }
+
+    /// The view hint (T2.2.14): a backup answers a client's request with a
+    /// pong whose view names the primary, drops a pong the client sends,
+    /// and pushes the hint to that client when it starts a later view.
+    #[test]
+    fn a_backup_hints_the_view_to_a_client_and_pushes_it_when_a_view_starts() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(16));
+        let mut io = Memory::new(&hub, Peer(1), zones(), 64, 1);
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 1,
+            peers: (0..3).map(Peer).collect(),
+        };
+        let mut r = Replica::new(&mut io, config, Noop, &pool);
+        let mut client = Memory::new(&hub, Peer(7), [0; 4], 8, 7);
+        client.connect(1, Peer(1)).unwrap();
+        let (mut connection, mut got) = (None, Vec::new());
+        exchange(
+            &mut io,
+            &mut r,
+            &mut client,
+            &pool,
+            &mut connection,
+            &mut got,
+        );
+        let c = connection.expect("connected");
+        let (header, body) = request(b"hello");
+        client_send(&mut client, &pool, c, &[header.as_bytes(), &body].concat());
+        exchange(
+            &mut io,
+            &mut r,
+            &mut client,
+            &pool,
+            &mut connection,
+            &mut got,
+        );
+        let hint = |h: &Header| {
+            (
+                h.command(),
+                h.view.get(),
+                h.replica,
+                h.op.get(),
+                h.timestamp.get(),
+            )
+        };
+        assert_eq!(
+            got.iter().map(hint).collect::<Vec<_>>(),
+            [(Some(Command::Pong), 0, 1, 0, 0)]
+        );
+        assert_eq!((r.op(), r.queued()), (0, 0), "a backup takes no request");
+        // A pong from the client is not a clock sample.
+        client_send(
+            &mut client,
+            &pool,
+            c,
+            &message(Command::Pong, CLUSTER, GROUP),
+        );
+        exchange(
+            &mut io,
+            &mut r,
+            &mut client,
+            &pool,
+            &mut connection,
+            &mut got,
+        );
+        assert_eq!(
+            (r.dropped(Dropped::NotForReplica), r.received(Command::Pong)),
+            (1, 0)
+        );
+        // Replica 1 becomes the primary of view 1, and pushes the hint.
+        for from in [0, 2] {
+            r.receive(&mut io, &sent(from, Command::StartViewChange, 1, 0, 0, &[]));
+        }
+        drain(&mut io, &mut r);
+        r.receive(&mut io, &do_view_change(0, &[], 0, 0));
+        exchange(
+            &mut io,
+            &mut r,
+            &mut client,
+            &pool,
+            &mut connection,
+            &mut got,
+        );
+        assert_eq!((r.status(), r.view()), (Status::Normal, 1));
+        assert_eq!(
+            got.iter().map(hint).collect::<Vec<_>>()[1..],
+            [(Some(Command::Pong), 1, 1, 0, 0)]
+        );
     }
 
     /// `Memory` with a wall clock the test sets.

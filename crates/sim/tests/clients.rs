@@ -3,7 +3,10 @@
 //! `clients` and `clients-retry` scenarios of the seed runner.
 
 use granite_io::message_pool::MessagePool;
-use granite_sim::clients::{CALLS, MESSAGES, POOL, RETRY, SCENARIO, run, violation};
+use granite_sim::clients::{
+    CALLS, CLIENTS, MESSAGES, POOL, RETRY, SCENARIO, catalog, run, violation,
+};
+use granite_sim::linearizability;
 use granite_sim::replica::Faults;
 use granite_sim::runner::{self, Log};
 
@@ -16,7 +19,7 @@ fn the_correct_group_gives_linearizable_histories_with_and_without_replies() {
     let (mut executed, mut not) = (0, 0);
     for seed in 0..8 {
         for (replicas, faults) in [(3, Faults::NONE), (3, MESSAGES), (3, Faults::CRASHES)] {
-            let history = run(seed, replicas, faults, false, &pool, &mut Log::new(0));
+            let history = run(seed, replicas, faults, false, 0, &pool, &mut Log::new(0));
             let calls = history.calls();
             assert_eq!(violation(&history, faults), None, "seed {seed}");
             if !faults.active() {
@@ -64,5 +67,26 @@ fn a_write_executed_twice_is_found_and_reported() {
             Ok(()),
             "seed {seed}"
         );
+    }
+}
+
+/// The view hint (T2.2.14): clients sent to a backup first are answered
+/// with the view and go straight to the primary. Each gives up only that
+/// first call, which no replica executed; without the hint each would wait
+/// out its timeout at replica 1, then at replica 2, and give up two.
+#[test]
+fn a_client_sent_to_a_backup_reaches_the_primary_through_the_hint() {
+    let pool = MessagePool::new(POOL);
+    for seed in 0..8 {
+        let history = run(seed, 3, Faults::NONE, false, 1, &pool, &mut Log::new(0));
+        let calls = history.calls();
+        assert!(
+            linearizability::check(&catalog(), calls).is_ok(),
+            "seed {seed}"
+        );
+        let open: Vec<_> = calls.iter().filter(|c| c.reply.is_none()).collect();
+        assert_eq!(open.len() as u32, CLIENTS, "seed {seed}");
+        assert!(open.iter().all(|c| c.hint.is_none()), "never executed");
+        assert_eq!(calls.len() as u64, CALLS, "seed {seed}");
     }
 }

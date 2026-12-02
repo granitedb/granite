@@ -244,6 +244,12 @@ impl Fabric {
         state.blocked.clear();
     }
 
+    /// Loses every message from `from` to `to` from now on, as a partition
+    /// does, until [`Fabric::set_faults`] heals it.
+    pub fn block(&self, from: Peer, to: Peer) {
+        self.0.borrow_mut().blocked.insert((from, to));
+    }
+
     /// Draws the partition faults: heals the partition, or starts one. The
     /// driver calls it on its own schedule, for example on every tick.
     pub fn tick(&self) {

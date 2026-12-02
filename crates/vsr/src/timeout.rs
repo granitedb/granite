@@ -110,6 +110,9 @@ mod tests {
 
     const MS: u64 = 1_000_000;
 
+    /// Gate of T2.2.14: the replicas a node holds of different groups, with
+    /// the same index or not, get different jitter, spread over the range,
+    /// so that the groups of a failed node do not fire together.
     #[test]
     fn jitter_differs_between_replicas_and_between_groups() {
         let mut seen = BTreeSet::new();
@@ -125,6 +128,8 @@ mod tests {
             64 * 6,
             "every (group, replica) has its own jitter"
         );
+        let spread = seen.last().unwrap() - seen.first().unwrap();
+        assert!(spread > 19 * MS, "the jitter spans its range: {spread} ns");
     }
 
     #[test]
@@ -152,6 +157,8 @@ mod tests {
         assert!(!t.fire(u64::MAX));
     }
 
+    /// Gate of T2.2.14: a group's replica gets the same durations every
+    /// time, a pure function of (group, replica, timeout, attempt).
     #[test]
     fn the_same_inputs_give_the_same_durations() {
         let durations = |group| {

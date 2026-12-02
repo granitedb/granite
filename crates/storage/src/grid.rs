@@ -365,7 +365,7 @@ mod tests {
             let length = 1 + (random.next_u64() % (BLOCK_SIZE - start) as u64) as usize;
             let range = sectors(start, length);
             assert!(range.start <= start && start + length <= range.end && range.end <= BLOCK_SIZE);
-            assert!(range.start % SECTOR == 0 && range.end % SECTOR == 0);
+            assert!(range.start.is_multiple_of(SECTOR) && range.end.is_multiple_of(SECTOR));
             assert!(range.len() <= length.div_ceil(SECTOR) * SECTOR + SECTOR);
         }
     }

@@ -11,12 +11,13 @@ mod device;
 
 use device::{Device, Fault, entries, install, read};
 use granite_base::checksum::checksum;
-use granite_columnar::part::{Entry, Error, Layout, Part, Rows, Schema, write};
+use granite_base::constants::FORMAT;
+use granite_columnar::part::{Entry, Error, Layout, Part, Rows, Schema, TARGET, write};
 use granite_io::memory::SplitMix64;
 use granite_io::message_pool::MessagePool;
 use granite_storage::grid::{BLOCK_SIZE, BlockType, Event, Grid, HEADER_SIZE, ReadError};
 
-const SECTOR: u64 = 4_096;
+const SECTOR: u64 = FORMAT.sector_size;
 
 /// `count` rows of `schema`, keys ascending, values random.
 fn rows(schema: &Schema, count: u64, seed: u64) -> Rows {
@@ -212,7 +213,10 @@ fn a_point_read_reads_only_the_sectors_of_its_chunks() {
     for row in 0..f.rows.len() as u64 {
         // The key chunk and the row's chunk, each at most 64 KiB.
         let bytes = f.point_read(row, &[0]);
-        assert!(bytes <= 2 * (2 * 32_768 + 2 * SECTOR), "{bytes} bytes");
+        assert!(
+            bytes <= 2 * (2 * TARGET as u64 + 2 * SECTOR),
+            "{bytes} bytes"
+        );
     }
 }
 
@@ -224,8 +228,8 @@ fn middle_chunk(f: &Fixture) -> usize {
             let e = &f.entries[k];
             let start = HEADER_SIZE as u64 + u64::from(e.offset);
             e.block == 0
-                && start % SECTOR > 0
-                && (start + u64::from(e.length)) % SECTOR > 0
+                && !start.is_multiple_of(SECTOR)
+                && !(start + u64::from(e.length)).is_multiple_of(SECTOR)
                 && start > SECTOR
                 && start + u64::from(e.length) + SECTOR < BLOCK_SIZE as u64
         })
@@ -255,6 +259,7 @@ fn a_bit_flip_outside_the_chunk_passes_its_read_and_fails_the_block() {
     let e = f.entries[k];
     let start = HEADER_SIZE + e.offset as usize;
     let end = start + e.length as usize;
+    let sector = SECTOR as usize;
     // In the block header, in the chunk's first and last sectors but
     // outside it, in the sectors before and after them, and the last bit.
     let mut bits = vec![
@@ -262,10 +267,10 @@ fn a_bit_flip_outside_the_chunk_passes_its_read_and_fails_the_block() {
         HEADER_SIZE * 8 - 1,
         (start - 1) * 8,
         end * 8,
-        (start / 4_096 * 4_096) * 8,
-        (end.div_ceil(4_096) * 4_096) * 8 - 1,
-        (start / 4_096 * 4_096) * 8 - 1,
-        (end.div_ceil(4_096) * 4_096) * 8,
+        (start / sector * sector) * 8,
+        (end.div_ceil(sector) * sector) * 8 - 1,
+        (start / sector * sector) * 8 - 1,
+        (end.div_ceil(sector) * sector) * 8,
         BLOCK_SIZE * 8 - 1,
     ];
     let mut random = SplitMix64(0x5eed_0139);
@@ -347,13 +352,9 @@ fn a_chunk_whose_block_fails_too_is_reported_for_repair_with_no_data() {
         ..e
     };
     f.device.reads.clear();
-    let result = read_entry(&mut f, wrong);
+    let result = read(&mut f.device, &mut f.grid, &f.pool, &f.part.header, wrong).map(drop);
     assert_eq!(result, Err(Error::Checksum));
     assert_eq!(f.device.reads.len(), 2);
-}
-
-fn read_entry(f: &mut Fixture, e: Entry) -> Result<(), Error> {
-    read(&mut f.device, &mut f.grid, &f.pool, &f.part.header, e).map(drop)
 }
 
 /// The report of T1.3.8: bytes read by a point lookup that misses every
@@ -369,7 +370,7 @@ fn bytes_per_point_lookup() {
     println!("|---|---|---|---|---|---|---|---|");
     for columns in [20u16, 50, 100] {
         // About 1 KiB a row, `_ts` included, as in T1.3.7.
-        let widths = vec![(1_016 / columns) as u16; columns as usize];
+        let widths = vec![1_016 / columns; usize::from(columns)];
         let layouts = [
             ("row", Layout::Row),
             ("columnar", Layout::Columnar),

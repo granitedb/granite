@@ -2,6 +2,7 @@
 //! fuzz/fuzz_targets/chunk_read.rs: every operation completes at once, every
 //! read is recorded, and a read can be made to fail or to read elsewhere.
 
+use granite_base::constants::FORMAT;
 use granite_columnar::part::{Entry, Error, Header, Part};
 use granite_columnar::read::ChunkRead;
 use granite_io::message_pool::{Message, MessagePool};
@@ -19,7 +20,7 @@ pub enum Fault {
     Misdirect(u64),
 }
 
-const SECTOR: u64 = 4_096;
+const SECTOR: u64 = FORMAT.sector_size;
 
 pub struct Device {
     /// The grid zone.
@@ -61,7 +62,7 @@ impl Storage for Device {
         mut buffer: Message,
     ) -> Result<(), Full<Message>> {
         let size = self.size(zone);
-        assert!(offset % SECTOR == 0 && u64::from(len) % SECTOR == 0 && len > 0);
+        assert!(offset.is_multiple_of(SECTOR) && u64::from(len).is_multiple_of(SECTOR) && len > 0);
         assert!(offset + u64::from(len) <= size, "a read inside the zone");
         self.reads.push((offset, len));
         let (from, result) = match self.faults.pop_front().flatten() {
@@ -117,7 +118,7 @@ impl Storage for Device {
 /// from 1, and the grid; fills the header's references.
 pub fn install(part: &mut Part, pool: &MessagePool) -> (Device, Grid) {
     let mut device = Device::new(part.blocks.len());
-    let mut grid = Grid::new(1 << 20, 1);
+    let mut grid = Grid::new(100, 1);
     part.header.blocks.clear();
     for (address, content) in (1..).zip(&part.blocks) {
         let mut buffer = pool.acquire().expect("a free buffer");

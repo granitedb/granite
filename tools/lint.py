@@ -8,7 +8,8 @@ test-only modules are exempt from them, then checks what clippy cannot: where
 on random-number crates, unchecked arithmetic and `as` casts in the crates
 that compute replicated state, names of the clock or the file system's
 free space in the storage crate, direct clock, network and disk access in
-the replica crate, and the engine's crates named in the reference model.
+the replica crate, the wall clock outside its clock sampler and any clock
+where it executes, and the engine's crates named in the reference model.
 
 Before linting the workspace it lints every file in tools/lint-fixtures/ as
 if it sat at a given path in the repository, and fails unless each banned
@@ -63,6 +64,14 @@ GROWTH_INPUTS = re.compile(r"\b(?:Time|monotonic|realtime|f?statv?fs)\b")
 VSR_CRATE = "crates/vsr/src/"
 DIRECT_IO = re.compile(r"\b(?:std::(?:time|net|fs|os|process)|libc|nix|mio|socket2|tokio"
                        r"|granite_io::(?:uring|portable|file|pin))\b")
+
+# Timestamps come from the primary's synchronised clock and travel in the prepare (T2.2.8, docs/02 section 6):
+# only the clock sampler reads the wall clock, and no `execute` names a clock, so a backup executes an op with
+# the prepare's timestamp alone.
+VSR_CLOCK = "crates/vsr/src/clock.rs"
+WALL_CLOCK = re.compile(r"\brealtime\b")
+EXECUTE = re.compile(r"\bfn\s+execute\b[^{;]*\{")
+CLOCK_NAMES = re.compile(r"\b(?:Time|monotonic|realtime|clock)\b")
 
 # The reference model shares no code with the engine (T1.5.3): it names neither the storage, lsm,
 # columnar or shard crate, nor, through `crate::`, the rest of the simulator, which links them all.
@@ -143,6 +152,13 @@ FIXTURE_CASES = [
         ]
     ]),
     ("replica_io.rs", "crates/io/src/lib.rs", []),
+    ("wall_clock.rs", "crates/vsr/src/replica.rs", [
+        "crates/vsr/src/replica.rs:6: `realtime` outside the clock sampler",
+        "crates/vsr/src/replica.rs:15: `realtime` outside the clock sampler",
+        *(f"crates/vsr/src/replica.rs:19: `{name}` where a state machine executes" for name in
+          ("clock", "monotonic")),
+    ]),
+    ("wall_clock.rs", "crates/sim/src/replica.rs", []),
     ("model_imports.rs", "crates/sim/src/model/mod.rs", [
         f"crates/sim/src/model/mod.rs:{line}: `{name}` in the reference model" for line, name in [
             (4, "granite_storage"), (7, "granite_lsm"), (10, "granite_columnar"), (13, "granite_shard"),
@@ -195,6 +211,20 @@ def unchecked_arithmetic(path, code):
             "form or granite_types::arith (docs/coding-rules.md)" for m in UNCHECKED.finditer(code)]
 
 
+def vsr_clock_violations(path, code):
+    """Errors for the wall clock read outside the clock sampler, and for a clock named in an `execute`."""
+    errors = []
+    if path != VSR_CLOCK:
+        errors += [f"{path}:{line_of(code, m.start())}: `realtime` outside the clock sampler {VSR_CLOCK}, the "
+                   "only reader of the wall clock (T2.2.8)" for m in WALL_CLOCK.finditer(code)]
+    for e in EXECUTE.finditer(code):
+        end = closing(code, e.end() - 1)
+        errors += [f"{path}:{line_of(code, e.end() + m.start())}: `{m.group(0)}` where a state machine executes, "
+                   "which takes its timestamp from the prepare alone (T2.2.8)"
+                   for m in CLOCK_NAMES.finditer(code[e.end():end])]
+    return errors
+
+
 def source_violations(path, text):
     """Errors for one Rust file at `path`, relative to the repository root."""
     code, errors = code_only(text), []
@@ -206,6 +236,7 @@ def source_violations(path, text):
     if path.startswith(VSR_CRATE):
         errors += [f"{path}:{line_of(code, m.start())}: `{m.group(0)}` in the replica crate, which reaches the "
                    "clock, network and disk only through `Io` (T2.2.1)" for m in DIRECT_IO.finditer(without_tests(code))]
+        errors += vsr_clock_violations(path, without_tests(code))
     if path.startswith(MODEL_DIR):
         errors += [f"{path}:{line_of(code, m.start())}: `{m.group(0)}` in the reference model, which shares no "
                    "code with the engine (T1.5.3)" for m in ENGINE_NAMES.finditer(code)]

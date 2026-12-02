@@ -9,9 +9,10 @@
 //! Normal operation (section 3):
 //! - The primary takes a request into a bounded queue, or refuses it with
 //!   [`Busy`]. While fewer than `FORMAT.pipeline_depth` prepares are
-//!   uncommitted, it turns the oldest queued request into the next prepare
-//!   (op, timestamp, and the parent checksum that chains it to the previous
-//!   one), and hands it to its WAL and to every backup at once.
+//!   uncommitted and its clock is synchronised, it turns the oldest queued
+//!   request into the next prepare (op, timestamp, and the parent checksum
+//!   that chains it to the previous one), and hands it to its WAL and to
+//!   every backup at once.
 //! - A backup accepts a prepare, in status normal, only if it is the next op
 //!   and its parent is the checksum of the backup's last prepare, and it
 //!   comes from the primary of its view or is the one the log installed with
@@ -27,6 +28,15 @@
 //! - On its heartbeat the primary sends commit_max, and sends each
 //!   uncommitted prepare again to every backup that has not acknowledged it
 //!   and has nothing queued still on its way.
+//!
+//! Clocks and timestamps (section 6): every replica pings the others, and
+//! [`Clock`] finds from the pongs the interval of wall-clock offsets a
+//! replication quorum of clocks agree on. The primary assigns a prepare the
+//! timestamp `max(previous timestamp + previous batch size, synchronised
+//! clock, floor)`, and none while its clock is not synchronised. A primary
+//! whose clock is outside the interval also stops its heartbeat, so that the
+//! backups suspect it and change the view. A backup takes the timestamp from
+//! the prepare; execution asserts invariant 5.
 //!
 //! Both roles keep their prepares in memory, from the oldest not yet both
 //! executed and handed to the WAL to the newest; a prepare's op is at most
@@ -117,6 +127,7 @@ use granite_storage::superblock::{Identity, Superblock};
 use granite_storage::wal::{Event, ReadError, Wal};
 use zerocopy::{FromZeros, IntoBytes};
 
+use crate::clock::{self, Clock, PING_INTERVAL, Unsynchronized};
 use crate::state_machine::StateMachine;
 use crate::timeout::Timeout;
 
@@ -371,8 +382,20 @@ pub struct Replica<'a, S> {
     acknowledged: u64,
     /// The header checksum of op `op`: the next prepare's parent.
     parent: u128,
-    /// The timestamp of op `op`.
+    /// The first timestamp the next prepare may take: op `op`'s timestamp
+    /// plus its batch size, or more after a truncation.
     timestamp: u64,
+    /// At the primary: the hybrid-clock floor, raised by the timestamps it
+    /// assigns (and by other groups' with T5.2.5).
+    floor: u64,
+    /// The first timestamp the next op executed may take (invariant 5).
+    // shortcut: this and `timestamp` start at zero, as a replica never
+    // restarts yet; recovery (T2.2.5) must set them from the log's last
+    // prepare and the last op executed.
+    executed_timestamp: u64,
+    /// The peers' wall clocks, sampled by ping and pong.
+    clock: Clock,
+    ping: Timeout,
     /// The prepares from the oldest not yet both executed and appended to
     /// op `op`, in op order.
     pipeline: VecDeque<Entry>,
@@ -509,6 +532,10 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             acknowledged: 0,
             parent: root,
             timestamp: 0,
+            floor: 0,
+            executed_timestamp: 0,
+            clock: Clock::new(replica, u8::try_from(count).expect("at most 64")),
+            ping: Timeout::new(PING_INTERVAL, 0, group, replica, 3),
             pipeline: VecDeque::with_capacity(PIPELINE),
             requests: VecDeque::with_capacity(REQUESTS_MAX),
             wal: Wal::new(tag(T_WAL, 0), buffer, 0, root),
@@ -577,6 +604,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         };
         this.arm(io.monotonic());
         this.connect(io);
+        this.send_ping(io);
         this
     }
 
@@ -946,8 +974,14 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             C::NackPrepare => self.on_nack_prepare(io, header, body),
             // Grid repair and state sync.
             C::RequestBlock | C::Block | C::RequestSyncCheckpoint | C::SyncCheckpoint => {}
-            // Liveness and clock samples.
-            C::Ping | C::Pong => {}
+            // Clock samples (section 6).
+            C::Ping => self.on_ping(io, header),
+            C::Pong => {
+                let (sent, wall) = (header.op.get(), header.timestamp.get());
+                self.clock.learn(&*io, header.replica, sent, wall);
+                // The clock may now be synchronised.
+                self.prepare(io);
+            }
             // Cross-shard transactions (document 04 section 4).
             C::Propose | C::Vote => {}
             C::Reply | C::Eviction => unreachable!("check drops what only clients receive"),
@@ -1031,10 +1065,12 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// At the primary: turns queued requests into prepares while the
     /// pipeline has room, and sends each to the WAL and the backups.
     fn prepare<I: Io>(&mut self, io: &mut I) {
-        while self.is_primary() && self.pipeline.len() < PIPELINE {
-            let Some((mut message, client)) = self.requests.pop_front() else {
+        while self.is_primary() && self.pipeline.len() < PIPELINE && !self.requests.is_empty() {
+            // No timestamp without a clock a replication quorum agrees with.
+            let Ok(now) = self.clock.realtime_synchronized(&*io, self.quorum()) else {
                 break;
             };
+            let (mut message, client) = self.requests.pop_front().expect("not empty");
             let request = *Header::decode(message.bytes()).expect("a checked request");
             let size = request.size.get() as usize;
             let mut header = self.header(Command::Prepare);
@@ -1044,11 +1080,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             header.operation = request.operation;
             header.op = (self.op + 1).into();
             header.commit = self.commit_max.into();
-            // shortcut: the wall clock, kept strictly increasing; T2.2.8
-            // synchronises it and adds the previous batch's size.
-            let now = u64::try_from(io.realtime()).unwrap_or(0);
-            self.timestamp = now.max(self.timestamp + 1);
-            header.timestamp = self.timestamp.into();
+            let timestamp = self.timestamp.max(now).max(self.floor);
+            self.floor = timestamp;
+            header.timestamp = timestamp.into();
             let bytes = message.bytes_mut().expect("only handle");
             header.seal(&bytes[HEADER..size]);
             bytes[..HEADER].copy_from_slice(header.as_bytes());
@@ -1082,7 +1116,8 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         self.set_faulty(op, false);
         self.op = op;
         self.parent = header.checksum.get();
-        self.timestamp = header.timestamp.get();
+        let body = &message.bytes()[HEADER..header.size.get() as usize];
+        self.timestamp = header.timestamp.get() + self.events(header, body);
         self.pipeline.push_back(Entry {
             op,
             message,
@@ -1313,9 +1348,18 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             let (message, client) = (entry.message.clone(), entry.client);
             let header = *Header::decode(message.bytes()).expect("sealed");
             let body = &message.bytes()[HEADER..header.size.get() as usize];
+            let timestamp = header.timestamp.get();
+            // Invariant 5: the op's events come after every event executed
+            // before them, each at its own timestamp.
+            assert!(
+                timestamp >= self.executed_timestamp,
+                "op {op} has timestamp {timestamp}, below {} of the op before",
+                self.executed_timestamp
+            );
+            self.executed_timestamp = timestamp + self.events(&header, body);
             let len = self.state_machine.execute(
                 op,
-                header.timestamp.get(),
+                timestamp,
                 header.operation().expect("checked"),
                 body,
                 &mut reply.bytes_mut().expect("only handle")[HEADER..],
@@ -1372,8 +1416,22 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         }
     }
 
+    /// The timestamps the prepare `header` with `body` takes: its batch
+    /// size, at least one.
+    fn events(&self, header: &Header, body: &[u8]) -> u64 {
+        let operation = header.operation().expect("checked");
+        self.state_machine.events(operation, body).max(1)
+    }
+
     fn on_heartbeat<I: Io>(&mut self, io: &mut I, now: u64) {
         assert!(self.is_primary());
+        // A primary whose clock is outside the interval the others agree on
+        // steps down: it falls silent, so that its backups suspect it.
+        let synchronized = self.clock.realtime_synchronized(&*io, self.quorum());
+        if synchronized == Err(Unsynchronized::Outside) {
+            self.heartbeat.start(now);
+            return;
+        }
         let mut header = self.header(Command::Commit);
         header.commit = self.commit_max.into();
         if let Some(message) = self.message(&mut header) {
@@ -1524,6 +1582,34 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         }
         self.superblock.update(io, record);
         self.persisting = true;
+    }
+
+    /// Pings every other replica with the monotonic clock, for a pong with
+    /// its wall clock (document 02 section 6), once the view is durable.
+    fn send_ping<I: Io>(&mut self, io: &mut I) {
+        let now = io.monotonic();
+        self.ping.start(now);
+        if !self.view_durable() {
+            return; // The next ping goes.
+        }
+        let mut header = self.header(Command::Ping);
+        header.op = now.into();
+        if let Some(message) = self.message(&mut header) {
+            self.broadcast(io, &message);
+        }
+    }
+
+    /// Answers a ping with the monotonic clock it carries and the wall clock.
+    fn on_ping<I: Io>(&mut self, io: &mut I, header: &Header) {
+        if header.replica == self.config.replica || !self.view_durable() {
+            return;
+        }
+        let mut pong = self.header(Command::Pong);
+        pong.op = header.op;
+        pong.timestamp = clock::pong_realtime(&*io).into();
+        if let Some(message) = self.message(&mut pong) {
+            self.send(io, header.replica, &message);
+        }
     }
 
     /// Sends do_view_change to the new primary, or records it there.
@@ -2573,6 +2659,9 @@ impl<I: Io, S: StateMachine> Tasks<I> for Replica<'_, S> {
         if self.suspicion.fire(now) {
             self.on_suspicion(io);
         }
+        if self.ping.fire(now) {
+            self.send_ping(io);
+        }
         if self.repair.fire(now) {
             // No answer: ask the next peer.
             self.repair_sent = false;
@@ -2608,6 +2697,10 @@ mod tests {
     impl StateMachine for Noop {
         fn execute(&mut self, _: u64, _: u64, _: Operation, _: &[u8], _: &mut [u8]) -> u32 {
             0
+        }
+
+        fn events(&self, _: Operation, _: &[u8]) -> u64 {
+            1
         }
     }
 
@@ -2672,8 +2765,10 @@ mod tests {
     fn with_a_full_pipeline_the_ninth_request_waits_and_a_full_queue_is_busy() {
         let (hub, pool) = (Hub::new(), MessagePool::new(24));
         let mut io = Memory::new(&hub, Peer(0), zones(), 64, 0);
-        // Backups 1 and 2 never answer, so nothing commits.
+        // Backups 1 and 2 never answer, so nothing commits, but replica 1's
+        // pong agrees with the primary's clock.
         let mut r = replica(&mut io, &pool);
+        r.receive(&mut io, &message(Command::Pong, CLUSTER, GROUP));
         let (header, body) = request(b"x");
         for n in 1..=PIPELINE + REQUESTS_MAX {
             assert_eq!(r.request(&mut io, &header, &body), Ok(()));
@@ -2775,6 +2870,147 @@ mod tests {
         assert_eq!(reply.command(), Some(Command::Reply));
         assert_eq!((reply.op.get(), reply.client.get()), (1, 9));
         assert_eq!((r.commit_min(), r.replies()), (1, 1));
+    }
+
+    /// `Memory` with a wall clock the test sets.
+    struct Wall(Memory, i64);
+
+    impl granite_io::Storage for Wall {
+        fn size(&self, zone: granite_io::Zone) -> u64 {
+            self.0.size(zone)
+        }
+
+        fn read(
+            &mut self,
+            tag: Tag,
+            zone: granite_io::Zone,
+            offset: u64,
+            len: u32,
+            buffer: Message,
+        ) -> Result<(), Full<Message>> {
+            self.0.read(tag, zone, offset, len, buffer)
+        }
+
+        fn write(
+            &mut self,
+            tag: Tag,
+            zone: granite_io::Zone,
+            offset: u64,
+            len: u32,
+            buffer: Message,
+        ) -> Result<(), Full<Message>> {
+            self.0.write(tag, zone, offset, len, buffer)
+        }
+
+        fn fsync(&mut self, tag: Tag) -> Result<(), Full<()>> {
+            self.0.fsync(tag)
+        }
+
+        fn grow_grid(&mut self, tag: Tag, size: u64) -> Result<(), Full<()>> {
+            self.0.grow_grid(tag, size)
+        }
+    }
+
+    impl Network for Wall {
+        fn connect(&mut self, tag: Tag, to: Peer) -> Result<(), Full<()>> {
+            self.0.connect(tag, to)
+        }
+
+        fn accept(&mut self, tag: Tag) -> Result<(), Full<()>> {
+            self.0.accept(tag)
+        }
+
+        fn send(
+            &mut self,
+            tag: Tag,
+            connection: Connection,
+            len: u32,
+            buffer: Message,
+        ) -> Result<(), Full<Message>> {
+            self.0.send(tag, connection, len, buffer)
+        }
+
+        fn recv(
+            &mut self,
+            tag: Tag,
+            connection: Connection,
+            buffer: Message,
+        ) -> Result<(), Full<Message>> {
+            self.0.recv(tag, connection, buffer)
+        }
+
+        fn close(&mut self, connection: Connection) {
+            self.0.close(connection)
+        }
+    }
+
+    impl granite_io::Time for Wall {
+        fn monotonic(&self) -> u64 {
+            self.0.monotonic()
+        }
+
+        fn realtime(&self) -> i64 {
+            self.1
+        }
+    }
+
+    impl granite_io::Random for Wall {
+        fn next_u64(&mut self) -> u64 {
+            self.0.next_u64()
+        }
+    }
+
+    impl Io for Wall {
+        fn poll(&mut self) -> Option<Completion> {
+            self.0.poll()
+        }
+    }
+
+    /// Each byte of a body is an event.
+    struct Bytes;
+
+    impl StateMachine for Bytes {
+        fn execute(&mut self, _: u64, _: u64, _: Operation, _: &[u8], _: &mut [u8]) -> u32 {
+            0
+        }
+
+        fn events(&self, _: Operation, body: &[u8]) -> u64 {
+            body.len() as u64
+        }
+    }
+
+    /// Document 02 section 6: a prepare's timestamp is at least the previous
+    /// one plus its batch size, so a wall clock that steps back never
+    /// lowers it, and each event keeps a timestamp of its own.
+    #[test]
+    fn a_wall_clock_stepping_back_never_lowers_a_timestamp() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(16));
+        let mut io = Wall(Memory::new(&hub, Peer(0), zones(), 64, 0), 0);
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 0,
+            peers: vec![Peer(0)],
+        };
+        // A group of one: its own clock is a replication quorum of clocks.
+        let mut r = Replica::new(&mut io, config, Bytes, &pool);
+        let mut timestamps = Vec::new();
+        for (wall, body) in [
+            (5_000, &b"abc"[..]),
+            (1_000, b"de"),
+            (1_000, b"f"),
+            (9_000, b"g"),
+        ] {
+            io.1 = wall;
+            let (header, body) = request(body);
+            r.request(&mut io, &header, &body).unwrap();
+            while let Some(completion) = io.poll() {
+                r.complete(&mut io, completion);
+            }
+            timestamps.push(r.prepare_header(r.op()).unwrap().timestamp.get());
+        }
+        assert_eq!(timestamps, [5_000, 5_003, 5_005, 9_000]);
+        assert_eq!(r.commit_min(), 4, "executed, asserting invariant 5");
     }
 
     /// A sealed message of `command` from replica `from` in view `view`,

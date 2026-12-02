@@ -1,5 +1,6 @@
 //! Viewstamped Replication: replica, sessions, repair, state sync and clock.
 
+pub mod clock;
 pub mod replica;
 pub mod state_machine;
 pub mod timeout;

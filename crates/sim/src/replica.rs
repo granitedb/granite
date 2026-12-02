@@ -20,7 +20,11 @@
 //! - No replica truncates a committed op: every op a replica drops from its
 //!   log, or from the log it installs, is compared with the ops executed by
 //!   any replica so far, which include every op acknowledged to a client
-//!   (the primary replies only to what it executes).
+//!   (the primary replies only to what it executes), in the replica's view
+//!   or an earlier one. A primary of an old view that installs its log after
+//!   a later view started may drop an op that the later view committed: its
+//!   own view can commit nothing more (invariant 2, as `models/vsr` states
+//!   it).
 //! - A primary that starts its view, and at the end the primary of the
 //!   latest view in status normal, holds every op executed by any replica
 //!   in its view or an earlier one (invariant 2).
@@ -37,6 +41,16 @@
 //!   replica's log complete and identical: status normal in one view, the
 //!   same head op and checksum, every op held and executed, and no slot
 //!   known damaged.
+//!
+//! - Invariant 5: each replica executes ops whose timestamps leave room for
+//!   their events, one each, before the next op's (an assertion in
+//!   [`Recorder`], as in the replica).
+//!
+//! Clock faults ([`ClockFaults`]) skew the wall clocks of some nodes from
+//! the start, make them drift, and step them either way during the fault
+//! phase; at its end each clock steps back to its first offset. Every run
+//! measures how far each timestamp a primary assigns is from true time
+//! ([`Outcome::timestamp_error`]).
 //!
 //! With no fault, also: every replica executes every request, stays in
 //! status normal, and hears the primary often enough that no suspicion
@@ -61,7 +75,9 @@ use granite_vsr::{Config, Replica, StateMachine, Status};
 
 use crate::network::{self, Fabric, Latency, Nic};
 use crate::node;
+use crate::node::Skew;
 use crate::runner::{Event as LogEvent, Failure, Log, Scenario};
+use crate::scheduler::REALTIME_START;
 use crate::storage::{self, Disk, FaultKind, Group};
 use crate::{Node, Scheduler};
 
@@ -120,6 +136,23 @@ const NO_STORAGE: storage::Faults = storage::Faults {
     latency_max: 0,
 };
 
+/// The clock faults of a run: the skews of some nodes' wall clocks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClockFaults {
+    /// The nodes, a bit each, whose wall clocks are skewed.
+    pub nodes: u8,
+    /// Each one's first offset from true time, drawn from this range of
+    /// nanoseconds.
+    pub offset: (i64, i64),
+    /// Each one's drift, drawn from this many nanoseconds per second either
+    /// way.
+    pub drift: i64,
+    /// Chance per tick of the fault phase, in millionths, that a skewed
+    /// clock steps, by up to `step_max` nanoseconds either way.
+    pub step: u32,
+    pub step_max: i64,
+}
+
 /// What a run injects.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Faults {
@@ -132,6 +165,7 @@ pub struct Faults {
     /// Replicas, a bit each, whose process never runs: they receive and
     /// send nothing, as if partitioned from the start.
     pub cut_off: u8,
+    pub clock: ClockFaults,
 }
 
 impl Faults {
@@ -150,6 +184,13 @@ impl Faults {
         storage: NO_STORAGE,
         crash: 0,
         cut_off: 0,
+        clock: ClockFaults {
+            nodes: 0,
+            offset: (0, 0),
+            drift: 0,
+            step: 0,
+            step_max: 0,
+        },
     };
 
     /// Message drop, delay, reordering and duplication.
@@ -165,9 +206,7 @@ impl Faults {
             asymmetric_partition: 0,
             heal: 0,
         },
-        storage: NO_STORAGE,
-        crash: 0,
-        cut_off: 0,
+        ..Faults::NONE
     };
 
     /// Process crashes at I/O boundaries, and nothing else.
@@ -186,11 +225,10 @@ impl Faults {
             heal: 5_000,
             ..Faults::MESSAGES.network
         },
-        storage: NO_STORAGE,
         // Lower than CRASHES: these runs are five times as long, and most
         // should keep a view-change quorum for the recovery check.
         crash: 60,
-        cut_off: 0,
+        ..Faults::NONE
     };
 
     /// The faults of [`Faults::NETWORK_CRASHES`], and faults of the WAL:
@@ -209,12 +247,14 @@ impl Faults {
         ..Faults::NETWORK_CRASHES
     };
 
-    /// Whether the run injects network or crash faults, and so has a fault
-    /// phase and a quiet one.
+    /// Whether the run injects network, crash, storage or clock faults, and
+    /// so has a fault phase and a quiet one.
     pub fn active(&self) -> bool {
         let n = self.network;
         let message = n.reset | n.drop | n.delay | n.duplicate | n.reorder;
-        message | n.symmetric_partition | n.asymmetric_partition | self.crash | self.wal() != 0
+        let clock = u32::from(self.clock.nodes);
+        message | n.symmetric_partition | n.asymmetric_partition | self.crash | self.wal() | clock
+            != 0
     }
 
     /// The chances of the WAL's storage faults, or'ed.
@@ -237,14 +277,18 @@ impl Faults {
             | self.crash
             | self.wal()
             | u32::from(self.cut_off)
+            | u32::from(self.clock.nodes)
             == 0
     }
 }
 
-/// Records a digest of each op it executes, and replies with the op.
+/// Records a digest of each op it executes, and replies with the op. Each
+/// byte of a body is an event.
 #[derive(Default)]
 pub struct Recorder {
     pub digests: Vec<u128>,
+    /// The first timestamp the next op may take: past every event so far.
+    next: u64,
 }
 
 impl StateMachine for Recorder {
@@ -261,6 +305,12 @@ impl StateMachine for Recorder {
             self.digests.len() as u64 + 1,
             "ops are executed exactly once, in op order"
         );
+        assert!(
+            timestamp >= self.next,
+            "invariant 5: op {op} has timestamp {timestamp}, below {} of the events before",
+            self.next
+        );
+        self.next = timestamp + self.events(operation, body).max(1);
         let fields = [
             op.to_le_bytes(),
             timestamp.to_le_bytes(),
@@ -270,6 +320,10 @@ impl StateMachine for Recorder {
             .push(checksum(&[fields.concat().as_slice(), body].concat()));
         reply[..8].copy_from_slice(&op.to_le_bytes());
         8
+    }
+
+    fn events(&self, _: Operation, body: &[u8]) -> u64 {
+        body.len() as u64
     }
 }
 
@@ -343,6 +397,14 @@ pub struct Outcome {
     /// While replica 0 is the primary of view 0: for each op it commits,
     /// when it prepared it and how long the commit took, in virtual time.
     pub commit_latencies: Vec<(u64, u64)>,
+    /// Ops each replica prepared as a primary.
+    pub prepared: Vec<u64>,
+    /// The largest distance, in nanoseconds, from an op's timestamp to true
+    /// time when its primary prepared it.
+    pub timestamp_error: u64,
+    /// The checksum of each replica's last op, which chains every header of
+    /// its log and through them every body; zero for none.
+    pub heads: Vec<u128>,
 }
 
 #[derive(Debug, Hash)]
@@ -490,8 +552,8 @@ impl Watch {
         ))
     }
 
-    /// Compares the ops replica `i` truncated since the last look with the
-    /// committed ones.
+    /// Compares the ops replica `i` truncated since the last look with those
+    /// committed in its view or an earlier one.
     fn truncated(&mut self, i: usize, replica: &Replica<'_, Recorder>) -> Option<String> {
         let new = replica.truncations() - self.truncations[i];
         self.truncations[i] = replica.truncations();
@@ -503,7 +565,11 @@ impl Watch {
         let skip = kept.len() - new as usize;
         kept.iter()
             .skip(skip)
-            .find(|t| self.committed.contains_key(t))
+            .find(|t| {
+                self.committed
+                    .get(t)
+                    .is_some_and(|&at| at <= replica.view())
+            })
             .map(|(op, _)| format!("replica {i} truncated op {op}, which was committed"))
     }
 }
@@ -619,8 +685,33 @@ pub fn run_plan(
         fired: vec![[0; 2]; n],
         executed: vec![Vec::new(); n],
         commits: vec![0; n],
+        prepared: vec![0; n],
+        heads: vec![0; n],
         ..Outcome::default()
     };
+    // Clock faults draw from their own generator, so that enabling them
+    // leaves the rest of the run alone.
+    let mut clocks = SplitMix64(seed ^ 0x434c_4f43_4b53);
+    let draw = |random: &mut SplitMix64, (lower, upper): (i64, i64)| {
+        let span = u64::try_from(i128::from(upper) - i128::from(lower) + 1).expect("a range");
+        lower + i64::try_from(random.next_u64() % span).expect("in the range")
+    };
+    let clock = faults.clock;
+    let skewed = move |i: usize| clock.nodes & 1 << i != 0;
+    let skews: Vec<Skew> = (0..n)
+        .map(|i| match skewed(i) {
+            true => Skew {
+                offset: draw(&mut clocks, clock.offset),
+                drift: draw(&mut clocks, (-clock.drift, clock.drift)),
+            },
+            false => Skew::default(),
+        })
+        .collect();
+    for (node, skew) in nodes.iter_mut().zip(&skews) {
+        node.skew = *skew;
+    }
+    // The last op each replica held, to find those it then prepared.
+    let mut stamped = vec![0; n];
     let mut watch = Watch {
         executed: vec![0; n],
         truncations: vec![0; n],
@@ -688,6 +779,23 @@ pub fn run_plan(
                 if i == 0 {
                     outcome.pipeline_max = outcome.pipeline_max.max(replica.pipeline());
                 }
+                // The ops a primary just prepared in its view, against true
+                // time.
+                let primary =
+                    replica.status() == Status::Normal && replica.view() as usize % n == i;
+                for op in stamped[i].min(replica.op()) + 1..=replica.op() {
+                    if let Some(header) = replica.prepare_header(op)
+                        && primary
+                        && header.view.get() == replica.view()
+                    {
+                        outcome.prepared[i] += 1;
+                        let truth = i128::from(REALTIME_START) + i128::from(now);
+                        let error = (i128::from(header.timestamp.get()) - truth).unsigned_abs();
+                        let error = u64::try_from(error).expect("fits");
+                        outcome.timestamp_error = outcome.timestamp_error.max(error);
+                    }
+                }
+                stamped[i] = replica.op();
                 // Commit latency at replica 0 while it is the primary of view 0.
                 if i == 0 && replica.view() == 0 && replica.status() == Status::Normal {
                     for op in prepared_up_to + 1..=replica.op() {
@@ -803,11 +911,20 @@ pub fn run_plan(
                 if !quiet && sim.now() >= FAULT_TIME {
                     quiet = true;
                     fabric.set_faults(network::Faults::default());
-                    for node in &mut nodes {
+                    for (node, skew) in nodes.iter_mut().zip(&skews) {
                         node.set_faults(node::Faults::default());
                         node.disk.set_faults(storage::Faults::default());
+                        // The clock is set right again.
+                        node.skew.offset = skew.offset;
                     }
                     log.push(sim.now(), LogEvent::Note("quiet", 0));
+                }
+                for i in (0..n).filter(|&i| skewed(i) && !quiet && clock.step > 0) {
+                    if clocks.next_u64() % u64::from(storage::MILLION) < u64::from(clock.step) {
+                        let max = clock.step_max;
+                        nodes[i].skew.offset += draw(&mut clocks, (-max, max));
+                        log.push(sim.now(), LogEvent::Note("clock step", i as u64));
+                    }
                 }
                 if partitions && !quiet {
                     fabric.tick();
@@ -961,6 +1078,8 @@ fn take(i: usize, replica: &Replica<'_, Recorder>, outcome: &mut Outcome) {
     outcome.nacks += replica.nacks_sent();
     outcome.unavailable += replica.unavailable();
     outcome.view_max = outcome.view_max.max(replica.view());
+    let head = replica.prepare_header(replica.op());
+    outcome.heads[i] = head.map_or(0, |h| h.checksum.get());
     if i == 0 {
         outcome.busy = replica.busy();
     }

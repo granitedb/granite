@@ -1,6 +1,8 @@
 //! A simulated node: the [`Io`] a shard sees in the simulator, made of a
 //! simulated [`Disk`], a [`Nic`] on the run's [`Fabric`](crate::network::Fabric),
-//! the run's virtual [`Clock`] and a generator seeded from the run.
+//! the run's virtual [`Clock`] and a generator seeded from the run. Its wall
+//! clock may be skewed from the run's ([`Skew`]): the clock faults of
+//! document 06 section 1, which the driver sets and steps.
 //!
 //! The node also injects the process faults of document 06 section 1:
 //! - **Crash** at an I/O boundary: after a submission is taken, or after a
@@ -54,6 +56,15 @@ pub struct Faults {
     pub slow: u64,
 }
 
+/// How a node's wall clock departs from true time: it reads the run's clock
+/// plus `offset` nanoseconds, plus `drift` nanoseconds per second of virtual
+/// time. The monotonic clock stays true.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Skew {
+    pub offset: i64,
+    pub drift: i64,
+}
+
 /// An operation of [`Io`], to name a [`Site`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Op {
@@ -89,6 +100,8 @@ pub struct Node {
     pub disk: Disk,
     pub nic: Nic,
     clock: Clock,
+    /// The skew of the wall clock, which the driver sets.
+    pub skew: Skew,
     random: SplitMix64,
     faults: Faults,
     /// Draws the process faults, apart from `random`, so that enabling them
@@ -123,6 +136,7 @@ impl Node {
             disk,
             nic,
             clock: sim.clock(),
+            skew: Skew::default(),
             random: SplitMix64(sim.next_u64()),
             faults,
             chaos: SplitMix64(sim.next_u64()),
@@ -362,7 +376,13 @@ impl Time for Node {
     }
 
     fn realtime(&self) -> i64 {
-        self.clock.realtime()
+        let drift =
+            i128::from(self.clock.monotonic()) * i128::from(self.skew.drift) / 1_000_000_000;
+        let skew = i64::try_from(i128::from(self.skew.offset) + drift).expect("a skew fits in i64");
+        self.clock
+            .realtime()
+            .checked_add(skew)
+            .expect("realtime fits in i64")
     }
 }
 

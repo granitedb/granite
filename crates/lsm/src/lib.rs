@@ -4,4 +4,5 @@ pub mod compaction;
 pub mod manifest;
 pub mod memtable;
 pub mod part;
+pub mod scan;
 pub mod tree;

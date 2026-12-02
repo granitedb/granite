@@ -73,7 +73,7 @@ struct Flush {
 
 /// One LSM tree: its memtables and the flush of the frozen one.
 pub struct Tree {
-    id: u32,
+    pub(crate) id: u32,
     interval: u64,
     memtables: Memtables,
     mutable: Rows,
@@ -85,7 +85,7 @@ pub struct Tree {
     /// The data blocks the flush wrote, in key order.
     data: Vec<Reference>,
     /// Rows a part holds at most, the memtable's too.
-    rows_max: u64,
+    pub(crate) rows_max: u64,
     /// The compactions of a half interval, one per level of its parity, and
     /// the one whose step waits for its block.
     compactions: Vec<Compaction>,
@@ -177,6 +177,23 @@ impl Tree {
     /// The memtable that takes writes, then the one being flushed, if any.
     pub fn memtables(&self) -> (&Memtable, Option<&Memtable>) {
         (self.memtables.mutable(), self.memtables.frozen())
+    }
+
+    /// The memtables that hold rows, newest first, each with the oldest
+    /// and the newest timestamp of its inserts: the mutable one, then the
+    /// one being flushed.
+    pub(crate) fn memtables_written(&self) -> impl Iterator<Item = (&Memtable, u64, u64)> {
+        let mutable = self.memtables.mutable();
+        let mutable = (!mutable.is_empty()).then_some((
+            mutable,
+            self.mutable.timestamp_min,
+            self.mutable.timestamp_max,
+        ));
+        let frozen = self.memtables.frozen().map(|memtable| {
+            let rows = &self.flush.as_ref().expect("a flush").rows;
+            (memtable, rows.timestamp_min, rows.timestamp_max)
+        });
+        mutable.into_iter().chain(frozen)
     }
 
     /// Whether a frozen memtable waits for its flush to finish.
@@ -391,7 +408,7 @@ impl Tree {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use granite_base::checksum::checksum;
@@ -404,17 +421,29 @@ mod tests {
     const INTERVAL: u64 = 4;
 
     /// Blocks written, by address: their type and content.
-    type Disk = BTreeMap<u64, (BlockType, Vec<u8>)>;
+    pub(crate) type Disk = BTreeMap<u64, (BlockType, Vec<u8>)>;
 
-    fn free_set() -> FreeSet {
+    pub(crate) fn free_set() -> FreeSet {
         let step = FORMAT.grid_growth_step;
         let mut set = FreeSet::new(GridSize::new(0, step));
         set.grown();
         set
     }
 
+    /// The checksum of a block's reference. Under Miri, where the checksum of a
+    /// 128 KiB block takes seconds, its first 16 bytes and its length stand
+    /// in: the test's disk keeps the exact bytes, and the tree checks no
+    /// checksum.
+    pub(crate) fn sum(content: &[u8]) -> u128 {
+        if cfg!(miri) {
+            u128::from_le_bytes(content[..16].try_into().expect("16 bytes")) ^ content.len() as u128
+        } else {
+            checksum(content)
+        }
+    }
+
     /// Runs up to `steps` steps of the flush, writing to `disk`.
-    fn drive(tree: &mut Tree, set: &mut FreeSet, disk: &mut Disk, steps: u64) {
+    pub(crate) fn drive(tree: &mut Tree, set: &mut FreeSet, disk: &mut Disk, steps: u64) {
         for _ in 0..steps {
             let mut content = vec![0; BLOCK_SIZE - HEADER_SIZE];
             let Some((address, kind)) = tree.step(set, &mut content) else {
@@ -422,7 +451,7 @@ mod tests {
             };
             let reference = Reference {
                 address,
-                checksum: checksum(&content),
+                checksum: sum(&content),
             };
             assert!(disk.insert(address, (kind, content)).is_none());
             tree.written(reference);
@@ -431,20 +460,20 @@ mod tests {
 
     /// Runs up to `steps` compaction steps, reading from and writing to
     /// `disk`; returns whether steps were left.
-    fn compact(tree: &mut Tree, set: &mut FreeSet, disk: &mut Disk, steps: u64) -> bool {
+    pub(crate) fn compact(tree: &mut Tree, set: &mut FreeSet, disk: &mut Disk, steps: u64) -> bool {
         for _ in 0..steps {
             let mut content = vec![0; BLOCK_SIZE - HEADER_SIZE];
             match tree.compact_step(set, &mut content) {
                 None => return false,
                 Some(Io::Read(reference, kind)) => {
                     let (stored, content) = &disk[&reference.address];
-                    assert_eq!((*stored, checksum(content)), (kind, reference.checksum));
+                    assert_eq!((*stored, sum(content)), (kind, reference.checksum));
                     tree.compact_read(content);
                 }
                 Some(Io::Write(address, kind)) => {
                     let reference = Reference {
                         address,
-                        checksum: checksum(&content),
+                        checksum: sum(&content),
                     };
                     assert!(disk.insert(address, (kind, content)).is_none());
                     tree.compact_written(reference);
@@ -463,7 +492,7 @@ mod tests {
         for reference in data {
             let (kind, content) = &disk[&reference.address];
             assert_eq!(
-                (*kind, checksum(content)),
+                (*kind, sum(content)),
                 (BlockType::PartData, reference.checksum)
             );
             rows.extend(part::rows(content).map(|(k, v)| (k.to_vec(), v.to_vec())));

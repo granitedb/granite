@@ -61,6 +61,7 @@ name = "granite-columnar"
 version = "0.0.0"
 dependencies = [
  "granite-base",
+ "granite-io",
  "granite-lsm",
  "granite-storage",
 ]

@@ -12,8 +12,8 @@
 //! is read. The oracle compares bytes, independently of the checksums: a
 //! chunk returned must equal the chunk written; one whose sectors are intact
 //! and read cleanly must be returned after one read of only its sectors;
-//! one whose block is intact and read cleanly after a failed first read must
-//! be returned after it; anything else is `Error::Repair` naming the block.
+//! one whose block is intact and whose second read is clean must be
+//! returned; anything else is `Error::Repair` naming the block.
 
 #![no_main]
 
@@ -129,7 +129,8 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(device.reads[0].0 as usize, range.start, "from its first sector");
             assert_eq!(device.reads[0].1 as usize, range.len(), "to its last");
         } else if faults[1].is_none() && device.zone[blocks.clone()] == written[blocks.clone()] {
-            assert!(returned && reads == 2, "an intact block read cleanly after a failed chunk read");
+            // A misdirected first read may land on the same bytes and pass.
+            assert!(returned, "an intact block read cleanly is returned");
         }
         assert!(reads <= 2);
     }

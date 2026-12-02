@@ -4,6 +4,7 @@ pub mod clients;
 pub mod clock;
 pub mod compaction;
 pub mod counter;
+pub mod failover;
 pub mod flush;
 pub mod history;
 pub mod linearizability;

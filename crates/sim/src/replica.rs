@@ -52,6 +52,11 @@
 //! measures how far each timestamp a primary assigns is from true time
 //! ([`Outcome::timestamp_error`]).
 //!
+//! A run may also have one replica alone faulty for a window ([`Lone`]):
+//! slow, paused, partitioned one way or both, or crashed for good. A paused
+//! or busy process does not run, its timeouts included. crate::failover
+//! checks invariants 8 and 9 with these.
+//!
 //! With no fault, also: every replica executes every request, stays in
 //! status normal, and hears the primary often enough that no suspicion
 //! timeout fires. Every deadline a timeout is armed with, and every
@@ -153,6 +158,31 @@ pub struct ClockFaults {
     pub step_max: i64,
 }
 
+/// A fault of one replica alone, for a window of a run: the faults of
+/// invariants 8 and 9 of document 02.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoneFault {
+    /// The process is busy this many nanoseconds after each completion.
+    Slow(u64),
+    /// The process stops, its memory kept.
+    Pause,
+    /// Messages to the replica (`inbound`), from it (`outbound`), or both
+    /// are lost.
+    Partition { inbound: bool, outbound: bool },
+    /// The process crashes and stays down.
+    Crash,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Lone {
+    pub replica: usize,
+    pub fault: LoneFault,
+    /// When the fault starts and how long it lasts, in whole ticks; a crash
+    /// lasts to the end.
+    pub at: u64,
+    pub length: u64,
+}
+
 /// What a run injects.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Faults {
@@ -166,6 +196,8 @@ pub struct Faults {
     /// send nothing, as if partitioned from the start.
     pub cut_off: u8,
     pub clock: ClockFaults,
+    /// A fault of one replica, apart from the fault phase.
+    pub lone: Option<Lone>,
 }
 
 impl Faults {
@@ -191,6 +223,7 @@ impl Faults {
             step: 0,
             step_max: 0,
         },
+        lone: None,
     };
 
     /// Message drop, delay, reordering and duplication.
@@ -278,6 +311,7 @@ impl Faults {
             | self.wal()
             | u32::from(self.cut_off)
             | u32::from(self.clock.nodes)
+            | u32::from(self.lone.is_some())
             == 0
     }
 }
@@ -405,6 +439,10 @@ pub struct Outcome {
     /// The checksum of each replica's last op, which chains every header of
     /// its log and through them every body; zero for none.
     pub heads: Vec<u128>,
+    /// With a [`LoneFault::Crash`]: virtual time from the crash to the first
+    /// execution, by the primary of a later view than 0, of an op prepared
+    /// in that view: the first write the group accepted again.
+    pub failover: Option<u64>,
 }
 
 #[derive(Debug, Hash)]
@@ -640,6 +678,13 @@ pub fn run_plan(
     let active = faults.active();
     let (duration, requests) = (plan.duration, plan.requests);
     let partitions = faults.network.symmetric_partition | faults.network.asymmetric_partition != 0;
+    if let Some(lone) = faults.lone {
+        assert!(lone.replica < n && lone.at > 0);
+        assert!(lone.at.is_multiple_of(TICK) && lone.length.is_multiple_of(TICK));
+    }
+    let crash_at = (faults.lone)
+        .filter(|l| l.fault == LoneFault::Crash)
+        .map(|l| l.at);
     // Room for the wake-ups an earlier one superseded, still queued.
     let mut sim = Scheduler::new(seed, 1_000);
     let storage = Group::new(n, n / 2 + 1, zones());
@@ -734,7 +779,7 @@ pub fn run_plan(
     // Replicas that started a view as its primary in this round.
     let mut started = Vec::with_capacity(n);
     sim.schedule(TICK, Event::Tick).expect("room");
-    while sim.now() < duration && (active || outcome.left_normal.is_none()) {
+    while sim.now() < duration && (active || crash_at.is_some() || outcome.left_normal.is_none()) {
         let now = sim.now();
         // Iterate every loop, then again while any node has a completion due.
         let mut first = true;
@@ -744,7 +789,9 @@ pub fn run_plan(
                 let Some(replica) = group_replicas[i].as_mut() else {
                     continue;
                 };
-                if faults.cut_off & 1 << i != 0 {
+                // A paused or busy process does not run, its timeouts
+                // included.
+                if faults.cut_off & 1 << i != 0 || !nodes[i].running() {
                     continue;
                 }
                 loops[i].iterate(&mut nodes[i], replica);
@@ -796,6 +843,16 @@ pub fn run_plan(
                     }
                 }
                 stamped[i] = replica.op();
+                if let Some(crash) = crash_at
+                    && outcome.failover.is_none()
+                    && primary
+                    && replica.view() > 0
+                    && (replica.prepare_header(replica.commit_min()))
+                        .is_some_and(|h| h.view.get() == replica.view())
+                {
+                    outcome.failover = Some(now - crash);
+                    log.push(now, LogEvent::Note("failover", now - crash));
+                }
                 // Commit latency at replica 0 while it is the primary of view 0.
                 if i == 0 && replica.view() == 0 && replica.status() == Status::Normal {
                     for op in prepared_up_to + 1..=replica.op() {
@@ -929,6 +986,9 @@ pub fn run_plan(
                 if partitions && !quiet {
                     fabric.tick();
                 }
+                if let Some(lone) = faults.lone {
+                    lone_fault(lone, sim.now(), &mut nodes, &fabric, faults, log);
+                }
                 if plan.release.is_some_and(|at| sim.now() >= at) && faults.cut_off != 0 {
                     faults.cut_off = 0;
                     log.push(sim.now(), LogEvent::Note("release", 0));
@@ -998,6 +1058,53 @@ pub fn run_plan(
         outcome.broken.get_or_insert(broken);
     }
     outcome
+}
+
+/// Starts or ends the fault of one replica, at the ticks `lone` names.
+fn lone_fault(
+    lone: Lone,
+    now: u64,
+    nodes: &mut [Node],
+    fabric: &Fabric,
+    faults: Faults,
+    log: &mut Log,
+) {
+    let (r, process) = (
+        lone.replica,
+        node::Faults {
+            crash: faults.crash,
+            ..node::Faults::default()
+        },
+    );
+    let others = (0..nodes.len()).filter(|&j| j != r).map(|j| Peer(j as u64));
+    if now == lone.at {
+        log.push(now, LogEvent::Note("lone fault", r as u64));
+        match lone.fault {
+            LoneFault::Slow(busy) => nodes[r].set_faults(node::Faults {
+                slow: busy,
+                ..process
+            }),
+            LoneFault::Pause => nodes[r].pause(lone.length),
+            LoneFault::Partition { inbound, outbound } => {
+                for other in others {
+                    if inbound {
+                        fabric.block(other, Peer(r as u64));
+                    }
+                    if outbound {
+                        fabric.block(Peer(r as u64), other);
+                    }
+                }
+            }
+            LoneFault::Crash => nodes[r].crash(),
+        }
+    } else if now == lone.at + lone.length && lone.fault != LoneFault::Crash {
+        log.push(now, LogEvent::Note("lone fault ends", r as u64));
+        match lone.fault {
+            LoneFault::Slow(_) => nodes[r].set_faults(process),
+            LoneFault::Partition { .. } => fabric.set_faults(faults.network),
+            LoneFault::Pause | LoneFault::Crash => {}
+        }
+    }
 }
 
 /// Whether the logs of the live replicas, if a view-change quorum of them,

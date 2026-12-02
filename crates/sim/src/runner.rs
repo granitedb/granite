@@ -60,6 +60,7 @@ pub const SCENARIOS: &[Scenario] = &[
     counter::SCENARIO,
     counter::LOST_WRITE,
     crate::replica::SCENARIO,
+    crate::failover::SCENARIO,
     crate::manifest::SCENARIO,
     crate::flush::SCENARIO,
     crate::compaction::SCENARIO,

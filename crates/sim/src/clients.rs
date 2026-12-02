@@ -11,8 +11,11 @@
 //! once, and records the reply's outcome, with the reply's op number as the
 //! hint. A call with no reply within [`TIMEOUT`] is given up and stays
 //! open. The client then closes its connection and goes on with a new call
-//! to the next replica, so that it finds the primary after a view change: a
-//! backup ignores requests.
+//! to the next replica, so that it finds the primary after a view change.
+//! A backup answers a request with the view hint, a pong naming its view,
+//! and a replica pushes the hint to its clients when it starts a view: a
+//! client that learns of another primary gives its call up the same way and
+//! turns to that primary.
 //!
 //! Scaffolding, so that no codec of operations and outcomes is needed: a
 //! request's body is the call's id, which the state machines look up in a
@@ -201,7 +204,18 @@ impl Clients {
                         continue;
                     };
                     let bytes = &buffer.bytes()[..len as usize];
-                    let header = Header::decode(bytes).expect("replicas send valid replies");
+                    let header = Header::decode(bytes).expect("replicas send valid messages");
+                    // The view hint; a client reads only its view.
+                    if header.command() == Some(Command::Pong) {
+                        let primary = u64::from(header.view.get()) % self.replicas;
+                        if primary == client.target {
+                            self.post(i, buffer);
+                        } else {
+                            self.give_up(i);
+                            self.clients[i].target = primary;
+                        }
+                        continue;
+                    }
                     assert_eq!(header.command(), Some(Command::Reply));
                     // A reply to a call given up earlier is not this call's.
                     if let Some((id, request, _)) = client.call
@@ -333,12 +347,14 @@ enum Event {
 /// Runs a group of `replicas` replicas and [`CLIENTS`] clients from `seed`
 /// for `DURATION` of virtual time, or with faults for [`FAULT_DURATION`],
 /// injecting `faults` until [`FAULT_TIME`]; with `retry`, the clients send
-/// late requests again. Returns the clients' history.
+/// late requests again. The clients send to replica `first` at first.
+/// Returns the clients' history.
 pub fn run(
     seed: u64,
     replicas: u8,
     faults: Faults,
     retry: bool,
+    first: u64,
     pool: &MessagePool,
     log: &mut Log,
 ) -> History {
@@ -374,7 +390,12 @@ pub fn run(
     let catalog = catalog();
     let mut clients = Clients {
         nic: Nic::new(&fabric, Peer(n as u64), NIC_CAPACITY, &mut sim),
-        clients: (0..CLIENTS).map(|_| Client::default()).collect(),
+        clients: (0..CLIENTS)
+            .map(|_| Client {
+                target: first,
+                ..Client::default()
+            })
+            .collect(),
         history: History::default(),
         workload: Workload::new(&catalog, seed),
         random: SplitMix64(seed ^ 0x434c_4945_4e54),
@@ -529,7 +550,7 @@ pub fn violation(history: &History, faults: Faults) -> Option<String> {
 fn seed_run(seed: u64, log: &mut Log, pool: &MessagePool, retry: bool) -> Result<(), Failure> {
     for (replicas, faults, name) in RUNS {
         log.push(0, LogEvent::Note("replicas", u64::from(replicas)));
-        let history = run(seed, replicas, faults, retry, pool, log);
+        let history = run(seed, replicas, faults, retry, 0, pool, log);
         if let Some(message) = violation(&history, faults) {
             return Err(Failure {
                 checker: CHECKER,

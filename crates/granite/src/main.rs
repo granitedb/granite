@@ -2,6 +2,8 @@
 //!
 //! Every tool is a subcommand, so a tool always matches the server it ships with.
 
+mod failover;
+
 use granite_storage::layout;
 use granite_storage::superblock::{self, Identity};
 use std::path::Path;
@@ -17,7 +19,8 @@ Commands:
              The I/O backend is uring on Linux and portable on macOS;
              portable is for development only and absent from Linux builds.
   repl       Open an interactive client
-  bench      Run the benchmark workloads against a cluster
+  bench      Run the benchmark workloads against a cluster; `granite bench failover`
+             measures failover time (bench/results/t2-2-14-failover-harness.md)
   version    Print the version
   help       Print this message
 ";
@@ -34,6 +37,15 @@ fn main() -> ExitCode {
     }
     if command == "start" {
         return start(&args.collect::<Vec<_>>());
+    }
+    if command == "bench"
+        && let Some(workload) = args.next()
+    {
+        if workload == "failover" {
+            return failover::main(&args.collect::<Vec<_>>());
+        }
+        eprintln!("granite bench {workload}: not implemented yet");
+        return ExitCode::from(2);
     }
     let has_extra_arguments = args.next().is_some();
 

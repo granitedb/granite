@@ -1,0 +1,14 @@
+diff --git a/crates/columnar/src/codec.rs b/crates/columnar/src/codec.rs
+index 1790c70..fc29122 100644
+--- a/crates/columnar/src/codec.rs
++++ b/crates/columnar/src/codec.rs
+@@ -339,9 +339,6 @@ impl<'a> Column<'a> {
+             }
+             Codec::Dictionary => {
+                 let index = self.field(i) as usize;
+-                if index >= self.dictionary.len() / w {
+-                    return Err(Error::Corrupt("a dictionary index names an entry"));
+-                }
+                 out.copy_from_slice(self.read(self.dictionary, index * w, w));
+             }
+         }

@@ -3,8 +3,9 @@
 //! writes the next grid block, whose content is drawn from the op's digest,
 //! so every replica writes the same blocks at the same addresses. The
 //! driver reads random blocks each replica wrote, through
-//! `Replica::read_block`, and checks each block returned against what it
-//! was written with; the scrubbers read every block. Storage faults hit
+//! `Replica::read_block`, until the faults stop, and checks each block
+//! returned against what it was written with; the scrubbers read every
+//! block. Storage faults hit
 //! only the grid: bit flips, lost and misdirected writes, misdirected and
 //! failed reads, within the bound of crate::storage.
 //!

@@ -1166,8 +1166,10 @@ pub fn run_plan(
                         }
                     }
                 }
-                // New reads stop before the end; those to issue again do not.
-                let new_reads = sim.now() + READS_STOP < duration;
+                // New reads stop before the end, and with faults when they
+                // stop, so that only the scrubber finds the damage nothing
+                // read; reads to issue again do not stop.
+                let new_reads = sim.now() + READS_STOP < duration && !(active && quiet);
                 if faults.grid && plan.reads {
                     for i in (0..n).filter(|&i| faults.cut_off & 1 << i == 0) {
                         let Some(replica) = group_replicas[i].as_mut() else {

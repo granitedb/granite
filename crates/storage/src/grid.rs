@@ -243,6 +243,20 @@ impl Grid {
         }
     }
 
+    /// Whether a read or write of the block at `address` is in flight: a
+    /// write must not overlap another operation on the device.
+    pub fn busy(&self, address: u64) -> bool {
+        self.ops.iter().flatten().any(|op| match *op {
+            Op::Write(r) | Op::Read(r, _) | Op::Chunk { reference: r, .. } => r.address == address,
+        })
+    }
+
+    /// Whether a write of the block at `address` is in flight: a read must
+    /// not overlap it.
+    pub fn writing(&self, address: u64) -> bool {
+        (self.ops.iter().flatten()).any(|op| matches!(op, Op::Write(r) if r.address == address))
+    }
+
     /// Submits `op` with a free tag, or refuses it when none is free or the
     /// backend is full.
     fn submit(
@@ -282,8 +296,10 @@ pub fn sectors(start: usize, length: usize) -> Range<usize> {
     start / SECTOR * SECTOR..(start + length).div_ceil(SECTOR) * SECTOR
 }
 
-/// Whether `block` is the block `reference` names, of type `kind`.
-fn verify(reference: Reference, kind: BlockType, block: &[u8]) -> Result<(), ReadError> {
+/// Whether `block` is the block `reference` names, of type `kind`: the
+/// checks of a read, for a block that came from elsewhere, such as a peer.
+pub fn verify(reference: Reference, kind: BlockType, block: &[u8]) -> Result<(), ReadError> {
+    assert_eq!(block.len(), BLOCK_SIZE, "a whole block");
     let stored = u128::from_le_bytes(block[..16].try_into().expect("16 bytes"));
     if checksum(&block[16..]) != stored {
         return Err(ReadError::Checksum);

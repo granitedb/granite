@@ -6,6 +6,7 @@ pub mod compaction;
 pub mod counter;
 pub mod failover;
 pub mod flush;
+pub mod grid_repair;
 pub mod history;
 pub mod linearizability;
 pub mod manifest;

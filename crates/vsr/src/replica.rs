@@ -104,6 +104,10 @@
 //! "not available". Repair runs in `Class::Repair` with one request in
 //! flight, resent to the next peer after a heartbeat interval.
 //!
+//! Grid repair and the scrubber (section 5) are in the `grid` module: the
+//! replica owns the grid, the state machine writes its blocks through it,
+//! and a read that fails waits for a peer's copy.
+//!
 //! The view and log_view of every message a replica sends are durable in
 //! its superblock (an assertion in `Replica::send`). Ops the replica drops
 //! from its log, or from the log it installs, are kept for the simulator's
@@ -131,6 +135,10 @@ use granite_storage::wal::{Event, ReadError, Wal};
 use zerocopy::{FromZeros, IntoBytes};
 
 use crate::clock::{self, Clock, PING_INTERVAL, Unsynchronized};
+use grid::GridRepair;
+pub use grid::{GridError, READS_MAX, SCRUB_INTERVAL};
+
+mod grid;
 use crate::state_machine::StateMachine;
 use crate::timeout::Timeout;
 
@@ -271,6 +279,7 @@ const T_SEND: u64 = 4; // the replica index
 const T_REPLY: u64 = 5; // the connection
 const T_WAL: u64 = 6; // the log's tags, from zero
 const T_SUPERBLOCK: u64 = 7;
+const T_GRID: u64 = 8; // the grid's tags, from zero
 
 fn tag(kind: u64, arg: u64) -> Tag {
     assert!(arg < 1 << 48);
@@ -499,6 +508,8 @@ pub struct Replica<'a, S> {
     /// The highest view, and log_view, a sent message stands on.
     sent_view: u32,
     sent_log_view: u32,
+    /// The grid, its repair from peers and its scrubber.
+    grid: GridRepair,
 }
 
 impl<'a, S: StateMachine> Replica<'a, S> {
@@ -609,6 +620,14 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             blocked_view: None,
             sent_view: 0,
             sent_log_view: 0,
+            grid: GridRepair::new(
+                tag(T_GRID, 0),
+                group,
+                replica,
+                count,
+                c.heartbeat_interval_ms * MILLISECOND,
+                io.monotonic(),
+            ),
             config,
         };
         this.arm(io.monotonic());
@@ -995,8 +1014,10 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             C::Headers => self.on_headers(header, body),
             C::RequestPrepare => self.on_request_prepare(io, header, body),
             C::NackPrepare => self.on_nack_prepare(io, header, body),
-            // Grid repair and state sync.
-            C::RequestBlock | C::Block | C::RequestSyncCheckpoint | C::SyncCheckpoint => {}
+            // Grid repair (section 5) and state sync.
+            C::RequestBlock => self.on_request_block(io, header, body),
+            C::Block => self.on_block(io, header, body),
+            C::RequestSyncCheckpoint | C::SyncCheckpoint => {}
             // Clock samples (section 6).
             C::Ping => self.on_ping(io, header),
             C::Pong => {
@@ -1354,9 +1375,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// at the primary replies to each; then lets go of the prepares that
     /// are executed and in the WAL.
     fn execute<I: Io>(&mut self, io: &mut I) {
-        while self.commit_min < self.commit_max.min(self.op) {
+        while self.commit_min < self.commit_max.min(self.op) && !self.grid.writing() {
             let op = self.commit_min + 1;
-            let Some(mut reply) = self.pool.acquire() else {
+            let (Some(mut reply), Some(block)) = (self.pool.acquire(), self.pool.acquire()) else {
                 return; // Retried on the next tick.
             };
             let entry = &self.pipeline[self.index(op).expect("held until executed")];
@@ -1391,6 +1412,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             if primary {
                 self.reply(io, &header, reply, len, client);
             }
+            self.grid_write(io, block);
         }
         while let Some(entry) = self.pipeline.front()
             && entry.op <= self.commit_min.min(self.appended)
@@ -2660,6 +2682,9 @@ impl<I: Io, S: StateMachine> Tasks<I> for Replica<'_, S> {
                 }
                 self.wal.pump(io);
             }
+            Completion::Read { tag, .. } | Completion::Write { tag, .. } if self.grid.owns(tag) => {
+                self.on_grid(io, completion);
+            }
             Completion::Read { .. } | Completion::Write { .. } | Completion::Fsync { .. } => {
                 let (mut last, mut read, mut rewritten) = (None, None, None);
                 self.wal.complete(io, completion, |event| match event {
@@ -2720,10 +2745,11 @@ impl<I: Io, S: StateMachine> Tasks<I> for Replica<'_, S> {
             self.repair_sent = false;
             self.repair_attempt = self.repair_attempt.wrapping_add(1);
         }
+        self.grid_tick(io);
     }
 
     fn run(&mut self, io: &mut I, class: Class) -> bool {
-        class == Class::Repair && self.repair(io)
+        class == Class::Repair && (self.repair(io) || self.grid_repair(io))
     }
 }
 

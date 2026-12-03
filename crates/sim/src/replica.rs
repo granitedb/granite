@@ -46,6 +46,10 @@
 //!   their events, one each, before the next op's (an assertion in
 //!   [`Recorder`], as in the replica).
 //!
+//! With [`Faults::grid`] the state machines also write grid blocks, the
+//! driver reads them, and storage faults hit the grid instead of the WAL;
+//! crate::grid_repair has the checks.
+//!
 //! Clock faults ([`ClockFaults`]) skew the wall clocks of some nodes from
 //! the start, make them drift, and step them either way during the fault
 //! phase; at its end each clock steps back to its first offset. Every run
@@ -73,10 +77,11 @@ use granite_io::event_loop::EventLoop;
 use granite_io::memory::SplitMix64;
 use granite_io::message_pool::MessagePool;
 use granite_io::{CONNECT_TIMEOUT, Peer, Storage, Zone};
+use granite_storage::grid::{BLOCK_SIZE, BlockType, HEADER_SIZE, Reference};
 use granite_storage::layout::zone_sizes;
 use granite_storage::superblock::{self, Identity, OpenError, Superblock};
 use granite_storage::wal::recovery::Recovery;
-use granite_vsr::{Config, Replica, StateMachine, Status};
+use granite_vsr::{Config, GridError, Replica, StateMachine, Status};
 
 use crate::network::{self, Fabric, Latency, Nic};
 use crate::node;
@@ -128,6 +133,18 @@ const LARGEST_BODY: u64 = 64;
 const POOL_PEAK: u32 = 127;
 /// Buffers of the scenario's pool: twice the peak, rounded up.
 pub const POOL: u32 = 2 * (POOL_PEAK + 1);
+
+/// With [`Faults::grid`]: an op in this many writes a grid block, the
+/// next block of the grid.
+pub const BLOCK_EVERY: u64 = 16;
+/// Blocks in the grid with [`Faults::grid`]: room for every block of
+/// [`FAULT_REQUESTS`] ops.
+pub const GRID_BLOCKS: u64 = 64;
+const _: () = assert!(FAULT_REQUESTS / BLOCK_EVERY <= GRID_BLOCKS);
+/// Reads the driver keeps outstanding at each replica, and how long before
+/// the end of a run it stops issuing them, so that the last ones finish.
+const DRIVER_READS: usize = 2;
+const READS_STOP: u64 = 300 * MILLISECOND;
 
 /// No storage fault.
 const NO_STORAGE: storage::Faults = storage::Faults {
@@ -198,6 +215,10 @@ pub struct Faults {
     pub clock: ClockFaults,
     /// A fault of one replica, apart from the fault phase.
     pub lone: Option<Lone>,
+    /// The state machines write grid blocks, which the driver reads and the
+    /// scrubber checks, and the storage faults hit the grid instead of the
+    /// WAL.
+    pub grid: bool,
 }
 
 impl Faults {
@@ -224,6 +245,7 @@ impl Faults {
             step_max: 0,
         },
         lone: None,
+        grid: false,
     };
 
     /// Message drop, delay, reordering and duplication.
@@ -317,12 +339,42 @@ impl Faults {
 }
 
 /// Records a digest of each op it executes, and replies with the op. Each
-/// byte of a body is an event.
+/// byte of a body is an event. With `grid`, every [`BLOCK_EVERY`]th op
+/// writes a block at the next address, whose content is drawn from the
+/// op's digest.
 #[derive(Default)]
 pub struct Recorder {
     pub digests: Vec<u128>,
     /// The first timestamp the next op may take: past every event so far.
     next: u64,
+    grid: bool,
+    /// The blocks written, in op order: the op that wrote each, and its
+    /// reference.
+    pub blocks: Vec<(u64, Reference)>,
+}
+
+impl Recorder {
+    /// Whether `block` holds what the block `reference` names was written
+    /// with.
+    pub fn holds(&self, reference: Reference, block: &[u8]) -> bool {
+        let (op, _) = *self
+            .blocks
+            .iter()
+            .find(|(_, r)| *r == reference)
+            .expect("a block written");
+        let mut expected = vec![0; BLOCK_SIZE - HEADER_SIZE];
+        content(self.digests[op as usize - 1], &mut expected);
+        block[HEADER_SIZE..BLOCK_SIZE] == expected[..]
+    }
+}
+
+/// The content of a block, after its header, from the digest of the op that
+/// wrote it.
+fn content(digest: u128, out: &mut [u8]) {
+    let mut random = SplitMix64(digest as u64 ^ (digest >> 64) as u64);
+    for word in out.chunks_exact_mut(8) {
+        word.copy_from_slice(&random.next_u64().to_le_bytes());
+    }
 }
 
 impl StateMachine for Recorder {
@@ -358,6 +410,29 @@ impl StateMachine for Recorder {
 
     fn events(&self, _: Operation, body: &[u8]) -> u64 {
         body.len() as u64
+    }
+
+    fn write(&mut self, block: &mut [u8]) -> Option<(u64, BlockType)> {
+        let op = self.digests.len() as u64;
+        if !self.grid || !op.is_multiple_of(BLOCK_EVERY) {
+            return None;
+        }
+        content(self.digests[op as usize - 1], &mut block[HEADER_SIZE..]);
+        Some((op / BLOCK_EVERY, BlockType::PartData))
+    }
+
+    fn written(&mut self, reference: Reference) {
+        let op = self.digests.len() as u64;
+        assert_eq!(reference.address, op / BLOCK_EVERY, "no op ran in between");
+        self.blocks.push((op, reference));
+    }
+
+    fn blocks(&self) -> u64 {
+        self.blocks.len() as u64
+    }
+
+    fn block(&self, index: u64) -> (Reference, BlockType) {
+        (self.blocks[index as usize].1, BlockType::PartData)
     }
 }
 
@@ -443,6 +518,38 @@ pub struct Outcome {
     /// execution, by the primary of a later view than 0, of an op prepared
     /// in that view: the first write the group accepted again.
     pub failover: Option<u64>,
+    /// With [`Faults::grid`]: the driver's reads that returned the block,
+    /// and those that failed as unrepairable (and were issued again).
+    pub grid_reads: u64,
+    pub unrepairable_reads: u64,
+    /// Summed over the replicas: blocks written back from a peer's copy,
+    /// blocks offered that were not the ones asked for, blocks found
+    /// unrepairable, damaged blocks the scrubbers found, and their cycles.
+    pub grid_repaired: u64,
+    pub grid_refused: u64,
+    pub grid_unrepairable: u64,
+    pub scrub_found: u64,
+    pub scrub_cycles: u64,
+    /// With [`Faults::grid`] and no other fault: the numbers of blocks
+    /// written at which every replica's grid was recorded and the grids
+    /// compared; and those at which the scrubbers were at different
+    /// places.
+    pub checkpoints: u64,
+    pub positions_differ: u64,
+    /// A read a live replica had not finished at the end.
+    pub unread: Option<String>,
+    /// A block a live replica's grid did not hold as written at the end.
+    pub grid_damaged: Option<String>,
+}
+
+/// With [`Plan::corrupt`]: `block` of the state machines' blocks is
+/// damaged at `at` on the replicas of `replicas`, a bit each, outside the
+/// faults' bound.
+#[derive(Clone, Copy, Debug)]
+pub struct Corrupt {
+    pub replicas: u8,
+    pub at: u64,
+    pub block: u64,
 }
 
 #[derive(Debug, Hash)]
@@ -456,6 +563,16 @@ enum Event {
 pub(crate) fn zones() -> [u64; 4] {
     let mut zones = zone_sizes(FORMAT.grid_growth_step);
     zones[Zone::Grid as usize] = FORMAT.sector_size;
+    zones
+}
+
+/// The zones of a data file of a run with `grid`: a grid of
+/// [`GRID_BLOCKS`] blocks.
+fn zones_of(grid: bool) -> [u64; 4] {
+    let mut zones = zones();
+    if grid {
+        zones[Zone::Grid as usize] = GRID_BLOCKS * BLOCK_SIZE as u64;
+    }
     zones
 }
 
@@ -623,6 +740,10 @@ pub struct Plan {
     pub duration: u64,
     /// When the replicas of [`Faults::cut_off`] start to run, if ever.
     pub release: Option<u64>,
+    /// With [`Faults::grid`]: the driver reads blocks, and a block is
+    /// damaged on purpose.
+    pub reads: bool,
+    pub corrupt: Option<Corrupt>,
 }
 
 impl Plan {
@@ -640,6 +761,8 @@ impl Plan {
             burst_every,
             duration,
             release: None,
+            reads: true,
+            corrupt: None,
         }
     }
 }
@@ -687,7 +810,7 @@ pub fn run_plan(
         .map(|l| l.at);
     // Room for the wake-ups an earlier one superseded, still queued.
     let mut sim = Scheduler::new(seed, 1_000);
-    let storage = Group::new(n, n / 2 + 1, zones());
+    let storage = Group::new(n, n / 2 + 1, zones_of(faults.grid));
     let fabric = Fabric::new(faults.network, Latency::DATA_CENTER, 64, &mut sim);
     let process = node::Faults {
         crash: faults.crash,
@@ -701,7 +824,10 @@ pub fn run_plan(
     let mut nodes: Vec<Node> = (0..n)
         .map(|i| {
             let mut disk = Disk::new(&storage, i, DISK_CAPACITY, faults.storage, &mut sim);
-            disk.limit_faults(&[Zone::WalHeaders, Zone::WalPrepares]);
+            disk.limit_faults(match faults.grid {
+                true => &[Zone::Grid],
+                false => &[Zone::WalHeaders, Zone::WalPrepares],
+            });
             format(&mut disk, identity(i as u8), pool);
             let nic = Nic::new(&fabric, Peer(i as u64), NIC_CAPACITY, &mut sim);
             Node::with_faults(disk, nic, process, &mut sim)
@@ -723,7 +849,11 @@ pub fn run_plan(
                 peers: peers.clone(),
             };
             let node = &mut nodes[usize::from(replica)];
-            Some(Replica::new(node, config, Recorder::default(), pool))
+            let recorder = Recorder {
+                grid: faults.grid,
+                ..Recorder::default()
+            };
+            Some(Replica::new(node, config, recorder, pool))
         })
         .collect();
     let mut outcome = Outcome {
@@ -778,6 +908,11 @@ pub fn run_plan(
     let mut prepared_up_to = 0;
     // Replicas that started a view as its primary in this round.
     let mut started = Vec::with_capacity(n);
+    // The driver's reads at each replica: the block, and whether the read
+    // is in flight, or failed as unrepairable and is to be issued again.
+    let mut reads: Vec<Vec<(Reference, bool)>> = vec![Vec::new(); n];
+    let mut choose = SplitMix64(seed ^ 0x4752_4944);
+    let mut seen = vec![BTreeMap::new(); n];
     sim.schedule(TICK, Event::Tick).expect("room");
     while sim.now() < duration && (active || crash_at.is_some() || outcome.left_normal.is_none()) {
         let now = sim.now();
@@ -795,6 +930,27 @@ pub fn run_plan(
                     continue;
                 }
                 loops[i].iterate(&mut nodes[i], replica);
+                while let Some((reference, result)) = replica.take_read() {
+                    let k = (reads[i].iter())
+                        .position(|&(r, issued)| r == reference && issued)
+                        .expect("a read the driver issued");
+                    match result {
+                        Ok(block) => {
+                            reads[i].swap_remove(k);
+                            outcome.grid_reads += 1;
+                            if !replica.state_machine().holds(reference, block.bytes()) {
+                                outcome.broken.get_or_insert(format!(
+                                    "replica {i} read block {} with content it was not written with",
+                                    reference.address
+                                ));
+                            }
+                        }
+                        Err(GridError::Unrepairable) => {
+                            reads[i][k].1 = false;
+                            outcome.unrepairable_reads += 1;
+                        }
+                    }
+                }
                 for (t, timeout) in replica.timeouts().into_iter().enumerate() {
                     let fired = timeout.fired() > outcome.fired[i][t];
                     if fired || timeout.deadline() != deadlines[i][t] {
@@ -906,10 +1062,14 @@ pub fn run_plan(
                     log.push(now, LogEvent::Storage { node: i, fault });
                 }
             }
+            if faults.grid && !active {
+                grid_checkpoint(&group_replicas, &nodes, &mut seen, &mut outcome);
+            }
             for i in 0..n {
                 if nodes[i].down()
                     && let Some(replica) = group_replicas[i].take()
                 {
+                    reads[i].clear();
                     crashed(
                         i,
                         replica,
@@ -989,6 +1149,47 @@ pub fn run_plan(
                 if let Some(lone) = faults.lone {
                     lone_fault(lone, sim.now(), &mut nodes, &fabric, faults, log);
                 }
+                if let Some(corrupt) = plan.corrupt
+                    && sim.now() == corrupt.at
+                {
+                    for (i, replica) in group_replicas.iter().enumerate() {
+                        if let Some(replica) = replica
+                            && corrupt.replicas & 1 << i != 0
+                        {
+                            let (_, reference) =
+                                replica.state_machine().blocks[corrupt.block as usize];
+                            let offset = (reference.address - 1) * BLOCK_SIZE as u64;
+                            nodes[i]
+                                .disk
+                                .damage(Zone::Grid, offset + FORMAT.sector_size);
+                            log.push(sim.now(), LogEvent::Note("damage", i as u64));
+                        }
+                    }
+                }
+                // New reads stop before the end; those to issue again do not.
+                let new_reads = sim.now() + READS_STOP < duration;
+                if faults.grid && plan.reads {
+                    for i in (0..n).filter(|&i| faults.cut_off & 1 << i == 0) {
+                        let Some(replica) = group_replicas[i].as_mut() else {
+                            continue;
+                        };
+                        let blocks = replica.state_machine().blocks.len() as u64;
+                        if new_reads
+                            && blocks > 0
+                            && reads[i].len() < DRIVER_READS
+                            && choose.next_u64().is_multiple_of(4)
+                        {
+                            let index = (choose.next_u64() % blocks) as usize;
+                            let reference = replica.state_machine().blocks[index].1;
+                            reads[i].push((reference, false));
+                        }
+                        for read in reads[i].iter_mut().filter(|(_, issued)| !issued) {
+                            let issued =
+                                replica.read_block(&mut nodes[i], read.0, BlockType::PartData);
+                            read.1 = issued.is_ok();
+                        }
+                    }
+                }
                 if plan.release.is_some_and(|at| sim.now() >= at) && faults.cut_off != 0 {
                     faults.cut_off = 0;
                     log.push(sim.now(), LogEvent::Note("release", 0));
@@ -1044,6 +1245,29 @@ pub fn run_plan(
             take(i, replica, &mut outcome);
         }
     }
+    if faults.grid {
+        for i in live().filter(|&i| group_replicas[i].is_some()) {
+            let replica = group_replicas[i].as_ref().expect("alive");
+            if let Some(&(reference, issued)) = reads[i].first() {
+                outcome.unread.get_or_insert(format!(
+                    "replica {i} did not finish a read of block {} (issued {issued}; {})",
+                    reference.address,
+                    replica.grid_state()
+                ));
+            }
+            let mut bytes = vec![0; BLOCK_SIZE];
+            for &(_, reference) in &replica.state_machine().blocks {
+                let offset = (reference.address - 1) * BLOCK_SIZE as u64;
+                nodes[i].disk.peek(Zone::Grid, offset, &mut bytes);
+                if !replica.state_machine().holds(reference, &bytes) {
+                    outcome.grid_damaged.get_or_insert(format!(
+                        "replica {i}'s grid does not hold block {} as written",
+                        reference.address
+                    ));
+                }
+            }
+        }
+    }
     // Invariant 2: the primary of the latest view in status normal holds
     // every op committed in its view or an earlier one.
     let primary = group_replicas
@@ -1058,6 +1282,41 @@ pub fn run_plan(
         outcome.broken.get_or_insert(broken);
     }
     outcome
+}
+
+/// Records the grid of each replica that wrote a block since the last
+/// look, with its scrubber's place, by the number of blocks it wrote: the
+/// disk then holds those blocks, as the next one's write is still in flight
+/// or not yet asked for. Once every replica has recorded the same number,
+/// their grids must be byte-identical (invariant 3), wherever their
+/// scrubbers were.
+fn grid_checkpoint(
+    replicas: &[Option<Replica<'_, Recorder>>],
+    nodes: &[Node],
+    seen: &mut [BTreeMap<usize, (u128, u64)>],
+    outcome: &mut Outcome,
+) {
+    for (i, replica) in replicas.iter().enumerate() {
+        let Some(replica) = replica else { continue };
+        let blocks = replica.state_machine().blocks.len();
+        if blocks > 0 && !seen[i].contains_key(&blocks) {
+            let grid = nodes[i].disk.zone_hash(Zone::Grid);
+            seen[i].insert(blocks, (grid, replica.scrub_position()));
+            if let Some(at) = seen
+                .iter()
+                .map(|s| s.get(&blocks))
+                .collect::<Option<Vec<_>>>()
+            {
+                outcome.checkpoints += 1;
+                if at.iter().any(|&&(grid, _)| grid != at[0].0) {
+                    outcome.broken.get_or_insert(format!(
+                        "the replicas' grids differ once each wrote {blocks} blocks"
+                    ));
+                }
+                outcome.positions_differ += u64::from(at.iter().any(|&&(_, p)| p != at[0].1));
+            }
+        }
+    }
 }
 
 /// Starts or ends the fault of one replica, at the ticks `lone` names.
@@ -1185,6 +1444,11 @@ fn take(i: usize, replica: &Replica<'_, Recorder>, outcome: &mut Outcome) {
     outcome.nacks += replica.nacks_sent();
     outcome.unavailable += replica.unavailable();
     outcome.view_max = outcome.view_max.max(replica.view());
+    outcome.grid_repaired += replica.grid_repaired();
+    outcome.grid_refused += replica.grid_refused();
+    outcome.grid_unrepairable += replica.grid_unrepairable();
+    outcome.scrub_found += replica.scrub_found();
+    outcome.scrub_cycles += replica.scrub_cycles();
     let head = replica.prepare_header(replica.op());
     outcome.heads[i] = head.map_or(0, |h| h.checksum.get());
     if i == 0 {
@@ -1249,9 +1513,14 @@ pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
             ));
         }
     }
+    let quorum = outcome.executed.len() / 2 + 1;
+    if outcome.live >= quorum
+        && let Some(grid) = outcome.unread.as_ref().or(outcome.grid_damaged.as_ref())
+    {
+        return Some(grid.clone());
+    }
     if faults.active() {
         let live = outcome.live;
-        let quorum = outcome.executed.len() / 2 + 1;
         if live < quorum {
             return None;
         }

@@ -458,6 +458,30 @@ impl Disk {
         checksum(&chunks)
     }
 
+    /// A hash of the bytes of `zone`, as [`Disk::hash`] hashes them.
+    pub fn zone_hash(&self, zone: Zone) -> u128 {
+        let zone = &self.zones[zone as usize];
+        let mut chunks = zone.len.to_le_bytes().to_vec();
+        for (c, chunk) in zone.chunks.iter().enumerate() {
+            if let Some(bytes) = chunk.as_ref().filter(|b| b.iter().any(|&x| x != 0)) {
+                chunks.extend_from_slice(&(c as u64).to_le_bytes());
+                chunks.extend_from_slice(&checksum(bytes).to_le_bytes());
+            }
+        }
+        checksum(&chunks)
+    }
+
+    /// The bytes of `zone` at `offset`, as stored, for a checker.
+    pub fn peek(&self, zone: Zone, offset: u64, out: &mut [u8]) {
+        self.zones[zone as usize].read(offset, out);
+    }
+
+    /// Flips a bit of the byte at `offset` of `zone`, outside the faults
+    /// and their bound: a test's damage.
+    pub fn damage(&mut self, zone: Zone, offset: u64) {
+        self.zones[zone as usize].flip(offset, 1);
+    }
+
     /// The earliest virtual time at which an operation in flight may
     /// complete, for the driver to schedule a poll.
     pub fn ready_at(&self) -> Option<u64> {

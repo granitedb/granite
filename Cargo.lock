@@ -64,6 +64,7 @@ dependencies = [
  "granite-io",
  "granite-lsm",
  "granite-storage",
+ "granite-types",
 ]
 
 [[package]]

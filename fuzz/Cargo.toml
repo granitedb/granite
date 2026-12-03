@@ -112,3 +112,31 @@ path = "fuzz_targets/chunk_read.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "codec_plain"
+path = "fuzz_targets/codec_plain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_fixed_width"
+path = "fuzz_targets/codec_fixed_width.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_frame_of_reference"
+path = "fuzz_targets/codec_frame_of_reference.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_dictionary"
+path = "fuzz_targets/codec_dictionary.rs"
+test = false
+doc = false
+bench = false

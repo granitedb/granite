@@ -373,8 +373,9 @@ mod tests {
         /// Writes the manifest's checkpoint and makes it durable.
         fn durable(&mut self) {
             let mut content = vec![0; crate::part::CONTENT_SIZE];
-            for _ in 0..self.manifest.checkpoint(&mut self.set).unwrap() {
-                let address = self.manifest.encode(&mut content);
+            self.manifest.checkpoint(&mut self.set).unwrap();
+            while self.manifest.tidy(&mut self.set) {}
+            while let Some(address) = self.manifest.encode(&mut self.set, &mut content) {
                 self.manifest.written(Reference {
                     address,
                     checksum: crate::tree::tests::sum(&content),

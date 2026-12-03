@@ -15,7 +15,7 @@ use std::time::Instant;
 use granite_base::constants::FORMAT;
 use granite_io::message_pool::MessagePool;
 use granite_lsm::checkpoint::{Checkpoint, Io};
-use granite_lsm::manifest::{KEY_SIZE_MAX, Manifest, Part};
+use granite_lsm::manifest::{KEY_SIZE_MAX, Manifest, Part, TIDY};
 use granite_lsm::memtable::Memtable;
 use granite_lsm::tree::Refused;
 use granite_sim::Faults;
@@ -24,8 +24,8 @@ use granite_sim::compaction;
 use granite_sim::flush::{self, FLUSH, INTERVAL, Reader, Shard, TREES, body};
 use granite_sim::manifest::{self, PARTS_MAX, SITES, Store};
 use granite_sim::runner::{Event, Log};
-use granite_storage::free_set::FreeSet;
-use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
+use granite_storage::free_set::{CONTENT_SIZE, DURABLE_WORDS, FreeSet};
+use granite_storage::grid::{BLOCK_SIZE, BlockType, HEADER_SIZE, Reference};
 use granite_storage::growth::GridSize;
 
 const SLOTS: u64 = FORMAT.wal_slot_count;
@@ -299,9 +299,101 @@ fn part(address: u64) -> Part {
     }
 }
 
+/// Every step of a checkpoint does at most a fixed share of its work,
+/// whatever the manifest's or the grid's size, and the start none that
+/// grows with them: with 20,000 parts of the largest keys, three in four
+/// replaced so that the log is rewritten, over a grid of 1 TiB with a block
+/// released in each of 20,000 bitset words, letting go of the old log and of
+/// the 30,000 dropped changes takes a step per [`TIDY`] of them, the free
+/// set's encoding a step per block, and freeing the released blocks a step
+/// per [`DURABLE_WORDS`] words at least.
+#[test]
+fn each_step_of_a_checkpoint_does_a_bounded_share_of_its_work() {
+    let (parts, words): (usize, usize) = (20_000, 20_000);
+    let grid = 1 << 40;
+    let mut set = FreeSet::new(GridSize::new(0, grid));
+    while set.grid().size() < grid {
+        set.grown();
+    }
+    let mut manifest = Manifest::new(2 * parts);
+    let mut addresses = Vec::new();
+    for _ in 0..parts {
+        let address = set.acquire().unwrap();
+        manifest.add(part(address)).unwrap();
+        addresses.push(address);
+    }
+    let filler: Vec<u64> = (0..64 * words).map(|_| set.acquire().unwrap()).collect();
+    let mut content = vec![0; BLOCK_SIZE - HEADER_SIZE];
+    // The steps of each kind of a checkpoint: work before the manifest's
+    // blocks, the manifest's blocks, work before the free set's blocks, and
+    // work after the superblock.
+    let mut run = |manifest: &mut Manifest, set: &mut FreeSet| -> [usize; 4] {
+        let mut checkpoint = Checkpoint::start(manifest, set).unwrap();
+        let (mut counts, mut phase) = ([0; 4], 0);
+        while let Some(io) = checkpoint.step(manifest, set, &mut content) {
+            match io {
+                Io::Work => counts[phase] += 1,
+                Io::Write(address, kind) => {
+                    if kind == BlockType::Manifest {
+                        counts[1] += 1;
+                    }
+                    phase = 2;
+                    let reference = Reference {
+                        address,
+                        checksum: u128::from(address),
+                    };
+                    checkpoint.written(manifest, reference);
+                }
+                Io::Sync => checkpoint.synced(),
+                Io::Superblock(_) => {
+                    checkpoint.committed();
+                    phase = 3;
+                }
+            }
+        }
+        counts
+    };
+    let first = run(&mut manifest, &mut set);
+    let log = manifest.blocks().len();
+    assert_eq!(log, first[1]);
+    for (i, &address) in addresses.iter().enumerate() {
+        if i % 4 != 0 {
+            manifest.remove(&part(address));
+            set.release(address);
+            let new = set.acquire().unwrap();
+            manifest.add(part(new)).unwrap();
+        }
+    }
+    for address in filler.iter().step_by(64) {
+        set.release(*address);
+    }
+    let [tidy, blocks, prepare, freeing] = run(&mut manifest, &mut set);
+    let dropped = 2 * (parts - parts / 4);
+    assert_eq!(
+        tidy,
+        (log + dropped) / TIDY,
+        "the old log and the changes let go"
+    );
+    let encoding = ((grid / BLOCK_SIZE as u64 / 64) as usize).div_ceil((CONTENT_SIZE - 32) / 8);
+    assert_eq!(
+        prepare, encoding,
+        "a block of the old encoding and of the new a step"
+    );
+    assert!(
+        freeing >= words.div_ceil(DURABLE_WORDS)
+            && freeing <= (words + DURABLE_WORDS).div_ceil(DURABLE_WORDS),
+        "{freeing} steps free the released blocks"
+    );
+    assert!(blocks > 0 && blocks <= log, "a rewrite of {blocks} blocks");
+    println!(
+        "{tidy} steps let go of {log} log blocks and {dropped} changes, {blocks} manifest blocks, \
+         {prepare} steps take the free set's {encoding} blocks, {freeing} free the released blocks"
+    );
+}
+
 /// The CPU time of each slice of a checkpoint, without its I/O: start, each
-/// step (one block encoded), the sync and the commit, which frees the
-/// released blocks. For a manifest of `GRANITE_PARTS` (4,000) parts of the
+/// block encoded, each step of work without I/O, the sync and the
+/// superblock's. For a manifest of `GRANITE_PARTS` (4,000) parts of the
 /// largest keys, three in four replaced since the last checkpoint so that
 /// the log is rewritten, over a grid of `GRANITE_GRID` GiB (16) of which a 64th is
 /// released.
@@ -321,6 +413,7 @@ fn the_slices_of_a_checkpoint() {
         let at = Instant::now();
         let mut checkpoint = Checkpoint::start(manifest, set).unwrap();
         slices.push(("start".into(), at.elapsed().as_secs_f64()));
+        let mut work = "work: old log and dropped changes let go";
         loop {
             let at = Instant::now();
             let Some(io) = checkpoint.step(manifest, set, &mut content) else {
@@ -333,6 +426,7 @@ fn the_slices_of_a_checkpoint() {
                         checksum: u128::from(address),
                     };
                     checkpoint.written(manifest, reference);
+                    work = "work: the free set's encoding taken";
                     format!("{kind:?} block")
                 }
                 Io::Sync => {
@@ -340,9 +434,11 @@ fn the_slices_of_a_checkpoint() {
                     "sync".into()
                 }
                 Io::Superblock(_) => {
-                    checkpoint.committed(set);
-                    "commit".into()
+                    checkpoint.committed();
+                    work = "work: released blocks freed";
+                    "superblock".into()
                 }
+                Io::Work => work.into(),
             };
             slices.push((name, at.elapsed().as_secs_f64()));
         }
@@ -371,18 +467,18 @@ fn the_slices_of_a_checkpoint() {
         set.release(address);
     }
     let slices = run(&mut manifest, &mut set);
-    let mut worst: BTreeMap<String, f64> = BTreeMap::new();
+    let mut worst: BTreeMap<String, (f64, usize)> = BTreeMap::new();
     for (name, seconds) in &slices {
         let w = worst.entry(name.clone()).or_default();
-        *w = w.max(*seconds);
+        *w = (w.0.max(*seconds), w.1 + 1);
     }
     println!(
         "{parts} parts, a grid of {} GiB, {} slices:",
         grid >> 30,
         slices.len()
     );
-    for (name, seconds) in worst {
-        println!("  {name}: longest {:.1} µs", seconds * 1e6);
+    for (name, (seconds, count)) in worst {
+        println!("  {name}: {count} slices, longest {:.1} µs", seconds * 1e6);
     }
 }
 

@@ -327,8 +327,9 @@ impl<'a> Store<'a> {
         loop {
             let mut block = self.buffer();
             let content = &mut block.bytes_mut().expect("unshared")[HEADER_SIZE..BLOCK_SIZE];
-            match checkpoint.step(manifest, &self.set, content) {
+            match checkpoint.step(manifest, &mut self.set, content) {
                 None => return Ok(()),
+                Some(Io::Work) => {}
                 Some(Io::Write(address, kind)) => {
                     let reference = self.write(address, kind, block)?;
                     checkpoint.written(manifest, reference);
@@ -354,7 +355,7 @@ impl<'a> Store<'a> {
                     self.commit(op, roots)?;
                     self.committed = self.staged.clone();
                     self.step(COMMITTED)?;
-                    checkpoint.committed(&mut self.set);
+                    checkpoint.committed();
                     self.wal.checkpointed(op);
                 }
             }

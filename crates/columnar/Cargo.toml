@@ -18,7 +18,3 @@ granite-storage.workspace = true
 # Buffers and the storage trait of the grid's chunk reads (crate::read);
 # already below granite-storage, so no new crate in the build.
 granite-io.workspace = true
-
-[dev-dependencies]
-# The codec tests build values of every fixed-width type (tests/codec.rs).
-granite-types.workspace = true

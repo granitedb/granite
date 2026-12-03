@@ -304,6 +304,11 @@ impl<'a> Column<'a> {
         self.touched.get()
     }
 
+    /// Counts `n` bytes read before this column chunk to reach it.
+    pub(crate) fn count(&self, n: usize) {
+        self.touched.set(self.touched.get() + n);
+    }
+
     /// `len` bytes of `from` at `start`, counted.
     fn read(&self, from: &'a [u8], start: usize, len: usize) -> &'a [u8] {
         self.touched.set(self.touched.get() + len);
@@ -362,17 +367,6 @@ impl<'a> Column<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_reference_starts_the_shortest_arc() {
-        // -1, 0 and 1 as i8: the arc from 0xff.
-        assert_eq!(frame(&[0xff, 0, 1], 1), (0xff, 2));
-        assert_eq!(frame(&[5, 9, 7], 1), (5, 3));
-        assert_eq!(frame(&[], 2), (0, 0));
-        assert_eq!(frame(&[3; 32], 16), (u128::from_le_bytes([3; 16]), 0));
-        let ends = [u128::MAX.to_le_bytes(), 0u128.to_le_bytes()].concat();
-        assert_eq!(frame(&ends, 16), (u128::MAX, 1));
-    }
 
     #[test]
     fn fields_pack_low_bits_first() {

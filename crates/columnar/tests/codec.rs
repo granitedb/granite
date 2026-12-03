@@ -3,57 +3,8 @@
 //! read touches, refused corruptions, and golden encodings.
 
 use granite_columnar::codec::{CODECS, Codec, Column, encode, encode_as};
-use granite_columnar::part::Error;
+use granite_columnar::part::{CHUNK_ROWS_MAX, Error};
 use granite_io::memory::SplitMix64;
-use granite_types::storage::decode_fixed;
-use granite_types::{TimePrecision, Type};
-
-/// Every fixed-width type of document 03 section 2.2, by kind and width.
-fn types() -> Vec<Type> {
-    use Type::*;
-    let mut t = vec![
-        U8,
-        U16,
-        U32,
-        U64,
-        U128,
-        Type::U256,
-        I8,
-        I16,
-        I32,
-        I64,
-        I128,
-        Type::I256,
-        F32,
-        F64,
-        Bool,
-        Date,
-        Timestamp(TimePrecision::Nanos),
-        Duration(TimePrecision::Micros),
-        Uuid,
-        Id128,
-        FixedBytes(1),
-        FixedBytes(3),
-        FixedBytes(40),
-        Enum8 { max: 5 },
-        Enum16 { max: 300 },
-    ];
-    for precision in [1, 9, 10, 18, 19, 38, 39, 76] {
-        t.push(Decimal {
-            precision,
-            scale: 0,
-        });
-    }
-    for inner in [U8, I32, U64, I64, U128, F64, Bool] {
-        t.push(Nullable(Box::new(inner)));
-    }
-    t.push(LowCardinality(Box::new(U16)));
-    t
-}
-
-fn width(ty: &Type) -> usize {
-    ty.fixed_width().unwrap() as usize
-}
 
 /// Bytes `x` as a little-endian integer, negated.
 fn negate(x: &[u8]) -> Vec<u8> {
@@ -82,47 +33,81 @@ fn nines(p: u8, w: usize) -> Vec<u8> {
     negate(&x).iter().map(|&b| !b).collect()
 }
 
-/// The smallest and largest value of `ty`, stored.
-fn extremes(ty: &Type) -> [Vec<u8>; 2] {
-    let w = width(ty);
+/// Every fixed-width type of document 03 section 2.2, by name, with its
+/// smallest and largest value as stored, which give its width. The codecs
+/// read bytes, so a type matters to them by its width and its values; the
+/// random values below are any bytes of the width, which hold every value
+/// of the type and more.
+fn types() -> Vec<(String, [Vec<u8>; 2])> {
+    let unsigned = |w| [vec![0; w], vec![0xff; w]];
     let signed = |w| {
         let mut min = vec![0; w];
         min[w - 1] = 0x80;
         let max = min.iter().map(|b| !b).collect();
         [min, max]
     };
-    match ty {
-        Type::I8
-        | Type::I16
-        | Type::I32
-        | Type::I64
-        | Type::I128
-        | Type::I256
-        | Type::Date
-        | Type::Timestamp(_)
-        | Type::Duration(_) => signed(w),
-        Type::F32 => [f32::MIN, f32::MAX].map(|x| x.to_le_bytes().to_vec()),
-        Type::F64 => [f64::MIN, f64::MAX].map(|x| x.to_le_bytes().to_vec()),
-        Type::Bool => [vec![0], vec![1]],
-        Type::Enum8 { max } => [vec![0], vec![*max]],
-        Type::Enum16 { max } => [vec![0; 2], max.to_le_bytes().to_vec()],
-        Type::Decimal { precision, .. } => {
-            let max = nines(*precision, w);
-            [negate(&max), max]
-        }
-        Type::Nullable(inner) => [vec![0; w], [&[1], &extremes(inner)[1][..]].concat()],
-        Type::LowCardinality(inner) => extremes(inner),
-        _ => [vec![0; w], vec![0xff; w]],
+    let float = |min: &[u8], max: &[u8]| [min.to_vec(), max.to_vec()];
+    let mut t: Vec<(String, [Vec<u8>; 2])> = [
+        ("u8", unsigned(1)),
+        ("u16", unsigned(2)),
+        ("u32", unsigned(4)),
+        ("u64", unsigned(8)),
+        ("u128", unsigned(16)),
+        ("u256", unsigned(32)),
+        ("i8", signed(1)),
+        ("i16", signed(2)),
+        ("i32", signed(4)),
+        ("i64", signed(8)),
+        ("i128", signed(16)),
+        ("i256", signed(32)),
+        (
+            "f32",
+            float(&f32::MIN.to_le_bytes(), &f32::MAX.to_le_bytes()),
+        ),
+        (
+            "f64",
+            float(&f64::MIN.to_le_bytes(), &f64::MAX.to_le_bytes()),
+        ),
+        ("bool", [vec![0], vec![1]]),
+        ("date", signed(4)),
+        ("timestamp", signed(8)),
+        ("duration", signed(8)),
+        ("uuid", unsigned(16)),
+        ("id128", unsigned(16)),
+        ("fixed_bytes(1)", unsigned(1)),
+        ("fixed_bytes(3)", unsigned(3)),
+        ("fixed_bytes(40)", unsigned(40)),
+        ("enum8, max 5", [vec![0], vec![5]]),
+        (
+            "enum16, max 300",
+            [vec![0; 2], 300u16.to_le_bytes().to_vec()],
+        ),
+        ("low_cardinality(u16)", unsigned(2)),
+    ]
+    .into_iter()
+    .map(|(n, e)| (n.to_string(), e))
+    .collect();
+    for (p, w) in [
+        (1, 4),
+        (9, 4),
+        (10, 8),
+        (18, 8),
+        (19, 16),
+        (38, 16),
+        (39, 32),
+        (76, 32),
+    ] {
+        let max = nines(p, w);
+        t.push((format!("decimal({p})"), [negate(&max), max]));
     }
-}
-
-/// `x`, if it is a valid value of `ty`, or zero, which always is.
-fn valid(ty: &Type, x: Vec<u8>) -> Vec<u8> {
-    if decode_fixed(ty, &x).is_ok() {
-        x
-    } else {
-        vec![0; x.len()]
+    // A null is the flag 0 and zeros; the largest is the flag 1 and the
+    // inner type's largest.
+    for inner in ["u8", "i32", "u64", "i64", "u128", "f64", "bool"] {
+        let max = &t.iter().find(|(n, _)| n == inner).unwrap().1[1];
+        let nullable = [vec![0; 1 + max.len()], [&[1][..], max].concat()];
+        t.push((format!("nullable({inner})"), nullable));
     }
+    t
 }
 
 /// Random bytes of `w`.
@@ -142,32 +127,28 @@ fn add(x: &[u8], d: u64) -> Vec<u8> {
         .collect()
 }
 
-/// `rows` valid values of `ty`, from one of several shapes: random, close
-/// to a base (frame of reference), from a few distinct values (dictionary),
-/// all equal, or the extremes.
-fn column(rng: &mut SplitMix64, ty: &Type, rows: usize) -> Vec<u8> {
-    let w = width(ty);
-    let [min, max] = extremes(ty);
-    let base = valid(ty, random(rng, w));
+/// `rows` values between or at `min` and `max`, from one of several shapes:
+/// random, close to a base (frame of reference), from a few distinct values
+/// (dictionary), all equal, or the extremes.
+fn column(rng: &mut SplitMix64, [min, max]: &[Vec<u8>; 2], rows: usize) -> Vec<u8> {
+    let w = min.len();
+    let base = random(rng, w);
     let bits = rng.next_u64() % 66;
     let pool: Vec<Vec<u8>> = (0..1 + rng.next_u64() % 20)
-        .map(|_| valid(ty, random(rng, w)))
+        .map(|_| random(rng, w))
         .collect();
     let shape = rng.next_u64() % 6;
     (0..rows)
         .flat_map(|_| match shape {
-            0 => valid(ty, random(rng, w)),
-            1 => valid(
-                ty,
-                add(
-                    &base,
-                    rng.next_u64() & (u64::MAX >> (64 - bits.clamp(1, 64))),
-                ),
+            0 => random(rng, w),
+            1 => add(
+                &base,
+                rng.next_u64() & (u64::MAX >> (64 - bits.clamp(1, 64))),
             ),
             2 => pool[(rng.next_u64() % pool.len() as u64) as usize].clone(),
             3 => base.clone(),
-            4 => [&min, &max][(rng.next_u64() % 2) as usize].clone(),
-            _ => [&min, &max, &base][(rng.next_u64() % 3) as usize].clone(),
+            4 => [min, max][(rng.next_u64() % 2) as usize].clone(),
+            _ => [min, max, &base][(rng.next_u64() % 3) as usize].clone(),
         })
         .collect()
 }
@@ -222,29 +203,29 @@ fn every_codec_round_trips_every_fixed_width_type() {
     println!("seed {seed}");
     let mut rng = SplitMix64(seed);
     let mut seen = [0usize; 4];
-    for ty in types() {
-        let w = width(&ty);
-        let [min, max] = extremes(&ty);
-        assert!(decode_fixed(&ty, &min).is_ok() && decode_fixed(&ty, &max).is_ok());
+    for (name, extremes) in types() {
+        let [min, max] = &extremes;
+        let w = min.len();
+        println!("{name}: {w} bytes");
         let fixed = [
             Vec::new(),
             min.clone(),
             max.repeat(100),
-            min.repeat(8_192),
+            min.repeat(CHUNK_ROWS_MAX),
             [min.clone(), max.clone()].concat().repeat(7),
         ];
         for values in &fixed {
             round_trip(values, w);
         }
-        // Every codec applies to an empty chunk and to one of equal values.
+        // Every codec applies to an empty chunk, codecs 1 and 2 up to 16 bytes.
         assert_eq!(round_trip(&[], w).len(), if w <= 16 { 4 } else { 2 });
         for _ in 0..100 {
             let rows = match rng.next_u64() % 8 {
-                0 => 8_192,
+                0 => CHUNK_ROWS_MAX,
                 1 => (rng.next_u64() % 8) as usize,
                 _ => (rng.next_u64() % 2_000) as usize,
             };
-            let values = column(&mut rng, &ty, rows);
+            let values = column(&mut rng, &extremes, rows);
             let mut out = Vec::new();
             seen[encode(&values, w, &mut out) as usize] += 1;
             round_trip(&values, w);
@@ -264,7 +245,7 @@ fn a_read_touches_bytes_independent_of_the_chunk_length() {
         // a plain value, 9 of a packed field, or 5 + w of a dictionary read.
         let bound = (2 + w) + (9 + w);
         for codec in CODECS {
-            for rows in [1, 100, 8_192, 100_000] {
+            for rows in [1, 100, CHUNK_ROWS_MAX, 100_000] {
                 let values: Vec<u8> = (0..rows * w)
                     .map(|i| {
                         if i % w == 0 {
@@ -375,10 +356,10 @@ fn golden_columns() -> Vec<(&'static str, usize, Vec<u8>)> {
             ),
         ),
         (
-            "ts from 1.7e18 in 2^20",
+            "ts from 1.7e18 within 10^6",
             8,
             le(
-                r(1 << 20)
+                r(1_000_000)
                     .iter()
                     .map(|x| 1_700_000_000_000_000_000 + x)
                     .collect(),
@@ -386,10 +367,10 @@ fn golden_columns() -> Vec<(&'static str, usize, Vec<u8>)> {
             ),
         ),
         (
-            "ts from 1.7e18 in 2^16",
+            "ts from 1.7e18 within 60,000",
             8,
             le(
-                r(1 << 16)
+                r(60_000)
                     .iter()
                     .map(|x| 1_700_000_000_000_000_000 + x)
                     .collect(),
@@ -464,15 +445,15 @@ fn golden_encodings() {
 /// commit timestamps, transfer amounts and currency codes.
 fn reference_sets() -> Vec<(&'static str, usize, Vec<Vec<u8>>)> {
     let mut rng = SplitMix64(4);
-    let (chunks, rows) = (1_000, 8_192);
-    // Nanosecond commit timestamps, as `_ts`: ascending, a batch of a few
-    // hundred rows sharing one timestamp, batches 0 to 1 ms apart.
+    let (chunks, rows) = (1_000, CHUNK_ROWS_MAX);
+    // Nanosecond commit timestamps, as `_ts`: ascending, a batch of about
+    // 200 rows sharing one timestamp, batches 0 to 1 ms apart.
     let mut ts = 1_700_000_000_000_000_000u64;
     let mut timestamps = Vec::new();
     for _ in 0..chunks {
         let mut c = Vec::with_capacity(rows * 8);
         for _ in 0..rows {
-            if rng.next_u64() % 256 == 0 {
+            if rng.next_u64().is_multiple_of(200) {
                 ts += rng.next_u64() % 1_000_000;
             }
             c.extend_from_slice(&ts.to_le_bytes());
@@ -487,7 +468,11 @@ fn reference_sets() -> Vec<(&'static str, usize, Vec<Vec<u8>>)> {
                 .flat_map(|_| {
                     let digits = rng.next_u64() % 8;
                     let m = (rng.next_u64() % 10u64.pow(digits as u32 + 1)) as i64;
-                    let v = if rng.next_u64() % 2 == 0 { m } else { -m };
+                    let v = if rng.next_u64().is_multiple_of(2) {
+                        m
+                    } else {
+                        -m
+                    };
                     v.to_le_bytes()
                 })
                 .collect()
@@ -536,7 +521,7 @@ fn throughput() {
             let encode_time = start.elapsed();
             let size: usize = encoded.iter().map(Vec::len).sum();
             let start = Instant::now();
-            let mut all = Vec::with_capacity(8_192 * w);
+            let mut all = Vec::with_capacity(CHUNK_ROWS_MAX * w);
             for (e, c) in encoded.iter().zip(&chunks) {
                 all.clear();
                 let (col, _) = Column::parse(e, c.len() / w, w).unwrap();
@@ -549,9 +534,12 @@ fn throughput() {
             let start = Instant::now();
             for _ in 0..gets {
                 let k = (rng.next_u64() % encoded.len() as u64) as usize;
-                let (col, _) = Column::parse(&encoded[k], 8_192, w).unwrap();
-                col.get((rng.next_u64() % 8_192) as usize, &mut value)
-                    .unwrap();
+                let (col, _) = Column::parse(&encoded[k], CHUNK_ROWS_MAX, w).unwrap();
+                col.get(
+                    (rng.next_u64() % CHUNK_ROWS_MAX as u64) as usize,
+                    &mut value,
+                )
+                .unwrap();
             }
             let get_time = start.elapsed();
             let mbs = |t: std::time::Duration| plain as f64 / t.as_secs_f64() / 1e6;
@@ -564,5 +552,54 @@ fn throughput() {
                 get_time.as_nanos() as f64 / gets as f64,
             );
         }
+    }
+}
+
+/// The reference and bits of frame of reference at the edges: a type's
+/// minimum and maximum together, values that wrap around 2^(8 width), equal
+/// values, and 16-byte values, down to the widths it no longer takes.
+#[test]
+fn the_frame_reference_at_the_edges() {
+    let le = |w: usize, v: &[u128]| -> Vec<u8> {
+        v.iter()
+            .flat_map(|x| x.to_le_bytes()[..w].to_vec())
+            .collect()
+    };
+    let (i64_min, i128_min) = (1u128 << 63, 1u128 << 127);
+    // Width, values, and the reference and bits, if the codec applies.
+    type Case = (usize, Vec<u128>, Option<(u128, u8)>);
+    let cases: Vec<Case> = vec![
+        // i8 and i64 minimum and maximum: neighbours on the circle.
+        (1, vec![0x80, 0x7f], Some((0x7f, 1))),
+        (8, vec![i64_min, i64_min - 1], Some((i64_min - 1, 1))),
+        // u8 and u128 minimum and maximum.
+        (1, vec![0, 0xff], Some((0xff, 1))),
+        (16, vec![0, u128::MAX], Some((u128::MAX, 1))),
+        (16, vec![i128_min, i128_min - 1], Some((i128_min - 1, 1))),
+        // Through 2^(8 width): -2 to 1 as i16, -3 and 3 as i32.
+        (2, vec![0xfffe, 0xffff, 0, 1], Some((0xfffe, 2))),
+        (4, vec![3, 0xffff_fffd], Some((0xffff_fffd, 3))),
+        // Equal values.
+        (4, vec![7; 5], Some((7, 0))),
+        (16, vec![u128::MAX; 3], Some((u128::MAX, 0))),
+        // 64 bits apart, the most; 65 and 128 bits do not apply.
+        (16, vec![5, 5 + (1 << 64) - 1], Some((5, 64))),
+        (16, vec![5, 5 + (1 << 64)], None),
+        (16, vec![0, i128_min], None),
+        // Equal gaps: the one that wraps around counts first.
+        (3, vec![0, 0x55_5555, 0xaa_aaaa], Some((0, 24))),
+        (1, vec![0x10, 0x90], Some((0x10, 8))),
+    ];
+    for (w, v, expected) in cases {
+        let values = le(w, &v);
+        let mut out = Vec::new();
+        let applies = encode_as(Codec::FrameOfReference, &values, w, &mut out);
+        assert_eq!(applies, expected.is_some(), "{v:x?}");
+        if let Some((reference, bits)) = expected {
+            assert_eq!(out[1], bits, "{v:x?}");
+            assert_eq!(out[2..2 + w], reference.to_le_bytes()[..w], "{v:x?}");
+            check(&out, &values, w);
+        }
+        round_trip(&values, w);
     }
 }

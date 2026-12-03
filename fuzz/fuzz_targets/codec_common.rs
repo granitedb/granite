@@ -19,7 +19,7 @@ fn read(column: &Column, rows: usize, width: usize) -> Option<Vec<u8>> {
     assert_eq!(all.len(), rows * width);
     let mut value = vec![0; width];
     // Every row of a short chunk, a spread of a long one.
-    for i in (0..rows).step_by(1 + rows / 512) {
+    for i in (0..rows).step_by(1 + rows / 500) {
         let before = column.touched();
         column.get(i, &mut value).expect("a row the full decode read");
         assert_eq!(value, all[i * width..][..width]);

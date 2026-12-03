@@ -158,12 +158,29 @@ fn random_part(rng: &mut SplitMix64, kind: u64) -> (Schema, Rows) {
     // Keep a case to about a megabyte.
     let count = count.min(1_000_000 / schema.width() as u64).max(1);
     let long = rng.next_u64().is_multiple_of(4);
+    // Each column random, one value, or values close together, so that
+    // every codec is chosen.
+    let shapes: Vec<(u64, u8)> = schema
+        .widths
+        .iter()
+        .flat_map(|&w| {
+            let (shape, base) = (rng.next_u64() % 3, rng.next_u64() as u8);
+            std::iter::repeat_n((shape, base), usize::from(w))
+        })
+        .collect();
     let rows = (0..count as u32)
         .map(|i| {
             let mut key = i.to_be_bytes().to_vec();
             let extra = if long { 524 } else { 1 + rng.next_u64() % 40 };
             key.extend((0..rng.next_u64() % extra).map(|_| rng.next_u64() as u8));
-            let values = (0..schema.width()).map(|_| rng.next_u64() as u8).collect();
+            let values = shapes
+                .iter()
+                .map(|&(shape, base)| match shape {
+                    0 => rng.next_u64() as u8,
+                    1 => base,
+                    _ => base ^ (rng.next_u64() % 4) as u8,
+                })
+                .collect();
             (key, values)
         })
         .collect();
@@ -202,7 +219,7 @@ fn round_trips(kind: u64) {
                 .map(|&c| usize::from(schema.widths[usize::from(c)]))
                 .sum();
             let per = if group.len() == 1 {
-                CHUNK_ROWS_MAX.min(CONTENT_SIZE / w)
+                CHUNK_ROWS_MAX.min((CONTENT_SIZE - 2) / w)
             } else {
                 (TARGET / w).max(1)
             };
@@ -290,13 +307,18 @@ fn every_chunk_decodes_alone() {
                     .flat_map(|(_, v)| &v[at..at + w])
                     .copied()
                     .collect();
-                assert_eq!(h.column(g, c, e.rows, chunk), expected);
+                let mut values = Vec::new();
+                h.column(g, c, e.rows, chunk)
+                    .unwrap()
+                    .decode(&mut values)
+                    .unwrap();
+                assert_eq!(values, expected);
             }
         }
     }
 }
 
-/// A part of format version 1 built by hand, field by field as document 01
+/// A part of format version 2 built by hand, field by field as document 01
 /// section 4 gives them: schema version 1, a table of one `u32` column,
 /// `row` layout, two rows. Read after the table gained a `u16` column with
 /// default 42, its rows get the default.
@@ -305,7 +327,18 @@ fn a_hand_built_older_part_reads_after_a_column_is_added() {
     let le = |v: u64, n: usize| v.to_le_bytes()[..n].to_vec();
     let keys = b"ab".to_vec();
     let key_chunk = [le(1, 2), b"a".to_vec(), le(1, 2), b"b".to_vec()].concat();
-    let group_chunk = [le(10, 8), le(20, 8), le(7, 4), le(8, 4)].concat();
+    // The chunk header's version, then each column: `_ts` (10, 20) and the
+    // u32 (7, 8) both frame of reference, of 4 and 1 bits a value.
+    let group_chunk = [
+        vec![1],
+        vec![2, 4],
+        le(10, 8),
+        vec![0xa0],
+        vec![2, 1],
+        le(7, 4),
+        vec![0b10],
+    ]
+    .concat();
     let mut data = [&key_chunk[..], &group_chunk].concat();
     let key_index = [le(1, 4), le(1, 2), b"a".to_vec()].concat();
     let entry = |offset: u64, chunk: &[u8]| {
@@ -328,7 +361,7 @@ fn a_hand_built_older_part_reads_after_a_column_is_added() {
     }
     let blocks = vec![data, key_index, ordinal];
     let mut header = [
-        le(1, 2),   // format version
+        le(2, 2),   // format version
         vec![0, 0], // level, zero
         le(2, 2),   // columns
         le(1, 2),   // groups
@@ -345,9 +378,9 @@ fn a_hand_built_older_part_reads_after_a_column_is_added() {
         vec![0; 4], // zero
         keys,       // key min, key max
         le(8, 2),   // _ts: width, bytes
-        le(16, 8),
+        le(11, 8),
         le(4, 2), // the u32 column
-        le(8, 8),
+        le(7, 8),
         le(2, 2), // the group: columns, chunks, columns
         le(1, 4),
         le(0, 2),
@@ -386,16 +419,17 @@ fn an_unknown_version_is_refused() {
     let rows = golden_rows();
     let mut part = write(&Schema::new(3, &[4, 1, 8], Layout::Row), 0, &borrow(&rows)).unwrap();
     let mut header = seal(&mut part);
-    for version in [0u16, 2, u16::MAX] {
+    for version in [0u16, 1, 3, u16::MAX] {
         header[..2].copy_from_slice(&version.to_le_bytes());
         assert_eq!(Header::decode(&header), Err(Error::Version(version)));
     }
 }
 
-/// A header whose rows would not fit its data blocks is refused, so a
-/// reader never allocates for rows the blocks cannot hold.
+/// A header whose rows would not fit its group's chunks, each at most a
+/// block once decoded, is refused, so a reader never allocates for rows the
+/// chunks cannot hold.
 #[test]
-fn rows_wider_than_the_data_blocks_are_refused() {
+fn rows_wider_than_the_group_chunks_are_refused() {
     let rows = golden_rows();
     let mut part = write(&Schema::new(3, &[4, 1, 8], Layout::Row), 0, &borrow(&rows)).unwrap();
     let mut header = part.header.clone();
@@ -420,10 +454,77 @@ fn a_corrupted_chunk_is_refused() {
 /// A part holds at most `BLOCKS_MAX` blocks; more rows are refused.
 #[test]
 fn too_many_rows_are_refused() {
-    // Rows of 64 KiB: one chunk, so one data block, each.
-    let value = vec![0; WIDTH_MAX];
+    // The widest rows, two columns: one chunk, plain, so one data block,
+    // each.
+    let width = WIDTH_MAX - 1 - 2;
+    let value = vec![0; width];
     let keys: Vec<[u8; 4]> = (0..=BLOCKS_MAX as u32).map(u32::to_be_bytes).collect();
     let rows: Vec<(&[u8], &[u8])> = keys.iter().map(|k| (&k[..], &value[..])).collect();
-    let schema = Schema::new(0, &[(WIDTH_MAX - 8) as u16], Layout::Row);
+    let schema = Schema::new(0, &[(width - 8) as u16], Layout::Row);
     assert_eq!(write(&schema, 0, &rows).err(), Some(TooLarge));
+}
+
+/// A read of one value from a group chunk touches the chunk's version, the
+/// codec ids and parameters of the columns before it, and its own value: a
+/// bound set by the group's columns alone, the same for chunks of 1 row and
+/// of thousands. The entries of a dictionary before it are skipped by their
+/// size, never read.
+#[test]
+fn a_point_read_touches_bytes_independent_of_the_chunk_length() {
+    let mut rng = SplitMix64(9);
+    // 60 columns, of 1 to 20 bytes, every codec among them.
+    let widths: Vec<u16> = (0..60).map(|i| [1, 2, 4, 8, 16, 3, 20][i % 7]).collect();
+    for layout in [Layout::Row, Layout::Columnar] {
+        let schema = Schema::new(1, &widths, layout.clone());
+        let offsets: Vec<usize> = (0..schema.widths.len())
+            .map(|c| schema.widths[..c].iter().map(|&w| usize::from(w)).sum())
+            .collect();
+        let width = |c: u16| usize::from(schema.widths[usize::from(c)]);
+        for count in [1u32, 50, 5_000] {
+            let pool: Vec<u8> = (0..5 * schema.width())
+                .map(|_| rng.next_u64() as u8)
+                .collect();
+            let rows: Rows = (0..count)
+                .map(|i| {
+                    let pick = (rng.next_u64() % 5) as usize * schema.width();
+                    let values = (0..schema.width())
+                        .map(|b| match offsets.partition_point(|&o| o <= b) % 4 {
+                            0 => rng.next_u64() as u8,
+                            1 => pool[b],
+                            2 => pool[b] ^ (rng.next_u64() % 8) as u8,
+                            _ => pool[pick + b],
+                        })
+                        .collect();
+                    (i.to_be_bytes().to_vec(), values)
+                })
+                .collect();
+            let mut part = write(&schema, 0, &borrow(&rows)).unwrap();
+            seal(&mut part);
+            let h = &part.header;
+            let entries = entries(&part);
+            let mut k = h.key_chunks as usize;
+            let mut most = 0;
+            for (g, group) in schema.groups.iter().enumerate() {
+                // The version, every column's id and parameters, then the
+                // field of a value and a dictionary entry or a plain value.
+                let bound = 1 + group.iter().map(|&c| 5 + width(c)).sum::<usize>() + 9 + 20;
+                for e in &entries[k..k + h.chunks[g] as usize] {
+                    let chunk = h.chunk(e, &part.blocks[e.block as usize]).unwrap();
+                    for _ in 0..20 {
+                        let c = group[(rng.next_u64() % group.len() as u64) as usize];
+                        let r = (rng.next_u64() % u64::from(e.rows)) as usize;
+                        let column = h.column(g, c, e.rows, chunk).unwrap();
+                        let mut value = vec![0; width(c)];
+                        column.get(r, &mut value).unwrap();
+                        let at = offsets[usize::from(c)];
+                        assert_eq!(value, rows[e.first as usize + r].1[at..at + width(c)]);
+                        assert!(column.touched() <= bound, "{} > {bound}", column.touched());
+                        most = most.max(column.touched());
+                    }
+                }
+                k += h.chunks[g] as usize;
+            }
+            println!("{layout:?}, {count} rows: at most {most} bytes touched per value");
+        }
+    }
 }

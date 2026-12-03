@@ -11,21 +11,24 @@
 //! same order: its first row ordinal, its rows, and its block, offset,
 //! length and checksum. Blocks refer to each other by these numbers; only
 //! the header holds grid references. Every field is little-endian and every
-//! unused byte is zero. Values are stored plain: in a chunk each column of
-//! the group holds its values for the chunk's rows, one after another, and
-//! the columns follow each other in the group's order.
+//! unused byte is zero. A group's chunk is a header version byte, then each
+//! column of the group in the group's order, its values for the chunk's
+//! rows encoded by [`crate::codec`]: a codec id, its parameters, its data.
 //!
 //! The reader works on block contents (after the grid header) as the grid
 //! verified them, and still trusts nothing in them: every field it uses is
 //! checked, and a part that breaks a rule is refused with an [`Error`].
 
+use crate::codec::{self, Column};
 use granite_base::checksum::checksum;
 use granite_base::constants::FORMAT;
 use granite_lsm::manifest::{KEY_SIZE_MAX, LEVELS};
 use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
 
 /// The part format version this code writes and reads.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
+/// The version of a group chunk's header, its first byte.
+pub const CHUNK_VERSION: u8 = 1;
 /// Bytes of a block's content, after the grid header.
 pub const CONTENT_SIZE: usize = BLOCK_SIZE - HEADER_SIZE;
 /// Byte target of a chunk of a multi-column group.
@@ -34,8 +37,9 @@ pub const TARGET: usize = FORMAT.chunk_size_target as usize;
 pub const CHUNK_ROWS_MAX: usize = FORMAT.chunk_rows_max as usize;
 /// Most columns in a part: a table's columns and `_ts`.
 pub const COLUMNS_MAX: usize = FORMAT.columns_per_table_max as usize + 1;
-/// Widest row, `_ts` included, so that a chunk of one row of a
-/// multi-column group stays within twice the target.
+/// Most bytes of a row, `_ts` included, and of a group chunk's header for
+/// all its columns (a version byte and a codec id per column), so that a
+/// chunk of one row of a multi-column group stays within twice the target.
 pub const WIDTH_MAX: usize = 2 * TARGET;
 /// Bytes of the header before its keys.
 const FIXED: usize = 64;
@@ -157,8 +161,8 @@ impl Schema {
         if !(1..=COLUMNS_MAX).contains(&columns) || self.widths[0] != 8 {
             return Err("columns: 1 to 1,025, the first `_ts` of 8 bytes");
         }
-        if self.widths.contains(&0) || self.width() > WIDTH_MAX {
-            return Err("column widths: at least 1, at most 65,536 in all");
+        if self.widths.contains(&0) || self.width() + 1 + columns > WIDTH_MAX {
+            return Err("column widths: at least 1, and with 1 + the columns at most 65,536");
         }
         let mut seen = vec![false; columns];
         for group in &self.groups {
@@ -209,7 +213,8 @@ pub struct Header {
     /// First and last key.
     pub key_min: Vec<u8>,
     pub key_max: Vec<u8>,
-    /// Per column, the bytes its values take in the part's chunks.
+    /// Per column, the bytes its encoded values take in the part's chunks,
+    /// codec ids and parameters included.
     pub bytes: Vec<u64>,
     /// Key chunks, and each group's chunks.
     pub key_chunks: u32,
@@ -264,10 +269,11 @@ impl Packer {
     }
 }
 
-/// Rows per chunk of a group of `columns` columns and `width` bytes a row.
+/// Rows per chunk of a group of `columns` columns and `width` bytes a row:
+/// so many that the chunk, plain and with its header, fits.
 fn rows_per_chunk(columns: usize, width: usize) -> usize {
     if columns == 1 {
-        CHUNK_ROWS_MAX.min(CONTENT_SIZE / width)
+        CHUNK_ROWS_MAX.min((CONTENT_SIZE - 2) / width)
     } else {
         (TARGET / width).max(1)
     }
@@ -301,16 +307,23 @@ pub fn write(schema: &Schema, level: u8, rows: &[(&[u8], &[u8])]) -> Result<Part
 
     let offsets = schema.offsets();
     let mut chunks = Vec::new();
+    let mut bytes = vec![0u64; schema.widths.len()];
     for group in &schema.groups {
         let per = rows_per_chunk(group.len(), schema.group_width(group));
         let before = packer.entries.len();
         for (i, run) in rows.chunks(per).enumerate() {
-            let mut chunk = Vec::with_capacity(run.len() * schema.group_width(group));
+            let mut chunk = vec![CHUNK_VERSION];
             for &c in group {
                 let at = offsets[usize::from(c)];
-                let end = at + usize::from(schema.widths[usize::from(c)]);
-                run.iter()
-                    .for_each(|(_, v)| chunk.extend_from_slice(&v[at..end]));
+                let w = usize::from(schema.widths[usize::from(c)]);
+                let values: Vec<u8> = run
+                    .iter()
+                    .flat_map(|(_, v)| &v[at..at + w])
+                    .copied()
+                    .collect();
+                let start = chunk.len();
+                codec::encode(&values, w, &mut chunk);
+                bytes[usize::from(c)] += (chunk.len() - start) as u64;
             }
             // The chunk bounds of document 01 section 4.
             assert!(if group.len() == 1 {
@@ -369,11 +382,7 @@ pub fn write(schema: &Schema, level: u8, rows: &[(&[u8], &[u8])]) -> Result<Part
         ts_max: ts.max().expect("a row"),
         key_min: rows[0].0.to_vec(),
         key_max: rows[rows.len() - 1].0.to_vec(),
-        bytes: schema
-            .widths
-            .iter()
-            .map(|&w| u64::from(w) * rows.len() as u64)
-            .collect(),
+        bytes,
         key_chunks: key_chunks as u32,
         chunks,
         data_blocks: data_blocks as u32,
@@ -515,10 +524,12 @@ impl Header {
             || blocks > BLOCKS_MAX as u64
             || header.chunks.contains(&0)
             || u64::from(ordinal_index_blocks) != header.entries().div_ceil(ENTRIES as u64)
-            // Every value is in a data block, so a reader never allocates
-            // more for the rows than the blocks hold.
-            || rows.saturating_mul(header.schema.width() as u64)
-                > u64::from(data_blocks) * CONTENT_SIZE as u64
+            // A group chunk decodes to at most a block's content, so a
+            // reader never allocates more for the rows than that per chunk.
+            || header.schema.groups.iter().zip(&header.chunks).any(|(g, &n)| {
+                rows.saturating_mul(header.schema.group_width(g) as u64)
+                    > u64::from(n) * CONTENT_SIZE as u64
+            })
         {
             return Err(Error::Corrupt("block and chunk counts"));
         }
@@ -577,16 +588,33 @@ impl Header {
         Ok(chunk)
     }
 
-    /// The values of `column`, of `group`, in a chunk of `rows` rows.
-    pub fn column<'a>(&self, group: usize, column: u16, rows: u32, chunk: &'a [u8]) -> &'a [u8] {
+    /// The encoded values of `column`, of `group`, in a chunk of `rows`
+    /// rows, ready to read one or all. It reads the chunk's version and the
+    /// codec ids and parameters of the columns before it, and skips their
+    /// data and dictionaries by their sizes; [`Column::touched`] counts them.
+    pub fn column<'a>(
+        &self,
+        group: usize,
+        column: u16,
+        rows: u32,
+        chunk: &'a [u8],
+    ) -> Result<Column<'a>, Error> {
         let s = &self.schema;
         let group = &s.groups[group];
-        let at = group
-            .iter()
-            .position(|&c| c == column)
-            .expect("a column of the group");
-        let start = s.group_width(&group[..at]) * rows as usize;
-        &chunk[start..start + usize::from(s.widths[usize::from(column)]) * rows as usize]
+        assert!(group.contains(&column), "a column of the group");
+        let mut at = version(chunk)?;
+        let mut touched = at;
+        for &c in group {
+            let w = usize::from(s.widths[usize::from(c)]);
+            let (col, len) = Column::parse(&chunk[at..], rows as usize, w)?;
+            if c == column {
+                col.count(touched);
+                return Ok(col);
+            }
+            at += len;
+            touched += col.touched();
+        }
+        unreachable!("a column of the group")
     }
 
     /// Every row of the part, each its key and its values, from the content
@@ -651,6 +679,7 @@ impl Header {
         let width = s.width();
         out.iter_mut().for_each(|(_, v)| v.resize(width, 0));
         let offsets = s.offsets();
+        let (mut bytes, mut values) = (vec![0u64; s.widths.len()], Vec::new());
         let mut k = u64::from(self.key_chunks);
         for (g, group) in s.groups.iter().enumerate() {
             let mut first = 0;
@@ -660,17 +689,25 @@ impl Header {
                 let rows = e.rows as usize;
                 if e.first != first as u64
                     || first + rows > out.len()
-                    || chunk.len() != rows * s.group_width(group)
+                    || rows * s.group_width(group) > CONTENT_SIZE
                 {
                     return Err(Error::Corrupt("a group's chunks hold its rows in order"));
                 }
+                let mut at = version(chunk)?;
                 for &column in group {
                     let w = usize::from(s.widths[usize::from(column)]);
-                    let at = offsets[usize::from(column)];
-                    let values = self.column(g, column, e.rows, chunk);
+                    let (col, len) = Column::parse(&chunk[at..], rows, w)?;
+                    at += len;
+                    bytes[usize::from(column)] += len as u64;
+                    values.clear();
+                    col.decode(&mut values)?;
+                    let to = offsets[usize::from(column)];
                     for (row, value) in out[first..first + rows].iter_mut().zip(values.chunks(w)) {
-                        row.1[at..at + w].copy_from_slice(value);
+                        row.1[to..to + w].copy_from_slice(value);
                     }
+                }
+                if at != chunk.len() {
+                    return Err(Error::Corrupt("a group chunk holds its columns"));
                 }
                 first += rows;
             }
@@ -682,7 +719,6 @@ impl Header {
         let ts = out
             .iter()
             .map(|(_, v)| u64::from_le_bytes(v[..8].try_into().expect("8 bytes")));
-        let bytes: Vec<u64> = s.widths.iter().map(|&w| u64::from(w) * self.rows).collect();
         if ts.clone().min() != Some(self.ts_min)
             || ts.max() != Some(self.ts_max)
             || out[0].0 != self.key_min
@@ -694,6 +730,14 @@ impl Header {
         out.iter_mut().for_each(|(_, v)| v.extend_from_slice(added));
         Ok(out)
     }
+}
+
+/// Where a group chunk's columns start, once its version is checked.
+fn version(chunk: &[u8]) -> Result<usize, Error> {
+    if chunk.first() != Some(&CHUNK_VERSION) {
+        return Err(Error::Corrupt("a group chunk of version 1"));
+    }
+    Ok(1)
 }
 
 /// Reads fields one after another, refusing to go past the end.

@@ -135,11 +135,15 @@ pub struct Manifest {
     /// The log's blocks, oldest first, and the newest's reference.
     blocks: Vec<u64>,
     root: Reference,
-    /// The entries of the checkpoint's blocks, and where each block's start
-    /// with how many; `written` of them are written.
-    staged: Vec<u8>,
-    cuts: Vec<(usize, u32)>,
+    /// The checkpoint's blocks, `encoded` of them encoded and `written`
+    /// written. Their entries are the changes in `writing`, or on a rewrite
+    /// every live part after `cursor`, the last one encoded.
+    count: usize,
+    encoded: usize,
     written: usize,
+    writing: BTreeMap<Id, (Change, Part)>,
+    rewriting: bool,
+    cursor: Option<((u32, u8), Vec<u8>)>,
     /// Checkpoints started since the manifest was built.
     checkpoints: u64,
 }
@@ -154,9 +158,12 @@ impl Manifest {
             pending: BTreeMap::new(),
             blocks: Vec::new(),
             root: Reference::default(),
-            staged: Vec::new(),
-            cuts: Vec::new(),
+            count: 0,
+            encoded: 0,
             written: 0,
+            writing: BTreeMap::new(),
+            rewriting: false,
+            cursor: None,
             checkpoints: 0,
         }
     }
@@ -195,6 +202,7 @@ impl Manifest {
     /// Adds `part`, which must not overlap a part of its level deeper than
     /// level 0, or returns [`Full`] and changes nothing.
     pub fn add(&mut self, part: Part) -> Result<(), Full> {
+        self.unchanging();
         if self.len == self.parts_max {
             return Err(Full);
         }
@@ -212,6 +220,7 @@ impl Manifest {
 
     /// Removes `part`, which the manifest holds.
     pub fn remove(&mut self, part: &Part) {
+        self.unchanging();
         let at = (part.tree, part.level);
         let level = self
             .levels
@@ -230,6 +239,15 @@ impl Manifest {
             }
             Some((Change::Remove, _)) => unreachable!("a part is removed once"),
         }
+    }
+
+    /// A rewrite of the log encodes the live parts block by block: they do
+    /// not change until its last block is encoded.
+    fn unchanging(&self) {
+        assert!(
+            !self.rewriting || self.encoded == self.count,
+            "no change while the log is rewritten"
+        );
     }
 
     fn insert(&mut self, part: Part) {
@@ -334,14 +352,15 @@ impl Manifest {
     /// to write, in order, with [`Manifest::encode`] and
     /// [`Manifest::written`]; the next checkpoint starts after the last.
     /// Returns [`NoSpace`] and changes nothing when `set` lacks the blocks.
-    /// Changes made meanwhile go to the next checkpoint.
+    /// Changes made meanwhile go to the next checkpoint, except during a
+    /// rewrite, which encodes the live parts as they are: until its last
+    /// block is encoded, a change fails an assertion.
     pub fn checkpoint(&mut self, set: &mut FreeSet) -> Result<usize, NoSpace> {
-        assert_eq!(
-            self.written,
-            self.cuts.len(),
-            "the last checkpoint is written"
-        );
+        assert_eq!(self.written, self.count, "the last checkpoint is written");
         let changes = blocks_for(self.pending.values().map(|(_, p)| p.encoded_size()));
+        // shortcut: a pass over every live part, about a nanosecond each;
+        // keep the count up to date with each change if a manifest can hold
+        // so many parts that it nears the 1 ms slice.
         let live = blocks_for(self.parts().map(Part::encoded_size));
         let rewrite = self.blocks.len() + changes > 2 * live;
         let count = if rewrite { live } else { changes };
@@ -349,24 +368,22 @@ impl Manifest {
             0 => None,
             _ => Some(set.reserve(count as u64)?),
         };
-        self.staged.clear();
-        self.cuts.clear();
+        self.count = count;
+        self.encoded = 0;
         self.written = 0;
+        self.rewriting = rewrite;
+        self.cursor = None;
         if rewrite {
             for &address in &self.blocks {
                 set.release(address);
             }
             self.blocks.clear();
             self.root = Reference::default();
-            for part in self.levels.values().flat_map(|level| level.values()) {
-                stage(&mut self.staged, &mut self.cuts, Change::Insert, part);
-            }
+            self.pending.clear();
         } else {
-            for (change, part) in self.pending.values() {
-                stage(&mut self.staged, &mut self.cuts, *change, part);
-            }
+            assert!(self.writing.is_empty(), "the last changes are encoded");
+            std::mem::swap(&mut self.writing, &mut self.pending);
         }
-        self.pending.clear();
         self.checkpoints += 1;
         if let Some(mut reservation) = reservation {
             for _ in 0..count {
@@ -374,46 +391,95 @@ impl Manifest {
             }
             set.forfeit(reservation);
         }
-        assert_eq!(
-            self.cuts.len(),
-            count,
-            "the blocks counted are the blocks staged"
-        );
         assert!(self.blocks.len() <= 2 * live, "the log is bounded");
         Ok(count)
     }
 
+    /// The live parts after `cursor`, a part's (tree, level) and slot, in
+    /// the order of [`Manifest::parts`].
+    fn live_after<'a>(
+        &'a self,
+        cursor: Option<&'a ((u32, u8), Vec<u8>)>,
+    ) -> impl Iterator<Item = &'a Part> + 'a {
+        let (first, rest) = match cursor {
+            None => (None, self.levels.range(..)),
+            Some((at, slot)) => (
+                self.levels.get(at).map(|level| {
+                    level
+                        .range::<[u8], _>((Excluded(&slot[..]), Unbounded))
+                        .map(|(_, p)| p)
+                }),
+                self.levels.range((Excluded(*at), Unbounded)),
+            ),
+        };
+        first
+            .into_iter()
+            .flatten()
+            .chain(rest.flat_map(|(_, level)| level.values()))
+    }
+
     /// Writes the next block of the checkpoint into `content`, the block
-    /// after its grid header, and returns the address to write it to.
-    pub fn encode(&self, content: &mut [u8]) -> u64 {
-        assert!(self.written < self.cuts.len() && content.len() == CONTENT_SIZE);
-        let (start, count) = self.cuts[self.written];
-        let end = self
-            .cuts
-            .get(self.written + 1)
-            .map_or(self.staged.len(), |c| c.0);
+    /// after its grid header, and returns the address to write it to. It
+    /// encodes the entries that fill the block, packed in order, so a block
+    /// costs no more than its own entries.
+    pub fn encode(&mut self, content: &mut [u8]) -> u64 {
+        assert!(self.encoded < self.count && content.len() == CONTENT_SIZE);
+        assert_eq!(self.encoded, self.written, "the last block is written");
         content[..8].copy_from_slice(&self.root.address.to_le_bytes());
         content[8..COUNT].copy_from_slice(&self.root.checksum.to_le_bytes());
-        content[COUNT..COUNT + 4].copy_from_slice(&count.to_le_bytes());
         content[COUNT + 4..ENTRIES].fill(0);
         let entries = &mut content[ENTRIES..];
-        entries[..end - start].copy_from_slice(&self.staged[start..end]);
-        entries[end - start..].fill(0);
-        self.blocks[self.blocks.len() - self.cuts.len() + self.written]
+        let (mut used, mut count) = (0, 0u32);
+        if self.rewriting {
+            let mut last = None;
+            for part in self.live_after(self.cursor.as_ref()) {
+                if used + part.encoded_size() > SPACE {
+                    break;
+                }
+                used = put(entries, used, Change::Insert, part);
+                count += 1;
+                last = Some(part);
+            }
+            self.cursor = last.map(|p| ((p.tree, p.level), p.slot()));
+        } else {
+            while let Some(entry) = self.writing.first_entry() {
+                let (change, part) = entry.get();
+                if used + part.encoded_size() > SPACE {
+                    break;
+                }
+                used = put(entries, used, *change, part);
+                count += 1;
+                entry.remove();
+            }
+        }
+        assert!(count > 0, "a block holds an entry");
+        entries[used..].fill(0);
+        content[COUNT..COUNT + 4].copy_from_slice(&count.to_le_bytes());
+        self.encoded += 1;
+        if self.encoded == self.count {
+            let more = if self.rewriting {
+                self.live_after(self.cursor.as_ref()).next().is_some()
+            } else {
+                !self.writing.is_empty()
+            };
+            assert!(!more, "the blocks counted hold every entry");
+        }
+        self.blocks[self.blocks.len() - self.count + self.encoded - 1]
     }
 
     /// The block [`Manifest::encode`] returned was handed to the grid, which
     /// returned `reference`; it is the log's newest.
     pub fn written(&mut self, reference: Reference) {
-        let address = self.blocks[self.blocks.len() - self.cuts.len() + self.written];
+        assert_eq!(self.written + 1, self.encoded, "a block is encoded");
+        let address = self.blocks[self.blocks.len() - self.count + self.written];
         assert_eq!(reference.address, address, "the block encoded");
         self.root = reference;
         self.written += 1;
     }
 }
 
-/// Blocks that hold entries of `sizes`, packed in order as [`stage`] packs
-/// them.
+/// Blocks that hold entries of `sizes`, packed in order as
+/// [`Manifest::encode`] packs them.
 fn blocks_for(sizes: impl Iterator<Item = usize>) -> usize {
     let (mut blocks, mut used) = (0, SPACE);
     for size in sizes {
@@ -426,35 +492,33 @@ fn blocks_for(sizes: impl Iterator<Item = usize>) -> usize {
     blocks
 }
 
-/// Appends the entry of `change` to `part` to `staged`, in a new block of
-/// `cuts` when the last one has no room for it.
-fn stage(staged: &mut Vec<u8>, cuts: &mut Vec<(usize, u32)>, change: Change, part: &Part) {
-    let size = part.encoded_size();
-    if cuts
-        .last()
-        .is_none_or(|&(start, _)| staged.len() - start + size > SPACE)
-    {
-        cuts.push((staged.len(), 0));
-    }
-    cuts.last_mut().expect("a block").1 += 1;
+/// Writes the entry of `change` to `part` at `at` of `entries`, and
+/// returns its end.
+fn put(entries: &mut [u8], at: usize, change: Change, part: &Part) -> usize {
     let lengths =
         [part.key_min.len(), part.key_max.len()].map(|n| u16::try_from(n).expect("a key length"));
-    staged.push(change as u8);
-    staged.push(part.level);
-    staged.extend_from_slice(&part.tree.to_le_bytes());
-    staged.extend_from_slice(&lengths[0].to_le_bytes());
-    staged.extend_from_slice(&lengths[1].to_le_bytes());
+    let mut end = at;
+    let mut push = |bytes: &[u8]| {
+        entries[end..end + bytes.len()].copy_from_slice(bytes);
+        end += bytes.len();
+    };
+    push(&[change as u8, part.level]);
+    push(&part.tree.to_le_bytes());
+    push(&lengths[0].to_le_bytes());
+    push(&lengths[1].to_le_bytes());
     for value in [
         part.timestamp_min,
         part.timestamp_max,
         part.size,
         part.header.address,
     ] {
-        staged.extend_from_slice(&value.to_le_bytes());
+        push(&value.to_le_bytes());
     }
-    staged.extend_from_slice(&part.header.checksum.to_le_bytes());
-    staged.extend_from_slice(&part.key_min);
-    staged.extend_from_slice(&part.key_max);
+    push(&part.header.checksum.to_le_bytes());
+    push(&part.key_min);
+    push(&part.key_max);
+    assert_eq!(end - at, part.encoded_size());
+    end
 }
 
 fn u64_at(bytes: &[u8], at: usize) -> u64 {
@@ -625,6 +689,20 @@ mod tests {
         manifest.add(part(0, 1, 10, 20, 1)).unwrap();
         manifest.add(part(0, 1, 30, 40, 2)).unwrap();
         manifest.add(part(0, 1, 20, 25, 3)).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "no change while the log is rewritten")]
+    fn a_change_during_a_rewrite_of_the_log_fails_an_assertion() {
+        let (mut manifest, mut set) = (Manifest::new(8), free_set());
+        for header in 1..=2 {
+            manifest.add(part(0, 0, 1, 2, header)).unwrap();
+            checkpoint(&mut manifest, &mut set);
+        }
+        // The log's 2 blocks and 1 of changes pass twice the 1 block live.
+        manifest.add(part(0, 0, 1, 2, 3)).unwrap();
+        assert_eq!(manifest.checkpoint(&mut set), Ok(1));
+        manifest.add(part(0, 0, 1, 2, 4)).unwrap();
     }
 
     #[test]

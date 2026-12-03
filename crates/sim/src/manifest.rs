@@ -21,13 +21,18 @@
 use granite_base::constants::FORMAT;
 use granite_io::memory::SplitMix64;
 use granite_io::message_pool::{Message, MessagePool};
-use granite_io::{Completion, Full, Storage, Tag};
+use granite_io::{Completion, Full, Storage, Tag, Zone};
+use granite_lsm::checkpoint::{Checkpoint, Io};
 use granite_lsm::manifest::{KEY_SIZE_MAX, LEVELS, Loader, Manifest, Part};
 use granite_storage::free_set::FreeSet;
 use granite_storage::grid::{
     BLOCK_SIZE, BlockType, Event, Grid, HEADER_SIZE, ReadError, Reference,
 };
 use granite_storage::growth::GridSize;
+use granite_storage::layout::zone_sizes;
+use granite_storage::superblock::{self, Identity, Record, Superblock, VsrState};
+use granite_storage::wal::recovery::Recovery;
+use granite_storage::wal::{self, Wal};
 
 use crate::Scheduler;
 use crate::runner::{Event as LogEvent, Failure, Log, POOL, Scenario};
@@ -35,17 +40,70 @@ use crate::storage::{Disk, Faults, Group};
 
 /// The grid's limit: one growth step.
 pub const LIMIT: u64 = FORMAT.grid_growth_step;
-/// The grid's first tag, and the tags of an fsync and a growth.
+/// The grid's first tag, the tags of an fsync, a growth and the superblock,
+/// and the log's first.
 const TAG: Tag = 1 << 40;
 const FSYNC: Tag = 7;
 const GROW: Tag = 8;
+const SUPERBLOCK: Tag = 9;
+const WAL: Tag = 1 << 32;
 /// Grid operations in flight.
 const GRID_OPS: u32 = 16;
+/// The data file's owner.
+pub const IDENTITY: Identity = Identity {
+    cluster: 1,
+    group: 1,
+    replica: 0,
+};
+/// The checksum the first prepare names as its parent.
+pub const ROOT: u128 = 0x5eed;
 /// Parts a manifest holds at most.
 pub const PARTS_MAX: usize = 4_000;
 /// Ops of a seed, and the ops between two checkpoints.
 pub const OPS: u64 = 48;
 pub const INTERVAL: u64 = 8;
+
+/// Where a [`Store`] takes a step, at which the process may crash: its I/O
+/// boundaries, by call site. A step is taken before each completion is
+/// taken and after each grid write is submitted; what it names is the
+/// operation in flight or just submitted.
+pub const SITES: [&str; 22] = [
+    "growth",
+    "flush or compaction write submitted",
+    "flush or compaction write completion",
+    "WAL",
+    "checkpoint: manifest block submitted",
+    "checkpoint: free set block submitted",
+    "checkpoint: block write completion",
+    "checkpoint: fsync submitted",
+    "checkpoint: fsync completion",
+    "checkpoint: superblock copy 0 write",
+    "checkpoint: superblock copy 0 fsync",
+    "checkpoint: superblock copy 1 write",
+    "checkpoint: superblock copy 1 fsync",
+    "checkpoint: superblock copy 2 write",
+    "checkpoint: superblock copy 2 fsync",
+    "checkpoint: superblock copy 3 write",
+    "checkpoint: superblock copy 3 fsync",
+    "checkpoint: superblock read back copy 0",
+    "checkpoint: superblock read back copy 1",
+    "checkpoint: superblock read back copy 2",
+    "checkpoint: superblock read back copy 3",
+    "checkpoint: superblock committed, released blocks not yet free",
+];
+const GROWTH: usize = 0;
+const WRITE: usize = 1;
+const COMPLETION: usize = 2;
+const LOG: usize = 3;
+/// The first of the checkpoint's sites.
+pub const CHECKPOINT: usize = 4;
+const MANIFEST_BLOCK: usize = 4;
+const FREE_SET_BLOCK: usize = 5;
+const BLOCK_COMPLETION: usize = 6;
+const SYNC: usize = 7;
+const SYNC_COMPLETION: usize = 8;
+const SUPERBLOCK_IO: usize = 9;
+const COMMITTED: usize = SITES.len() - 1;
 
 /// The process crashed.
 #[derive(Debug)]
@@ -61,8 +119,10 @@ pub struct Committed {
     pub parts: Vec<Part>,
 }
 
-/// A shard's grid on a simulated disk, as far as a manifest needs it. The
-/// `flush` scenario (`crate::flush`) writes its parts through it too.
+/// A shard's data file on a simulated disk, formatted: its grid, as far as
+/// a manifest needs it, the superblock its checkpoints commit, and the
+/// write-ahead log. The `flush` scenario (`crate::flush`) writes its parts
+/// through it too.
 pub struct Store<'a> {
     pub disk: Disk,
     /// The disk's clock, moved on when a completion waits for latency.
@@ -70,12 +130,24 @@ pub struct Store<'a> {
     limit: u64,
     grid: Grid,
     pub set: FreeSet,
+    superblock: Superblock,
+    pub wal: Wal,
     pool: &'a MessagePool,
     in_flight: u32,
+    /// The last checkpoint the superblock names, and the one being
+    /// committed, which a crash may leave named.
     pub committed: Committed,
-    /// Steps taken, and the one at which the process crashes.
+    staged: Committed,
+    /// Steps taken, the one at which the process crashes, and the site of
+    /// the crash.
     pub steps: u64,
     pub crash_at: u64,
+    pub crashed: Option<usize>,
+    /// Steps taken during a checkpoint, and the site of every step, by
+    /// index of [`SITES`].
+    pub checkpointing: Vec<u64>,
+    pub sites: Vec<u8>,
+    in_checkpoint: bool,
 }
 
 impl<'a> Store<'a> {
@@ -87,26 +159,54 @@ impl<'a> Store<'a> {
     /// The same, with a grid of at most `limit` bytes.
     pub fn with_limit(seed: u64, faults: Faults, pool: &'a MessagePool, limit: u64) -> Store<'a> {
         let mut sim = Scheduler::<()>::new(seed, 1);
-        let s = FORMAT.sector_size;
-        let group = Group::new(1, 1, [s, s, s, 0]);
-        Store {
-            disk: Disk::new(&group, 0, GRID_OPS as usize + 1, faults, &mut sim),
+        let group = Group::new(1, 1, zone_sizes(0));
+        let disk = Disk::new(&group, 0, GRID_OPS as usize + 4, faults, &mut sim);
+        let buffer = || pool.acquire().expect("a buffer");
+        let mut store = Store {
+            disk,
             sim,
             limit,
             grid: Grid::new(TAG, GRID_OPS),
             set: FreeSet::new(GridSize::new(0, limit)),
+            superblock: Superblock::formatted(IDENTITY, SUPERBLOCK, buffer()),
+            wal: Wal::new(WAL, buffer(), 0, ROOT),
             pool,
             in_flight: 0,
             committed: Committed::default(),
+            staged: Committed::default(),
             steps: 0,
             crash_at: u64::MAX,
-        }
+            crashed: None,
+            checkpointing: Vec::new(),
+            sites: Vec::new(),
+            in_checkpoint: false,
+        };
+        // As `granite format` writes it: the checkpoint at op 0.
+        store.wal.checkpointed(0);
+        let zone = superblock::format(IDENTITY);
+        let mut buffer = buffer();
+        buffer.bytes_mut().expect("unshared")[..zone.len()].copy_from_slice(&zone);
+        let len = u32::try_from(zone.len()).expect("the zone fits a message");
+        store
+            .disk
+            .write(SUPERBLOCK, Zone::Superblock, 0, len, buffer)
+            .expect("room");
+        assert!(matches!(
+            store.poll(),
+            Completion::Write { result: Ok(()), .. }
+        ));
+        store
     }
 
-    /// A step at which the process may crash.
-    fn step(&mut self) -> Result<(), Crashed> {
+    /// A step at `site` at which the process may crash.
+    fn step(&mut self, site: usize) -> Result<(), Crashed> {
         self.steps += 1;
+        self.sites.push(site as u8);
+        if self.in_checkpoint {
+            self.checkpointing.push(self.steps);
+        }
         if self.steps == self.crash_at {
+            self.crashed = Some(site);
             self.disk.crash();
             return Err(Crashed);
         }
@@ -126,28 +226,45 @@ impl<'a> Store<'a> {
         }
     }
 
-    /// Grows the grid when the free set asks to, before an op.
-    pub fn grow(&mut self) -> Result<(), Crashed> {
-        if let Some(size) = self.set.growth() {
-            self.wait()?;
-            self.disk.grow_grid(GROW, size).expect("room");
-            self.step()?;
-            let grown = self.poll();
-            assert!(matches!(grown, Completion::Grown { result: Ok(()), .. }));
-            self.set.grown();
-        }
-        Ok(())
-    }
-
-    /// Completes one write in flight.
-    fn complete(&mut self) -> Result<(), Crashed> {
-        self.step()?;
+    /// A step at `site`, then the next completion; a grid write's is taken
+    /// here and gives `None`.
+    fn next(&mut self, site: usize) -> Result<Option<Completion>, Crashed> {
+        self.step(site)?;
         let completion = self.poll();
+        if !self.grid.owns(completion.tag()) {
+            return Ok(Some(completion));
+        }
         assert!(matches!(
             self.grid.complete(completion),
             Event::Written { .. }
         ));
         self.in_flight -= 1;
+        Ok(None)
+    }
+
+    /// Grows the grid when the free set asks to, before an op.
+    pub fn grow(&mut self) -> Result<(), Crashed> {
+        if let Some(size) = self.set.growth() {
+            self.wait()?;
+            self.disk.grow_grid(GROW, size).expect("room");
+            let grown = self.next(GROWTH)?;
+            assert!(matches!(
+                grown,
+                Some(Completion::Grown { result: Ok(()), .. })
+            ));
+            self.set.grown();
+        }
+        Ok(())
+    }
+
+    /// Completes one write in flight; nothing else may be in flight.
+    fn complete(&mut self) -> Result<(), Crashed> {
+        let site = if self.in_checkpoint {
+            BLOCK_COMPLETION
+        } else {
+            COMPLETION
+        };
+        assert!(self.next(site)?.is_none(), "only grid writes in flight");
         Ok(())
     }
 
@@ -163,7 +280,11 @@ impl<'a> Store<'a> {
             match self.grid.write(&mut self.disk, address, kind, block) {
                 Ok(reference) => {
                     self.in_flight += 1;
-                    self.step()?;
+                    self.step(match kind {
+                        BlockType::Manifest => MANIFEST_BLOCK,
+                        BlockType::FreeSet => FREE_SET_BLOCK,
+                        _ => WRITE,
+                    })?;
                     return Ok(reference);
                 }
                 Err(Full(back)) => {
@@ -186,43 +307,136 @@ impl<'a> Store<'a> {
         self.pool.acquire().expect("a buffer")
     }
 
-    /// The checkpoint at `op` (document 01 section 7): the manifest's log
-    /// and the free set to grid blocks, an fsync, then the superblock.
+    /// The checkpoint at `op` (document 01 section 7), whose flushes and
+    /// compactions are finished or installed: the steps of
+    /// [`Checkpoint`], each I/O at its own sites.
     pub fn checkpoint(&mut self, manifest: &mut Manifest, op: u64) -> Result<(), Crashed> {
-        let count = manifest
-            .checkpoint(&mut self.set)
-            .expect("the grid has room");
-        for _ in 0..count {
+        let mut checkpoint = Checkpoint::start(manifest, &mut self.set).expect("the grid has room");
+        self.in_checkpoint = true;
+        let done = self.sequence(&mut checkpoint, manifest, op);
+        self.in_checkpoint = false;
+        done
+    }
+
+    fn sequence(
+        &mut self,
+        checkpoint: &mut Checkpoint,
+        manifest: &mut Manifest,
+        op: u64,
+    ) -> Result<(), Crashed> {
+        loop {
             let mut block = self.buffer();
-            let address = manifest.encode(&mut block.bytes_mut().unwrap()[HEADER_SIZE..BLOCK_SIZE]);
-            let reference = self.write(address, BlockType::Manifest, block)?;
-            manifest.written(reference);
+            let content = &mut block.bytes_mut().expect("unshared")[HEADER_SIZE..BLOCK_SIZE];
+            match checkpoint.step(manifest, &self.set, content) {
+                None => return Ok(()),
+                Some(Io::Write(address, kind)) => {
+                    let reference = self.write(address, kind, block)?;
+                    checkpoint.written(manifest, reference);
+                }
+                Some(Io::Sync) => {
+                    self.wait()?;
+                    self.disk.fsync(FSYNC).expect("room");
+                    self.step(SYNC)?;
+                    let synced = self.next(SYNC_COMPLETION)?;
+                    assert!(matches!(
+                        synced,
+                        Some(Completion::Fsync { result: Ok(()), .. })
+                    ));
+                    checkpoint.synced();
+                }
+                Some(Io::Superblock(roots)) => {
+                    self.staged = Committed {
+                        op,
+                        manifest: roots.manifest,
+                        free_set: roots.free_set,
+                        parts: manifest.parts().cloned().collect(),
+                    };
+                    self.commit(op, roots)?;
+                    self.committed = self.staged.clone();
+                    self.step(COMMITTED)?;
+                    checkpoint.committed(&mut self.set);
+                    self.wal.checkpointed(op);
+                }
+            }
         }
-        let count = self.set.checkpoint();
-        let mut next = Reference::default();
-        for at in (0..count).rev() {
-            let mut block = self.buffer();
-            let content = &mut block.bytes_mut().unwrap()[HEADER_SIZE..BLOCK_SIZE];
-            let address = self.set.encode(at, next, content);
-            next = self.write(address, BlockType::FreeSet, block)?;
-        }
-        self.wait()?;
-        self.disk.fsync(FSYNC).expect("room");
-        self.step()?;
-        assert!(matches!(
-            self.poll(),
-            Completion::Fsync { result: Ok(()), .. }
-        ));
-        self.step()?;
-        self.committed = Committed {
-            op,
-            manifest: manifest.root(),
-            free_set: next,
-            parts: manifest.parts().cloned().collect(),
+    }
+
+    /// Updates the superblock to name the checkpoint at `op`.
+    fn commit(&mut self, op: u64, roots: superblock::Checkpoint) -> Result<(), Crashed> {
+        let current = self.superblock.record().expect("open");
+        let record = Record {
+            identity: IDENTITY,
+            sequence: current.sequence + 1,
+            vsr: VsrState {
+                commit_op: op,
+                checkpoint_op: op,
+                ..VsrState::default()
+            },
+            checkpoint: roots,
         };
-        self.step()?;
-        self.set.checkpoint_durable();
+        self.superblock.update(&mut self.disk, record);
+        let mut taken = 0;
+        loop {
+            let site = SUPERBLOCK_IO + taken.min(COMMITTED - SUPERBLOCK_IO - 1);
+            let Some(completion) = self.next(site)? else {
+                self.superblock.resume(&mut self.disk);
+                continue;
+            };
+            taken += 1;
+            if let Some(result) = self.superblock.complete(&mut self.disk, completion) {
+                result.expect("an update succeeds");
+                return Ok(());
+            }
+            self.superblock.resume(&mut self.disk);
+        }
+    }
+
+    /// Appends `prepare` to the log and waits until it is durable: then the
+    /// op is acknowledged.
+    pub fn append(&mut self, mut prepare: Message) -> Result<(), Crashed> {
+        let op = granite_base::header::Header::decode(prepare.bytes())
+            .expect("a prepare")
+            .op
+            .get();
+        while let Err(Full(back)) = self.wal.append(&mut self.disk, prepare) {
+            prepare = back;
+            assert!(self.next(LOG)?.is_none(), "only grid writes in flight");
+        }
+        let mut appended = false;
+        while !appended {
+            match self.next(LOG)? {
+                None => self.wal.pump(&mut self.disk),
+                Some(completion) => self.wal.complete(&mut self.disk, completion, |event| {
+                    appended |= matches!(event, wal::Event::Appended { op: o } if o == op);
+                }),
+            }
+        }
         Ok(())
+    }
+
+    /// Reads op `op` from the log, which holds it whole.
+    pub fn read_prepare(&mut self, op: u64) -> Result<Message, Crashed> {
+        let mut buffer = self.buffer();
+        loop {
+            match self.wal.read(&mut self.disk, op, buffer) {
+                Ok(()) => break,
+                Err(wal::Refused::Full(back)) => buffer = back,
+                Err(wal::Refused::NotPresent) => panic!("the log holds op {op}"),
+            }
+            assert!(self.next(LOG)?.is_none(), "only grid writes in flight");
+        }
+        let mut read = None;
+        while read.is_none() {
+            match self.next(LOG)? {
+                None => self.wal.pump(&mut self.disk),
+                Some(completion) => self.wal.complete(&mut self.disk, completion, |event| {
+                    if let wal::Event::Read { result, .. } = event {
+                        read = Some(result.expect("a recovered prepare reads back"));
+                    }
+                }),
+            }
+        }
+        Ok(read.expect("read"))
     }
 
     /// Reads the block `reference` names, of `kind`, after the writes in
@@ -240,13 +454,39 @@ impl<'a> Store<'a> {
         result
     }
 
-    /// Restarts from the committed checkpoint: a fresh grid, and the free
-    /// set it names.
-    pub fn recover(&mut self) {
+    /// Restarts from the disk after a crash: opens the superblock, reads
+    /// the free set its checkpoint names into a fresh one, and recovers the
+    /// log. Returns the log's head: every op up to it is in the log, and
+    /// those after the checkpoint are to be replayed.
+    pub fn recover(&mut self) -> u64 {
         self.grid = Grid::new(TAG, GRID_OPS);
         self.in_flight = 0;
+        self.superblock = Superblock::new(IDENTITY, SUPERBLOCK, self.buffer());
+        self.superblock.open(&mut self.disk);
+        loop {
+            let completion = self.poll();
+            if let Some(result) = self.superblock.complete(&mut self.disk, completion) {
+                result.expect("the superblock opens");
+                break;
+            }
+            self.superblock.resume(&mut self.disk);
+        }
+        let record = self.superblock.record().expect("open").clone();
+        let named = |c: &Committed| {
+            (c.op, c.manifest, c.free_set)
+                == (
+                    record.vsr.checkpoint_op,
+                    record.checkpoint.manifest,
+                    record.checkpoint.free_set,
+                )
+        };
+        if named(&self.staged) {
+            self.committed = self.staged.clone();
+        }
+        assert!(named(&self.committed), "the superblock names a checkpoint");
+
         self.set = FreeSet::new(GridSize::new(0, self.limit));
-        let mut next = self.committed.free_set;
+        let mut next = record.checkpoint.free_set;
         while next.address != 0 {
             let block = self
                 .read(next, BlockType::FreeSet)
@@ -255,6 +495,18 @@ impl<'a> Store<'a> {
                 .set
                 .decode(next.address, &block.bytes()[HEADER_SIZE..BLOCK_SIZE]);
         }
+
+        let mut recovery = Recovery::new(WAL);
+        recovery.pump(&mut self.disk, self.pool);
+        while !recovery.done() {
+            let completion = self.poll();
+            recovery.complete(&mut self.disk, self.pool, completion);
+        }
+        // Crashes alone leave no slot corrupt (document 01, WAL recovery).
+        assert!(!recovery.uncertain() && recovery.repairs().next().is_none());
+        self.wal = recovery.wal(WAL, self.buffer(), ROOT);
+        self.wal.checkpointed(record.vsr.checkpoint_op);
+        recovery.head()
     }
 
     /// Loads the manifest whose newest log block is `root`, or returns the

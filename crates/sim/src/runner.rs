@@ -64,6 +64,7 @@ pub const SCENARIOS: &[Scenario] = &[
     crate::manifest::SCENARIO,
     crate::flush::SCENARIO,
     crate::compaction::SCENARIO,
+    crate::checkpoint::SCENARIO,
     crate::clients::SCENARIO,
     crate::clients::RETRY,
     crate::clock::SCENARIO,

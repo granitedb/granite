@@ -1,5 +1,6 @@
 //! Memtable, manifest, levels, compaction and iterators.
 
+pub mod checkpoint;
 pub mod compaction;
 pub mod manifest;
 pub mod memtable;

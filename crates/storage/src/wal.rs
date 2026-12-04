@@ -28,6 +28,10 @@
 //! nothing. At most `FORMAT.pipeline_depth` appends are in flight; beyond
 //! that, and while a read or a rewrite of the slot is in flight, an append
 //! is refused with [`Full`], which is how backpressure reaches the caller.
+//! Once the caller reports durable checkpoints ([`Wal::checkpointed`]), an
+//! append that would overwrite an op after the last one fails an
+//! assertion: the caller holds writes back before that (document 01
+//! section 7).
 //!
 //! A prepare that a read found damaged is written again to its slot with
 //! [`Wal::rewrite`], once a peer has supplied it (repair, document 02
@@ -190,6 +194,8 @@ pub struct Wal {
     header_buffer: Option<Message>,
     header_step: HeaderStep,
     rewrite: Option<Rewrite>,
+    /// The op of the last durable checkpoint, once the caller reports one.
+    checkpoint: Option<u64>,
 }
 
 impl Wal {
@@ -220,6 +226,7 @@ impl Wal {
             header_buffer: Some(header_buffer),
             header_step: HeaderStep::Idle,
             rewrite: None,
+            checkpoint: None,
         }
     }
 
@@ -263,6 +270,10 @@ impl Wal {
         );
         let checksum = header.checksum.get();
 
+        assert!(
+            self.checkpoint.is_none_or(|c| op <= c + SLOTS),
+            "the log overwrites only ops a durable checkpoint covers"
+        );
         let slot = op % SLOTS;
         if op - self.oldest >= FORMAT.pipeline_depth
             || self.reads[slot as usize] > 0
@@ -330,6 +341,18 @@ impl Wal {
         io.write(self.tag + REWRITE, Zone::WalPrepares, offset, len, prepare)?;
         self.rewrite = Some(Rewrite::Writing(op));
         Ok(())
+    }
+
+    /// The checkpoint at `op` is durable (document 01 section 7), so the
+    /// log may overwrite every op up to it. From the first call on, an
+    /// append that would overwrite a later op fails an assertion: the
+    /// caller holds writes back before that.
+    pub fn checkpointed(&mut self, op: u64) {
+        assert!(
+            self.checkpoint.is_none_or(|c| c <= op),
+            "checkpoints advance"
+        );
+        self.checkpoint = Some(op);
     }
 
     /// Whether a rewrite of `slot` is in flight.

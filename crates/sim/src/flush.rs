@@ -22,7 +22,11 @@
 
 use std::collections::BTreeMap;
 
-use granite_io::message_pool::MessagePool;
+use zerocopy::{FromZeros, IntoBytes};
+
+use granite_base::constants::FORMAT;
+use granite_base::header::{Command, Header, VERSION};
+use granite_io::message_pool::{Message, MessagePool};
 use granite_lsm::compaction::Io;
 use granite_lsm::manifest::{Manifest, Part};
 use granite_lsm::part;
@@ -30,7 +34,7 @@ use granite_lsm::tree::Tree;
 use granite_storage::free_set::CONTENT_SIZE;
 use granite_storage::grid::{BLOCK_SIZE, BlockType, HEADER_SIZE};
 
-use crate::manifest::{Crashed, PARTS_MAX, Store, draw};
+use crate::manifest::{Crashed, PARTS_MAX, ROOT, Store, draw};
 use crate::runner::{Event as LogEvent, Failure, Log, POOL, Scenario};
 use crate::storage::Faults;
 
@@ -199,6 +203,54 @@ impl<'a> Shard<'a> {
         waited
     }
 
+    /// Whether the write entry point takes op `op`: not when its prepare
+    /// would overwrite, in the log, an op the durable checkpoint does not
+    /// cover. Until then writes are held back (document 01 section 7).
+    pub fn admits(&self, op: u64) -> bool {
+        op <= self.store.committed.op + FORMAT.wal_slot_count
+    }
+
+    /// Appends op `op` of `rows` to the log, which the entry point must
+    /// admit, and waits until it is durable: the op is acknowledged.
+    pub fn prepare(&mut self, op: u64, rows: &[(usize, Vec<u8>, Vec<u8>)]) -> Result<(), Crashed> {
+        assert!(self.admits(op), "writes are held back");
+        let parent = self
+            .store
+            .wal
+            .header_of(op - 1)
+            .map_or(ROOT, |h| h.checksum.get());
+        self.store.append(prepare(self.pool, op, parent, rows))
+    }
+
+    /// Op `op` through the log: [`Shard::prepare`], then [`Shard::apply`].
+    pub fn submit(
+        &mut self,
+        seed: u64,
+        op: u64,
+        rows: &[(usize, Vec<u8>, Vec<u8>)],
+    ) -> Result<(), Crashed> {
+        self.prepare(op, rows)?;
+        self.apply(seed, op, rows)
+    }
+
+    /// After a recovery whose log's head is `head`: starts the compactions
+    /// that start after the durable checkpoint, then replays each op after
+    /// it from the log into the memtables.
+    pub fn replay(&mut self, seed: u64, head: u64) -> Result<(), Crashed> {
+        let from = self.store.committed.op;
+        if self.shape.compact {
+            for tree in &mut self.trees {
+                tree.compact(from, &mut self.store.set, &self.manifest)
+                    .expect("room");
+            }
+        }
+        for op in from + 1..=head {
+            let rows = body(&self.store.read_prepare(op)?);
+            self.apply(seed, op, &rows)?;
+        }
+        Ok(())
+    }
+
     /// Op `op` of seed `seed`, with the rows of the `flush` scenario's
     /// workload: see [`Shard::apply`].
     pub fn op(&mut self, seed: u64, op: u64, long: bool) -> Result<(), Crashed> {
@@ -269,6 +321,59 @@ impl<'a> Shard<'a> {
         }
         Ok(())
     }
+}
+
+/// Op `op`'s prepare, chained to `parent`, its body `rows`: each its tree
+/// (`u8`), key length (`u16`), value length (`u32`), key and value.
+pub fn prepare(
+    pool: &MessagePool,
+    op: u64,
+    parent: u128,
+    rows: &[(usize, Vec<u8>, Vec<u8>)],
+) -> Message {
+    let header_size = FORMAT.header_size as usize;
+    let mut message = pool.acquire().expect("a buffer");
+    let bytes = message.bytes_mut().expect("unshared");
+    let mut end = header_size;
+    for (t, key, value) in rows {
+        let mut put = |field: &[u8]| {
+            bytes[end..end + field.len()].copy_from_slice(field);
+            end += field.len();
+        };
+        put(&[*t as u8]);
+        put(&(key.len() as u16).to_le_bytes());
+        put(&(value.len() as u32).to_le_bytes());
+        put(key);
+        put(value);
+    }
+    let mut header = Header::new_zeroed();
+    header.command = Command::Prepare as u8;
+    header.version = VERSION;
+    header.op = op.into();
+    header.parent = parent.into();
+    header.seal(&bytes[header_size..end]);
+    bytes[..header_size].copy_from_slice(header.as_bytes());
+    bytes[end..end.next_multiple_of(FORMAT.sector_size as usize)].fill(0);
+    message
+}
+
+/// The rows of a prepare built by [`prepare`].
+pub fn body(prepare: &Message) -> Vec<(usize, Vec<u8>, Vec<u8>)> {
+    let bytes = prepare.bytes();
+    let size = Header::decode(bytes).expect("a prepare").size.get() as usize;
+    let mut at = FORMAT.header_size as usize;
+    let mut rows = Vec::new();
+    while at < size {
+        let mut take = |n: usize| {
+            at += n;
+            &bytes[at - n..at]
+        };
+        let t = usize::from(take(1)[0]);
+        let key = u16::from_le_bytes(take(2).try_into().expect("2 bytes")) as usize;
+        let value = u32::from_le_bytes(take(4).try_into().expect("4 bytes")) as usize;
+        rows.push((t, take(key).to_vec(), take(value).to_vec()));
+    }
+    rows
 }
 
 /// The blocks and the rows of `part`, read from the disk.

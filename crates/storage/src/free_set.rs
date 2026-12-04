@@ -9,9 +9,11 @@
 //! A released block stays acquired until the checkpoint after its release is
 //! durable, so a replica that crashes can always reopen the previous
 //! checkpoint with every block it references intact. Between
-//! [`FreeSet::checkpoint`] and [`FreeSet::checkpoint_durable`] the set is
-//! frozen: the replica applies no op until its checkpoint is durable, which
-//! is what makes released blocks free at the same op on every replica.
+//! [`FreeSet::checkpoint`] and [`FreeSet::checkpoint_durable`] (or their
+//! steps, each bounded by a block of the encoding or [`DURABLE_WORDS`]
+//! words, whatever the grid's size) the set is frozen: the replica applies
+//! no op until its checkpoint is durable, which is what makes released
+//! blocks free at the same op on every replica.
 //!
 //! The free set does no I/O. The checkpoint encodes it into grid blocks of
 //! type `FreeSet`, chained from the last to the first, whose first reference
@@ -41,6 +43,8 @@ const WORDS: usize = 32;
 pub const CONTENT_SIZE: usize = BLOCK_SIZE - HEADER_SIZE;
 /// Bitset words one block holds.
 const BLOCK_WORDS: usize = (CONTENT_SIZE - WORDS) / 8;
+/// Bitset words a step of [`FreeSet::durable_step`] frees at most.
+pub const DURABLE_WORDS: usize = 1_000;
 
 /// Blocks [`FreeSet::reserve`] promised to one caller, in a range of the
 /// grid no other caller acquires from.
@@ -65,8 +69,9 @@ pub struct FreeSet {
     /// Bit `i` of word `w`: block `64 w + i + 1` is acquired.
     acquired: Vec<u64>,
     /// Released since the last checkpoint: still acquired, free once the
-    /// next checkpoint is durable.
+    /// next checkpoint is durable; and the words that hold such blocks.
     released: Vec<u64>,
+    released_words: Vec<u32>,
     /// Blocks of the grid that are not acquired.
     free: u64,
     /// Every word below this one is full; only a hint for speed.
@@ -77,8 +82,10 @@ pub struct FreeSet {
     reservations: u32,
     /// Blocks reservations hold and have not acquired yet.
     promised: u64,
-    /// The addresses of the last checkpoint's encoding, in chain order.
+    /// The addresses of the last checkpoint's encoding, in chain order, and
+    /// during a checkpoint those of the one before, still to release.
     blocks: Vec<u64>,
+    retired: Vec<u64>,
     checkpointing: bool,
 }
 
@@ -95,12 +102,14 @@ impl FreeSet {
             grid,
             acquired: vec![0; words],
             released: vec![0; words],
+            released_words: Vec::with_capacity(words),
             free: grid.blocks(),
             full_below: 0,
             cursor: 0,
             reservations: 0,
             promised: 0,
             blocks: Vec::with_capacity(encoded_blocks(grid.limit() / FORMAT.grid_block_size)),
+            retired: Vec::with_capacity(encoded_blocks(grid.limit() / FORMAT.grid_block_size)),
             checkpointing: false,
         }
     }
@@ -186,6 +195,10 @@ impl FreeSet {
     /// checkpoint is durable.
     pub fn release(&mut self, address: u64) {
         assert!(!self.checkpointing, "the set is frozen for a checkpoint");
+        self.mark_released(address);
+    }
+
+    fn mark_released(&mut self, address: u64) {
         let index = self.index(address);
         let bit = 1 << (index % 64);
         assert!(
@@ -196,7 +209,16 @@ impl FreeSet {
             self.released[index / 64] & bit == 0,
             "block {address} is released once"
         );
+        if self.released[index / 64] == 0 {
+            self.released_words.push((index / 64) as u32);
+        }
         self.released[index / 64] |= bit;
+    }
+
+    /// Blocks an acquire can still take: free, outside every reservation,
+    /// beyond the next checkpoint's encoding.
+    pub fn available(&self) -> u64 {
+        (self.free - self.promised).saturating_sub(self.headroom())
     }
 
     /// The grid's size one step up, in bytes, when fewer than
@@ -223,23 +245,44 @@ impl FreeSet {
     /// Starts a checkpoint: releases the previous checkpoint's encoding,
     /// acquires the blocks of this one and freezes the set until
     /// [`FreeSet::checkpoint_durable`]. Returns how many blocks the encoding
-    /// takes, none for an empty grid; [`FreeSet::encode`] fills each.
+    /// takes, none for an empty grid; [`FreeSet::encode`] fills each. The
+    /// same as [`FreeSet::checkpoint_start`] and then
+    /// [`FreeSet::checkpoint_step`] until it is done.
     pub fn checkpoint(&mut self) -> usize {
+        let count = self.checkpoint_start();
+        while self.checkpoint_step() {}
+        count
+    }
+
+    /// Starts a checkpoint in steps: freezes the set and returns how many
+    /// blocks the encoding takes. [`FreeSet::checkpoint_step`] then
+    /// releases the previous encoding and acquires the new one, a block of
+    /// each per step, before the first [`FreeSet::encode`].
+    pub fn checkpoint_start(&mut self) -> usize {
         assert!(self.reservations == 0, "no reservation spans a checkpoint");
-        for at in 0..self.blocks.len() {
-            self.release(self.blocks[at]);
+        assert!(!self.checkpointing && self.retired.is_empty());
+        std::mem::swap(&mut self.blocks, &mut self.retired);
+        self.checkpointing = true;
+        encoded_blocks(self.grid.blocks())
+    }
+
+    /// Releases one block of the previous encoding and acquires one of the
+    /// new; `false` once both are done.
+    pub fn checkpoint_step(&mut self) -> bool {
+        assert!(self.checkpointing, "a checkpoint was started");
+        let retired = self.retired.pop();
+        if let Some(address) = retired {
+            self.mark_released(address);
         }
-        self.blocks.clear();
-        let count = encoded_blocks(self.grid.blocks());
-        for _ in 0..count {
+        let acquiring = self.blocks.len() < encoded_blocks(self.grid.blocks());
+        if acquiring {
             let index = self
                 .find(0, self.grid.blocks())
                 .expect("acquire and reserve leave room for the encoding");
             self.take(index);
             self.blocks.push(index + 1);
         }
-        self.checkpointing = true;
-        count
+        retired.is_some() || acquiring
     }
 
     /// Writes block `at` of the checkpoint's encoding into `content`, the
@@ -249,6 +292,10 @@ impl FreeSet {
     /// references them.
     pub fn encode(&self, at: usize, next: Reference, content: &mut [u8]) -> u64 {
         assert!(self.checkpointing && content.len() == CONTENT_SIZE);
+        assert!(
+            self.retired.is_empty() && self.blocks.len() == encoded_blocks(self.grid.blocks()),
+            "the encoding's blocks are acquired"
+        );
         assert_eq!(next.address == 0, at + 1 == self.blocks.len(), "the chain");
         content[..NEXT].copy_from_slice(&self.grid.blocks().to_le_bytes());
         content[NEXT..NEXT + 8].copy_from_slice(&next.address.to_le_bytes());
@@ -263,19 +310,31 @@ impl FreeSet {
         self.blocks[at]
     }
 
-    /// The checkpoint is durable: blocks released before it are free.
+    /// The checkpoint is durable: blocks released before it are free. The
+    /// same as [`FreeSet::durable_step`] until it is done.
     pub fn checkpoint_durable(&mut self) {
+        while self.durable_step() {}
+    }
+
+    /// The checkpoint is durable: frees the blocks released before it in up
+    /// to [`DURABLE_WORDS`] bitset words, the words that hold them only;
+    /// `false`, and the set no longer frozen, once every one is free.
+    pub fn durable_step(&mut self) -> bool {
         assert!(self.checkpointing, "a checkpoint was started");
-        for w in 0..self.released.len() {
+        assert!(self.retired.is_empty(), "the encoding was acquired");
+        for _ in 0..DURABLE_WORDS {
+            let Some(w) = self.released_words.pop() else {
+                self.checkpointing = false;
+                return false;
+            };
+            let w = w as usize;
             let released = self.released[w];
-            if released != 0 {
-                self.acquired[w] &= !released;
-                self.free += u64::from(released.count_ones());
-                self.full_below = self.full_below.min(w);
-                self.released[w] = 0;
-            }
+            self.acquired[w] &= !released;
+            self.free += u64::from(released.count_ones());
+            self.full_below = self.full_below.min(w);
+            self.released[w] = 0;
         }
-        self.checkpointing = false;
+        true
     }
 
     /// Decodes the next block of a checkpoint's encoding, read from

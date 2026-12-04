@@ -3,6 +3,7 @@
 //! op.
 
 use granite_base::header::Operation;
+use granite_storage::grid::{BlockType, Reference};
 
 /// What a group replicates. The replica calls [`StateMachine::execute`] for
 /// each committed op, in op order, on every replica.
@@ -29,6 +30,34 @@ pub trait StateMachine {
     /// timestamp: the batch size of document 02 section 6. An op takes at
     /// least one timestamp, whatever this says.
     fn events(&self, operation: Operation, body: &[u8]) -> u64;
+
+    /// The grid block that executing the last op writes, if any: its
+    /// content goes into `block` after the block header, and it returns
+    /// the block's address and type. The replica writes it, and executes
+    /// no further op until it hands the block's reference to
+    /// [`StateMachine::written`]. What `execute` does may not depend on
+    /// when that is.
+    // shortcut: one block per op, written whole before the next op; the
+    // forest's flush and compaction (T2.3.1) write many, paced by beats.
+    fn write(&mut self, _block: &mut [u8]) -> Option<(u64, BlockType)> {
+        None
+    }
+
+    /// The block [`StateMachine::write`] asked for is written: `reference`.
+    fn written(&mut self, _reference: Reference) {}
+
+    /// Blocks the state holds in the grid, for the scrubber (T2.2.6).
+    // shortcut: a flat list of the state's blocks; the forest's (T2.3.1)
+    // is a tour of its manifest that reads part headers to find the rest.
+    fn blocks(&self) -> u64 {
+        0
+    }
+
+    /// Block `index` of [`StateMachine::blocks`], in an order the state
+    /// fixes, and its type.
+    fn block(&self, _index: u64) -> (Reference, BlockType) {
+        unreachable!("a state with blocks names them")
+    }
 }
 
 #[cfg(test)]

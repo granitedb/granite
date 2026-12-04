@@ -67,6 +67,7 @@ pub const SCENARIOS: &[Scenario] = &[
     crate::clients::SCENARIO,
     crate::clients::RETRY,
     crate::clock::SCENARIO,
+    crate::grid_repair::SCENARIO,
     FIXTURE_PANIC,
     FIXTURE_ASSERTION,
     FIXTURE_HANG,

@@ -67,6 +67,8 @@ pub fn runs(seed: u64) -> [Run; 4] {
             burst_every: 16,
             duration: 2_000 * MILLISECOND,
             release: None,
+            reads: true,
+            corrupt: None,
         };
         let faults = Faults {
             lone: Some(lone),
@@ -88,6 +90,8 @@ pub fn runs(seed: u64) -> [Run; 4] {
             burst_every: 2,
             duration: at + 2 * FAILOVER,
             release: None,
+            reads: true,
+            corrupt: None,
         };
         let faults = Faults {
             lone: Some(lone),

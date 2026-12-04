@@ -195,6 +195,8 @@ fn repairing_a_whole_wal_costs_the_commit_path_under_ten_percent() {
                 burst_every: 8,
                 duration: 1_500 * MILLISECOND,
                 release,
+                reads: true,
+                corrupt: None,
             };
             let mut log = Log::new(0);
             let outcome = run_plan(seed, 3, cluster, group, faults, plan, &pool, &mut log);

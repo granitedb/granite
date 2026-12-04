@@ -325,7 +325,7 @@ impl Compaction {
         // bytes of rows per data block; nor does an output part have more
         // data blocks than rows.
         let by_bytes = data_blocks * SPACE as u64 / (SPACE - LONGEST + 1) as u64 + 2 * count;
-        let reservation = set.reserve(by_bytes.min(count * (self.rows_max + 1)))?;
+        let reservation = manifest.reserve(set, by_bytes.min(count * (self.rows_max + 1)))?;
         self.upper.start(&self.inputs[..1]);
         self.lower.start(&self.inputs[1..]);
         self.timestamps = self.inputs.iter().fold((u64::MAX, 0), |(min, max), p| {

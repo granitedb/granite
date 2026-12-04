@@ -224,7 +224,8 @@ impl Tree {
         }
         self.finish(set, manifest)
             .map_err(|manifest::Full| Refused::ManifestFull)?;
-        self.freeze(set).map_err(|NoSpace| Refused::NoSpace)
+        self.freeze(set, manifest)
+            .map_err(|NoSpace| Refused::NoSpace)
     }
 
     /// At the start of each half interval, after the beat at `op` and, at a
@@ -301,14 +302,14 @@ impl Tree {
     }
 
     /// Freezes the mutable memtable and reserves the blocks of its part.
-    fn freeze(&mut self, set: &mut FreeSet) -> Result<(), NoSpace> {
+    fn freeze(&mut self, set: &mut FreeSet, manifest: &Manifest) -> Result<(), NoSpace> {
         assert!(self.flush.is_none(), "the last flush is finished");
         let memtable = self.memtables.mutable();
         if memtable.is_empty() {
             return Ok(());
         }
         let total = memtable.rows_size() + ROW as u64 * u64::from(memtable.len());
-        let reservation = set.reserve(blocks_max(total, self.mutable.longest) + 1)?;
+        let reservation = manifest.reserve(set, blocks_max(total, self.mutable.longest) + 1)?;
         self.memtables.freeze();
         self.floor = self
             .mutable

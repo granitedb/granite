@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use granite_base::constants::FORMAT;
-use granite_storage::free_set::FreeSet;
+use granite_storage::free_set::{FreeSet, Reservation};
 use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
 use granite_storage::growth::NoSpace;
 
@@ -217,6 +217,27 @@ impl Manifest {
         self.root
     }
 
+    /// The most blocks a checkpoint of this manifest takes: its changes,
+    /// unless they would take the log past twice the blocks its parts can,
+    /// which a rewrite takes instead (section 3, Compaction of the log).
+    // shortcut: `FreeSet::growth` does not count these blocks, so past about
+    // 60,000 parts they reach `GROW_BELOW` and a write may get no_space below
+    // the grid's limit; count them in growth once the shard's parts_max is set.
+    pub fn checkpoint_blocks_max(&self) -> u64 {
+        2 * self.parts_max.div_ceil(ENTRIES_MIN) as u64
+    }
+
+    /// Reserves `count` blocks of `set` for parts this manifest will hold,
+    /// leaving free the most blocks its next checkpoint takes, so that the
+    /// checkpoint always finds room for its log; [`NoSpace`] and nothing
+    /// reserved otherwise.
+    pub fn reserve(&self, set: &mut FreeSet, count: u64) -> Result<Reservation, NoSpace> {
+        if set.available() < count + self.checkpoint_blocks_max() {
+            return Err(NoSpace);
+        }
+        set.reserve(count)
+    }
+
     /// Adds `part`, which must not overlap a part of its level deeper than
     /// level 0, or returns [`Full`] and changes nothing.
     pub fn add(&mut self, part: Part) -> Result<(), Full> {
@@ -392,6 +413,10 @@ impl Manifest {
         let live = blocks_max(self.len, self.live_bytes);
         let rewrite = self.blocks.len() + changes > 2 * live;
         let count = if rewrite { live } else { changes };
+        assert!(
+            count as u64 <= self.checkpoint_blocks_max(),
+            "a checkpoint takes no more blocks than reservations leave free"
+        );
         if set.available() < count as u64 {
             return Err(NoSpace);
         }
@@ -721,6 +746,34 @@ mod tests {
         set.checkpoint();
         set.checkpoint_durable();
         out
+    }
+
+    /// At the grid's limit a reservation leaves free the most blocks the
+    /// next checkpoint takes: the one that would take them is refused, and
+    /// the checkpoint after the largest one allowed finds room for its log.
+    #[test]
+    fn a_reservation_leaves_room_for_the_next_checkpoint() {
+        let (mut manifest, mut set) = (Manifest::new(2 * ENTRIES_MIN), free_set());
+        let held = manifest.checkpoint_blocks_max();
+        assert_eq!(held, 4);
+        for header in 1..=2 * ENTRIES_MIN as u64 {
+            let mut p = part(0, 0, 1, 2, header);
+            p.key_min = vec![0; KEY_SIZE_MAX];
+            p.key_max = vec![0xff; KEY_SIZE_MAX];
+            manifest.add(p).unwrap();
+        }
+        // Other data takes the grid but for 10 blocks and the held ones.
+        while set.available() > held + 10 {
+            set.acquire().unwrap();
+        }
+        assert!(manifest.reserve(&mut set, 11).is_err());
+        let mut flush = manifest.reserve(&mut set, 10).unwrap();
+        while flush.left() > 0 {
+            set.acquire_reserved(&mut flush);
+        }
+        set.forfeit(flush);
+        assert_eq!(set.available(), held);
+        assert_eq!(checkpoint(&mut manifest, &mut set).len(), 2);
     }
 
     #[test]

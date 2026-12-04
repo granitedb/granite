@@ -179,8 +179,9 @@ fn at_the_grid_limit_the_next_write_that_needs_a_block_gets_no_space() {
         shard.prepare(op, &rows).unwrap();
         shard.store.grow().unwrap();
         if op == 1 {
-            // Other data fills the grid, all but 40 blocks.
-            while shard.store.set.free() > 40 {
+            // Other data fills the grid, all but 40 blocks and those the
+            // manifest's checkpoint may take.
+            while shard.store.set.free() > 40 + shard.manifest.checkpoint_blocks_max() {
                 shard.store.set.acquire().unwrap();
             }
         }

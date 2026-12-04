@@ -4,8 +4,8 @@
 
 use granite_base::checksum::checksum;
 use granite_columnar::part::{
-    BLOCKS_MAX, CHUNK_ROWS_MAX, CONTENT_SIZE, Entry, Error, Header, Layout, Part, Rows, Schema,
-    TARGET, TooLarge, WIDTH_MAX, write,
+    BLOCKS_MAX, CHUNK_ROWS_MAX, CONTENT_SIZE, ENTRIES, Entry, Error, Header, Layout, Part, Rows,
+    Schema, TARGET, TooLarge, WIDTH_MAX, write,
 };
 use granite_io::memory::SplitMix64;
 use granite_storage::grid::Reference;
@@ -440,6 +440,28 @@ fn rows_wider_than_the_group_chunks_are_refused() {
         Header::decode(&header.encode()),
         Err(Error::Corrupt("block and chunk counts"))
     );
+}
+
+/// A header that claims more chunks than its data blocks can hold, so that
+/// its rows pass the bound per chunk, is refused too.
+#[test]
+fn chunks_beyond_the_data_blocks_are_refused() {
+    let rows = golden_rows();
+    let mut part = write(&Schema::new(3, &[4, 1, 8], Layout::Row), 0, &borrow(&rows)).unwrap();
+    let mut header = part.header.clone();
+    seal(&mut part);
+    let (width, columns) = (header.schema.width(), header.schema.widths.len());
+    // The most chunks of one row group the data blocks have room for.
+    let most = u64::from(header.data_blocks) * CONTENT_SIZE as u64 / (1 + columns + width) as u64;
+    for (chunks, decodes) in [(most + 1, false), (most, true)] {
+        header.chunks[0] = chunks as u32;
+        header.rows = chunks * (CONTENT_SIZE / width) as u64;
+        header.ordinal_index_blocks = header.entries().div_ceil(ENTRIES as u64) as u32;
+        let blocks = header.data_blocks + header.key_index_blocks + header.ordinal_index_blocks;
+        header.blocks = vec![part.header.blocks[0]; blocks as usize];
+        let decoded = Header::decode(&header.encode());
+        assert_eq!(decoded.is_ok(), decodes, "{chunks} chunks: {decoded:?}");
+    }
 }
 
 #[test]

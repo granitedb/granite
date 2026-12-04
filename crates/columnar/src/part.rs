@@ -1,4 +1,4 @@
-//! The part format (document 01 section 4, Part format), version 1: the
+//! The part format (document 01 section 4, Part format), version 2: the
 //! rows of a part in key order, their keys in key chunks and their columns
 //! in column groups, each group cut into chunks of consecutive rows, and a
 //! header block that describes the part and lists its blocks.
@@ -530,6 +530,12 @@ impl Header {
                 rows.saturating_mul(header.schema.group_width(g) as u64)
                     > u64::from(n) * CONTENT_SIZE as u64
             })
+            // And the chunks are in the data blocks: a chunk of rows takes at
+            // least its version and, per column, an id and one value's bytes.
+            || header.schema.groups.iter().zip(&header.chunks).map(|(g, &n)| {
+                u64::from(n) * (1 + g.len() + header.schema.group_width(g)) as u64
+            }).sum::<u64>()
+                > u64::from(data_blocks) * CONTENT_SIZE as u64
         {
             return Err(Error::Corrupt("block and chunk counts"));
         }
@@ -602,6 +608,9 @@ impl Header {
         let s = &self.schema;
         let group = &s.groups[group];
         assert!(group.contains(&column), "a column of the group");
+        if rows as usize * s.group_width(group) > CONTENT_SIZE {
+            return Err(Error::Corrupt("a chunk decodes to at most a block"));
+        }
         let mut at = version(chunk)?;
         let mut touched = at;
         for &c in group {
@@ -621,6 +630,8 @@ impl Header {
     /// of its blocks in order. `added` is appended to every row's values:
     /// the defaults of the columns the table gained after the part was
     /// written.
+    // shortcut: every row in memory at once, which codecs let grow to
+    // thousands of times the part's bytes; large parts want a streaming read.
     pub fn rows(&self, blocks: &[&[u8]], added: &[u8]) -> Result<Rows, Error> {
         assert_eq!(blocks.len() as u64, self.block_count());
         let s = &self.schema;

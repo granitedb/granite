@@ -380,9 +380,11 @@ impl FreeSet {
     }
 
     /// Blocks the next checkpoint's encoding takes, which acquire and
-    /// reserve leave free.
+    /// reserve leave free; and, until the first checkpoint, those of the one
+    /// after it, which takes its blocks before the first's are released.
     fn headroom(&self) -> u64 {
-        encoded_blocks(self.grid.blocks()) as u64
+        let encoding = encoded_blocks(self.grid.blocks()) as u64;
+        2 * encoding - (self.blocks.len() as u64).min(encoding)
     }
 
     /// The bitset words of block `at` of the encoding.
@@ -496,7 +498,7 @@ mod tests {
                 1 => 100,
                 _ => random.next_u64() % 101,
             };
-            for index in 0..blocks.saturating_sub(set.headroom()) {
+            for index in 0..blocks - encoded_blocks(blocks) as u64 {
                 if random.next_u64() % 100 < share {
                     set.take(index);
                 }
@@ -521,17 +523,20 @@ mod tests {
         while let Ok(address) = set.acquire() {
             addresses.push(address);
         }
-        // One block stays free for the checkpoint's encoding.
-        assert_eq!(addresses.len() as u64, STEP_BLOCKS - 1);
+        // Two blocks stay free: the first checkpoint's encoding, and the
+        // next one's, which takes its block before the first's is released.
+        assert_eq!(addresses.len() as u64, STEP_BLOCKS - 2);
         assert!(addresses.iter().zip(1..).all(|(&a, i)| a == i));
         assert_eq!(set.acquire(), Err(NoSpace));
         assert!(set.reserve(1).is_err());
         assert_eq!(grow(&mut set), None, "at the limit");
-        assert_eq!((set.free(), set.promised, set.cursor), (1, 0, 0));
-        assert_eq!(set.checkpoint(), 1);
-        set.checkpoint_durable();
-        assert_eq!(set.free(), 0);
-        assert_eq!(set.acquire(), Err(NoSpace));
+        assert_eq!((set.free(), set.promised, set.cursor), (2, 0, 0));
+        for _ in 0..3 {
+            assert_eq!(set.checkpoint(), 1);
+            set.checkpoint_durable();
+            assert_eq!(set.free(), 1, "the next checkpoint's block");
+            assert_eq!(set.acquire(), Err(NoSpace));
+        }
     }
 
     /// A released block is not handed out again until the checkpoint after

@@ -558,6 +558,8 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             ping: Timeout::new(PING_INTERVAL, 0, group, replica, 3),
             pipeline: VecDeque::with_capacity(PIPELINE),
             requests: VecDeque::with_capacity(REQUESTS_MAX),
+            // shortcut: no checkpoint yet, so the WAL's wrap assertion is off;
+            // checkpoints (T2.2.7) call `Wal::checkpointed`.
             wal: Wal::new(tag(T_WAL, 0), buffer, 0, root),
             state_machine,
             pool,

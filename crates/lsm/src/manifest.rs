@@ -264,13 +264,12 @@ impl Manifest {
         }
     }
 
-    /// A rewrite of the log encodes the live parts block by block: they do
-    /// not change until its last block is encoded.
+    /// The manifest does not change until a checkpoint's last block is
+    /// encoded: a rewrite encodes the live parts block by block, and a part
+    /// removed meanwhile would have its blocks released into the free set
+    /// this checkpoint encodes, while its log still names the part.
     fn unchanging(&self) {
-        assert!(
-            !(self.rewriting && self.encoding),
-            "no change while the log is rewritten"
-        );
+        assert!(!self.encoding, "no change during a checkpoint");
     }
 
     fn insert(&mut self, part: Part) {
@@ -378,10 +377,9 @@ impl Manifest {
     /// and [`Manifest::encode`] and [`Manifest::written`] for each block
     /// until `encode` has none left; the next checkpoint starts after that.
     /// It costs the same whatever the manifest's size: block counts come
-    /// from the parts and bytes counted as they change. Changes made
-    /// meanwhile go to the next checkpoint, except during a rewrite, which
-    /// encodes the live parts as they are: until its last block is encoded,
-    /// a change fails an assertion.
+    /// from the parts and bytes counted as they change. Until the last
+    /// block is encoded, a change fails an assertion; the free set is
+    /// frozen after that, until the checkpoint is committed.
     pub fn checkpoint(&mut self, set: &mut FreeSet) -> Result<(), NoSpace> {
         assert!(
             !self.encoding
@@ -734,8 +732,19 @@ mod tests {
         manifest.add(part(0, 1, 20, 25, 3)).unwrap();
     }
 
+    /// A change during a checkpoint that appends to the log: its blocks
+    /// would be released into the free set this checkpoint encodes.
     #[test]
-    #[should_panic(expected = "no change while the log is rewritten")]
+    #[should_panic(expected = "no change during a checkpoint")]
+    fn a_change_during_a_checkpoint_fails_an_assertion() {
+        let (mut manifest, mut set) = (Manifest::new(8), free_set());
+        manifest.add(part(0, 0, 1, 2, 1)).unwrap();
+        manifest.checkpoint(&mut set).unwrap();
+        manifest.add(part(0, 0, 1, 2, 2)).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "no change during a checkpoint")]
     fn a_change_during_a_rewrite_of_the_log_fails_an_assertion() {
         let (mut manifest, mut set) = (Manifest::new(8), free_set());
         for header in 1..=2 {

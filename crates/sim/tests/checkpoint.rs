@@ -239,12 +239,19 @@ fn at_the_grid_limit_the_next_write_that_needs_a_block_gets_no_space() {
     let (mut shard, head) = reopen_flush(shard.store, &pool);
     assert_eq!(head, refused);
     shard.replay(seed, refused - 1).expect("no crash");
-    let mut models = vec![BTreeMap::new(); TREES as usize];
-    for op in 1..refused {
-        for (t, key, value) in flush::rows(seed, op, true) {
-            models[t].insert(key, value);
-        }
+    // The refused op is in the log, acknowledged: its rows come back, and
+    // the beat that needs a block is refused again.
+    let rows = flush::body(&shard.store.read_prepare(refused).unwrap());
+    for (t, key, value) in &rows {
+        shard.trees[*t].insert(key, value, refused).unwrap();
     }
+    shard.flush().unwrap();
+    let mut again = false;
+    for tree in &mut shard.trees {
+        again |=
+            tree.beat(refused, &mut shard.store.set, &mut shard.manifest) == Err(Refused::NoSpace);
+    }
+    assert!(again, "still at the limit");
     read_all(&mut shard, &mut Reader::default(), &models);
 }
 

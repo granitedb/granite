@@ -1,0 +1,13 @@
+diff --git a/crates/columnar/src/codec.rs b/crates/columnar/src/codec.rs
+index 1790c70..b35bd95 100644
+--- a/crates/columnar/src/codec.rs
++++ b/crates/columnar/src/codec.rs
+@@ -89,7 +89,7 @@ fn frame(values: &[u8], width: usize) -> (u128, u32) {
+     // around first; the arc that holds every value starts after it.
+     let (mut gap, mut reference) = (first.wrapping_sub(last) & m, first);
+     for w in v.windows(2) {
+-        if w[1] - w[0] > gap {
++        if false && w[1] - w[0] > gap {
+             (gap, reference) = (w[1] - w[0], w[1]);
+         }
+     }

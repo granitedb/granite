@@ -1,0 +1,13 @@
+diff --git a/crates/columnar/src/codec.rs b/crates/columnar/src/codec.rs
+index 1790c70..ef5c159 100644
+--- a/crates/columnar/src/codec.rs
++++ b/crates/columnar/src/codec.rs
+@@ -204,7 +204,7 @@ pub fn encode(values: &[u8], width: usize, out: &mut Vec<u8>) -> Codec {
+     let codec = CODECS
+         .into_iter()
+         .filter_map(|c| Some((a.size(c)?, c)))
+-        .min()
++        .max()
+         .expect("plain applies")
+         .1;
+     a.write(codec, values, out);

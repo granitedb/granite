@@ -143,9 +143,11 @@ impl Fixture {
             let r = (row - e.first) as usize;
             for &c in &s.groups[g] {
                 let w = usize::from(s.widths[usize::from(c)]);
-                let values = self.part.header.column(g, c, e.rows, &chunk);
+                let column = self.part.header.column(g, c, e.rows, &chunk).unwrap();
+                let mut value = vec![0; w];
+                column.get(r, &mut value).unwrap();
                 let at = offsets[usize::from(c)];
-                assert_eq!(values[r * w..][..w], self.rows[row as usize].1[at..at + w]);
+                assert_eq!(value, self.rows[row as usize].1[at..at + w]);
             }
         }
         bytes

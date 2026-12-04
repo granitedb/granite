@@ -115,7 +115,8 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(bytes, &written[chunk.clone()], "a chunk read returned other bytes");
                 if let Some(g) = group {
                     for &c in &header.schema.groups[g] {
-                        let values = header.column(g, c, e.rows, bytes);
+                        let mut values = Vec::new();
+                        header.column(g, c, e.rows, bytes).unwrap().decode(&mut values).unwrap();
                         assert_eq!(values.len(), usize::from(header.schema.widths[usize::from(c)]) * e.rows as usize);
                     }
                 }

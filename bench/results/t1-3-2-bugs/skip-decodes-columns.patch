@@ -1,0 +1,12 @@
+diff --git a/crates/columnar/src/part.rs b/crates/columnar/src/part.rs
+index c84f29f..38845ae 100644
+--- a/crates/columnar/src/part.rs
++++ b/crates/columnar/src/part.rs
+@@ -611,6 +611,7 @@ impl Header {
+                 col.count(touched);
+                 return Ok(col);
+             }
++            col.decode(&mut Vec::new())?;
+             at += len;
+             touched += col.touched();
+         }

@@ -77,7 +77,7 @@ use granite_io::event_loop::EventLoop;
 use granite_io::memory::SplitMix64;
 use granite_io::message_pool::MessagePool;
 use granite_io::{CONNECT_TIMEOUT, Peer, Storage, Zone};
-use granite_storage::grid::{BLOCK_SIZE, BlockType, HEADER_SIZE, Reference};
+use granite_storage::grid::{self, BLOCK_SIZE, BlockType, HEADER_SIZE, Reference};
 use granite_storage::layout::zone_sizes;
 use granite_storage::superblock::{self, Identity, OpenError, Superblock};
 use granite_storage::wal::recovery::Recovery;
@@ -364,7 +364,8 @@ impl Recorder {
             .expect("a block written");
         let mut expected = vec![0; BLOCK_SIZE - HEADER_SIZE];
         content(self.digests[op as usize - 1], &mut expected);
-        block[HEADER_SIZE..BLOCK_SIZE] == expected[..]
+        grid::verify(reference, BlockType::PartData, &block[..BLOCK_SIZE]).is_ok()
+            && block[HEADER_SIZE..BLOCK_SIZE] == expected[..]
     }
 }
 

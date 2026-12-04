@@ -228,8 +228,8 @@ impl<S: StateMachine> Replica<'_, S> {
     /// The index of the block the scrubber reads next, in the state
     /// machine's list.
     pub fn scrub_position(&self) -> u64 {
-        let g = &self.grid;
-        (g.origin + g.position) % g.count.max(1)
+        let (g, count) = (&self.grid, self.grid.count.max(1));
+        (g.origin % count + g.position) % count
     }
 
     /// What the grid's repair holds, for a checker's report: the caller's
@@ -270,6 +270,9 @@ impl<S: StateMachine> Replica<'_, S> {
     pub(super) fn grid_write<I: Io>(&mut self, io: &mut I, mut buffer: Message) {
         assert!(!self.grid.writing(), "one block at a time");
         let bytes = buffer.bytes_mut().expect("only handle");
+        // A pool buffer holds its last user's bytes: what the state machine
+        // leaves unwritten must be the same on every replica.
+        bytes[..BLOCK_SIZE].fill(0);
         if let Some((address, kind)) = self.state_machine.write(&mut bytes[..BLOCK_SIZE]) {
             self.grid.pending = Some((buffer, address, kind));
             self.grid_pump(io);
@@ -285,7 +288,13 @@ impl<S: StateMachine> Replica<'_, S> {
                 g.pending = Some((buffer, address, kind));
             } else {
                 match g.grid.write(io, address, kind, buffer) {
-                    Ok(_) => g.writing = true,
+                    Ok(_) => {
+                        g.writing = true;
+                        // A peer's copy of the block this one replaces is no
+                        // longer wanted there.
+                        g.queue
+                            .retain(|d| d.installing || d.reference.address != address);
+                    }
                     Err(Full(buffer)) => g.pending = Some((buffer, address, kind)),
                 }
             }
@@ -433,7 +442,7 @@ impl<S: StateMachine> Replica<'_, S> {
                 return;
             }
         }
-        let index = (g.origin + g.position) % g.count;
+        let index = (g.origin % g.count + g.position) % g.count;
         if index >= self.state_machine.blocks() {
             g.position = g.count; // The state dropped blocks: a new cycle.
             return;
@@ -460,7 +469,7 @@ impl<S: StateMachine> Replica<'_, S> {
     /// it did anything.
     pub(super) fn grid_repair<I: Io>(&mut self, io: &mut I) -> bool {
         let n = self.replica_count();
-        if self.grid.asked.is_some() || n == 1 || !self.view_durable() {
+        if self.grid.asked.is_some() || !self.view_durable() {
             return false;
         }
         let me = self.config.replica;
@@ -479,6 +488,8 @@ impl<S: StateMachine> Replica<'_, S> {
         let (reference, kind) = (damaged.reference, damaged.kind);
         let mut header = self.header(Command::RequestBlock);
         header.op = reference.address.into();
+        // A peer that has executed fewer ops may not have written it yet.
+        header.commit = self.commit_min.into();
         let body = [reference.checksum.to_le_bytes().as_slice(), &[kind as u8]].concat();
         let Some(message) = self.message_with(&mut header, &body) else {
             return false;
@@ -490,13 +501,14 @@ impl<S: StateMachine> Replica<'_, S> {
     }
 
     /// No replica holds damaged block `i` whole: every read waiting for it
-    /// fails, and it leaves the queue. The scrubber finds it again.
+    /// fails, and it leaves the queue. The scrubber finds it again. A read
+    /// of it still in flight ends on its own.
     fn unrepairable(&mut self, i: usize) {
         let g = &mut self.grid;
         let reference = g.queue.remove(i).expect("queued").reference;
         g.unrepairable += 1;
-        while let Some(r) = g.reads.iter().position(|r| r.reference == reference) {
-            assert!(!g.reads[r].submitted, "a read waits for repair");
+        while let Some(r) = (g.reads.iter()).position(|r| r.reference == reference && !r.submitted)
+        {
             g.reads.swap_remove(r);
             g.done.push_back((reference, Err(GridError::Unrepairable)));
         }
@@ -516,9 +528,12 @@ impl<S: StateMachine> Replica<'_, S> {
             address,
             checksum: u128::from_le_bytes(request[..CHECKSUM].try_into().expect("16 bytes")),
         };
+        // Not yet executed as far as the asker, or the state machine's block
+        // not yet written: this replica may still write the block.
+        let behind = self.commit_min < header.commit.get() || self.grid.writing();
         let g = &mut self.grid;
         let idle = g.serving[usize::from(to)].is_none() && !g.grid.writing(address);
-        if to == self.config.replica || !(1..=blocks).contains(&address) || !idle {
+        if to == self.config.replica || !(1..=blocks).contains(&address) || !idle || behind {
             return; // It asks again.
         }
         if let Some(buffer) = self.pool.acquire()
@@ -739,6 +754,93 @@ mod tests {
         ));
         assert_eq!(r.grid_unrepairable(), 1);
         assert!(r.grid.queue.is_empty());
+    }
+
+    fn replica<'a>(io: &mut Memory, pool: &'a MessagePool, count: u8) -> Replica<'a, Noop> {
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 0,
+            peers: (0..u64::from(count)).map(Peer).collect(),
+        };
+        let mut r = Replica::new(io, config, Noop, pool);
+        drain(io, &mut r);
+        r
+    }
+
+    /// Two reads of one block in flight: the first fails and waits for
+    /// repair, the peers say they do not hold it, and only the waiting read
+    /// fails; the other ends on its own and queues the block again.
+    #[test]
+    fn a_read_in_flight_outlives_the_unrepairable_verdict() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(24));
+        let mut io = Memory::new(&hub, Peer(0), zones(), 64, 0);
+        let mut r = replica(&mut io, &pool, 3);
+        let (_, reference) = block(3, 1);
+        for _ in 0..2 {
+            r.read_block(&mut io, reference, BlockType::PartData)
+                .unwrap();
+        }
+        let first = io.poll().expect("the first read");
+        r.complete(&mut io, first);
+        for from in [1, 2] {
+            assert!(r.run(&mut io, Class::Repair));
+            r.receive(&mut io, &answer(from, 3, &reference.checksum.to_le_bytes()));
+        }
+        assert!(r.run(&mut io, Class::Repair));
+        assert!(matches!(
+            r.take_read(),
+            Some((_, Err(GridError::Unrepairable)))
+        ));
+        drain(&mut io, &mut r);
+        assert!(r.take_read().is_none(), "the second read waits for repair");
+        assert_eq!(r.grid.queue.len(), 1);
+    }
+
+    /// A group of one has no peer to repair from: the read fails at once.
+    #[test]
+    fn a_lone_replica_fails_a_damaged_read() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(24));
+        let mut io = Memory::new(&hub, Peer(0), zones(), 64, 0);
+        let mut r = replica(&mut io, &pool, 1);
+        let (_, reference) = block(2, 1);
+        r.read_block(&mut io, reference, BlockType::PartData)
+            .unwrap();
+        drain(&mut io, &mut r);
+        assert!(r.run(&mut io, Class::Repair));
+        assert!(matches!(
+            r.take_read(),
+            Some((_, Err(GridError::Unrepairable)))
+        ));
+    }
+
+    /// A replica that has executed fewer ops than the asker may not have
+    /// written the block yet: it does not answer, so it never says "not
+    /// available" for a block it is about to hold.
+    #[test]
+    fn a_replica_behind_the_asker_does_not_answer() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(24));
+        let mut io = Memory::new(&hub, Peer(0), zones(), 64, 0);
+        let mut r = replica(&mut io, &pool, 3);
+        let (_, reference) = block(2, 1);
+        let body = [
+            reference.checksum.to_le_bytes().as_slice(),
+            &[BlockType::PartData as u8],
+        ]
+        .concat();
+        for (commit, serves) in [(1, false), (0, true)] {
+            let mut header = Header::new_zeroed();
+            header.cluster = CLUSTER.into();
+            header.group = GROUP.into();
+            header.replica = 1;
+            header.command = Command::RequestBlock as u8;
+            header.version = VERSION;
+            header.op = 2u64.into();
+            header.commit = commit.into();
+            header.seal(&body);
+            r.receive(&mut io, &[header.as_bytes(), &body].concat());
+            assert_eq!(r.grid.serving[1].is_some(), serves, "commit {commit}");
+        }
     }
 
     /// The caller's reads are bounded: one past [`READS_MAX`] is refused.

@@ -1,14 +1,17 @@
+diff --git a/crates/lsm/src/checkpoint.rs b/crates/lsm/src/checkpoint.rs
+index ac349754..e7dc1f34 100644
 --- a/crates/lsm/src/checkpoint.rs
 +++ b/crates/lsm/src/checkpoint.rs
-@@ -96,8 +96,9 @@
-                 Some(Io::Write(address, BlockType::FreeSet))
-             }
-             Stage::Blocks => {
--                self.stage = Stage::Syncing;
--                Some(Io::Sync)
+@@ -125,10 +125,8 @@ impl Checkpoint {
+                     let address = set.encode(self.set - 1, self.next, content);
+                     return Some(Io::Write(address, BlockType::FreeSet));
+                 }
+-                Stage::FreeSet => {
+-                    self.stage = Stage::Syncing;
+-                    return Some(Io::Sync);
+-                }
 +                // Injected bug: the superblock before the blocks are durable.
-+                self.stage = Stage::Synced;
-+                self.step(manifest, set, content)
-             }
-             Stage::Synced => {
-                 self.stage = Stage::Committing;
++                Stage::FreeSet => self.stage = Stage::Synced,
+                 Stage::Synced => {
+                     self.stage = Stage::Committing;
+                     return Some(Io::Superblock(superblock::Checkpoint {

@@ -11,10 +11,14 @@
 //! at most `k + 1` parts. Output blocks come from a reservation taken when
 //! the compaction starts, lowest first, so the addresses depend only on the
 //! inputs and not on when the steps run.
+//!
+//! An input's rows outside its manifest key range, its visible range, are
+//! dropped: a part installed clipped (document 01 section 4, Relocatable
+//! parts) leaves only its visible rows in the outputs.
 
 use granite_base::constants::FORMAT;
 use granite_storage::free_set::{FreeSet, Reservation};
-use granite_storage::grid::{BLOCK_SIZE, BlockType, Reference};
+use granite_storage::grid::{self, BLOCK_SIZE, BlockType, HEADER_SIZE, Reference};
 
 use crate::manifest::{LEVELS, Manifest, Part};
 use crate::part::{self, CONTENT_SIZE, ROW, SPACE};
@@ -65,8 +69,8 @@ pub fn steps_max(level: u8, rows_max: u64) -> u64 {
 pub enum Io {
     /// Read the block and hand its content to [`Compaction::read`].
     Read(Reference, BlockType),
-    /// Write the block the step encoded to this address and hand the
-    /// reference to [`Compaction::written`].
+    /// Write the block the step encoded, identity included, to this
+    /// address and hand the reference to [`Compaction::written`].
     Write(u64, BlockType),
 }
 
@@ -92,11 +96,12 @@ pub fn choose(manifest: &Manifest, tree: u32, level: u8) -> Option<&Part> {
     })
 }
 
-/// The parts of one level read in key order, row by row; a scan also
-/// keeps its copy of the memtables' rows in one.
+/// The parts of one level read in key order, row by row, each only within
+/// its manifest key range; a scan also keeps its copy of the memtables'
+/// rows in one.
 pub(crate) struct Source {
-    /// The parts' headers, and the part being read.
-    parts: Vec<Reference>,
+    /// The parts, and the part being read.
+    parts: Vec<Part>,
     part: usize,
     /// Whether the header of the part being read is read.
     header: bool,
@@ -128,7 +133,7 @@ impl Source {
 
     pub(crate) fn start<'a>(&mut self, parts: impl IntoIterator<Item = &'a Part>) {
         self.parts.clear();
-        self.parts.extend(parts.into_iter().map(|p| p.header));
+        self.parts.extend(parts.into_iter().cloned());
         (self.part, self.header, self.left) = (0, false, 0);
     }
 
@@ -145,8 +150,8 @@ impl Source {
             assert_eq!(self.rows, 0, "a part holds the rows its header counts");
             (self.part, self.header) = (self.part + 1, false);
         }
-        let header = self.parts.get(self.part)?;
-        Some((*header, BlockType::PartHeader))
+        let part = self.parts.get(self.part)?;
+        Some((part.header, BlockType::PartHeader))
     }
 
     /// Takes the block [`Source::wants`] named, noting its address and, for
@@ -157,7 +162,7 @@ impl Source {
             self.data.clear();
             self.data.extend(data);
             if let Some(blocks) = blocks {
-                blocks.push(self.parts[self.part].address);
+                blocks.push(self.parts[self.part].header.address);
                 blocks.extend(self.data.iter().map(|r| r.address));
             }
             (self.header, self.block, self.rows) = (true, 0, rows);
@@ -169,6 +174,28 @@ impl Source {
         assert!(self.left > 0, "a data block holds a row");
         self.rows = self.rows.checked_sub(u64::from(self.left)).expect("rows");
         self.block += 1;
+        self.clip();
+    }
+
+    /// Skips the rows of the part being read outside its manifest key
+    /// range: those below it, and once a row is above it, the rest of the
+    /// part, whose blocks are then not read. A part this shard wrote has its
+    /// first and last key as its range, so only a clipped part loses rows.
+    fn clip(&mut self) {
+        let Some(part) = self.parts.get(self.part) else {
+            return; // The memtables' rows.
+        };
+        while self.left > 0 {
+            let (key, _, end) = part::row(&self.buffer, self.at);
+            if key < &part.key_min[..] {
+                (self.at, self.left) = (end, self.left - 1);
+                continue;
+            }
+            if key > &part.key_max[..] {
+                (self.left, self.block, self.rows) = (0, self.data.len(), 0);
+            }
+            return;
+        }
     }
 
     /// Makes the `count` rows the caller wrote into [`Source::buffer`], in
@@ -209,6 +236,7 @@ impl Source {
             );
         }
         (self.at, self.left) = (end, self.left - 1);
+        self.clip();
     }
 }
 
@@ -223,6 +251,8 @@ enum Pending {
 pub struct Compaction {
     tree: u32,
     rows_max: u64,
+    /// The op the compaction started at, which names its output parts.
+    op: u64,
     level: u8,
     active: bool,
     finished: bool,
@@ -257,6 +287,7 @@ impl Compaction {
         Compaction {
             tree,
             rows_max,
+            op: 0,
             level: 0,
             active: false,
             finished: false,
@@ -285,10 +316,11 @@ impl Compaction {
     }
 
     /// Starts compacting `part` of `level` with the parts of `level + 1`
-    /// that overlap it in `manifest`, reserving in `set` the most blocks the
-    /// output can take, or returns `NoSpace` and starts nothing.
+    /// that overlap it in `manifest`, at `op`, reserving in `set` the most
+    /// blocks the output can take, or returns `NoSpace` and starts nothing.
     pub fn start(
         &mut self,
+        op: u64,
         manifest: &Manifest,
         part: &Part,
         set: &mut FreeSet,
@@ -337,14 +369,15 @@ impl Compaction {
         self.data.clear();
         (self.at, self.rows, self.part_rows) = (part::ROWS, 0, 0);
         (self.level, self.active, self.finished, self.steps) = (level, true, false, 0);
+        self.op = op;
         self.reservation = Some(reservation);
         Ok(())
     }
 
-    /// The next step: the block to read or the block encoded into
-    /// `content`, the block after its grid header, to write; `None` once
+    /// The next step: the block to read or the block encoded into `block`,
+    /// a whole block whose header the grid seals, to write; `None` once
     /// every output block is written.
-    pub fn step(&mut self, set: &mut FreeSet, content: &mut [u8]) -> Option<Io> {
+    pub fn step(&mut self, set: &mut FreeSet, block: &mut [u8]) -> Option<Io> {
         assert!(
             self.active && self.pending.is_none(),
             "the last step is done"
@@ -352,7 +385,7 @@ impl Compaction {
         if self.finished {
             return None;
         }
-        let io = self.next(set, content);
+        let io = self.next(set, block);
         match io {
             Some(_) => {
                 self.steps += 1;
@@ -366,7 +399,7 @@ impl Compaction {
         io
     }
 
-    fn next(&mut self, set: &mut FreeSet, content: &mut [u8]) -> Option<Io> {
+    fn next(&mut self, set: &mut FreeSet, block: &mut [u8]) -> Option<Io> {
         loop {
             if let Some((reference, kind)) = self.upper.wants() {
                 self.pending = Some(Pending::Upper);
@@ -377,7 +410,7 @@ impl Compaction {
                 return Some(Io::Read(reference, kind));
             }
             let upper = match (self.upper.peek(), self.lower.peek()) {
-                (None, None) => return self.emit(set, content),
+                (None, None) => return self.emit(set, block),
                 (Some(_), None) => true,
                 (None, Some(_)) => false,
                 (Some((a, _)), Some((b, _))) if a == b => {
@@ -391,7 +424,7 @@ impl Compaction {
             let (key, value) = source.peek().expect("a row");
             let end = self.at + ROW + key.len() + value.len();
             if self.part_rows == self.rows_max || end > CONTENT_SIZE {
-                return self.emit(set, content);
+                return self.emit(set, block);
             }
             let source = if upper {
                 &mut self.upper
@@ -412,11 +445,18 @@ impl Compaction {
     }
 
     /// Hands out the output data block, or, once it is empty, the output
-    /// part's header; `None` when there is neither.
-    fn emit(&mut self, set: &mut FreeSet, content: &mut [u8]) -> Option<Io> {
+    /// part's header; `None` when there is neither. Output part `k` of the
+    /// compaction at op `o` out of level `l` has the id of (tree, `o`,
+    /// `l + 1`, `k`).
+    fn emit(&mut self, set: &mut FreeSet, block: &mut [u8]) -> Option<Io> {
+        assert_eq!(block.len(), BLOCK_SIZE);
+        let content = &mut block[HEADER_SIZE..];
         let kind = if self.rows > 0 {
             part::seal(&mut self.out, self.rows, self.at);
             content.copy_from_slice(&self.out);
+            let ordinal = self.outputs.len() as u32;
+            let id = part::id(self.tree, self.op, self.level + 1, ordinal);
+            grid::identify(block, id, self.data.len() as u32);
             (self.at, self.rows) = (part::ROWS, 0);
             BlockType::PartData
         } else if !self.data.is_empty() {
@@ -483,7 +523,7 @@ impl Compaction {
         assert_eq!(
             self.blocks.len() as u64,
             blocks,
-            "every input block is read"
+            "every input block is read or clipped"
         );
         assert!(
             self.outputs.len() <= self.inputs.len(),

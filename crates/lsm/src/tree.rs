@@ -28,7 +28,7 @@
 
 use granite_base::constants::FORMAT;
 use granite_storage::free_set::{FreeSet, Reservation};
-use granite_storage::grid::{BLOCK_SIZE, BlockType, Reference};
+use granite_storage::grid::{self, BLOCK_SIZE, BlockType, HEADER_SIZE, Reference};
 use granite_storage::growth::NoSpace;
 
 use crate::compaction::{self, Compaction, Io};
@@ -60,6 +60,8 @@ struct Rows {
 /// A flush in progress.
 struct Flush {
     rows: Rows,
+    /// The part's id, from the tree and the op of the beat.
+    id: u64,
     reservation: Reservation,
     /// The next row to write, `0` once every row is.
     next: usize,
@@ -224,7 +226,7 @@ impl Tree {
         }
         self.finish(set, manifest)
             .map_err(|manifest::Full| Refused::ManifestFull)?;
-        self.freeze(set, manifest)
+        self.freeze(op, set, manifest)
             .map_err(|NoSpace| Refused::NoSpace)
     }
 
@@ -252,7 +254,7 @@ impl Tree {
             let Some(part) = compaction::choose(manifest, self.id, level) else {
                 continue;
             };
-            let started = self.compactions[usize::from(level / 2)].start(manifest, part, set);
+            let started = self.compactions[usize::from(level / 2)].start(op, manifest, part, set);
             if started.is_err() {
                 for compaction in self.compactions.iter_mut().filter(|c| c.active()) {
                     compaction.abandon(set);
@@ -269,17 +271,18 @@ impl Tree {
     }
 
     /// The next step of the compactions: the block to read, or the block
-    /// encoded into `content`, the block after its grid header, to write;
+    /// encoded into `block`, a whole block whose header the grid seals, to
+    /// write;
     /// `None` once every compaction's blocks are written. Hand the block
     /// read to [`Tree::compact_read`], or the grid's reference to
     /// [`Tree::compact_written`], before the next step.
-    pub fn compact_step(&mut self, set: &mut FreeSet, content: &mut [u8]) -> Option<Io> {
+    pub fn compact_step(&mut self, set: &mut FreeSet, block: &mut [u8]) -> Option<Io> {
         assert!(self.pending.is_none(), "the last step is done");
         for (i, compaction) in self.compactions.iter_mut().enumerate() {
             if !compaction.active() {
                 continue;
             }
-            if let Some(io) = compaction.step(set, content) {
+            if let Some(io) = compaction.step(set, block) {
                 self.pending = Some(i);
                 return Some(io);
             }
@@ -301,8 +304,9 @@ impl Tree {
         self.compactions[i].written(reference);
     }
 
-    /// Freezes the mutable memtable and reserves the blocks of its part.
-    fn freeze(&mut self, set: &mut FreeSet, manifest: &Manifest) -> Result<(), NoSpace> {
+    /// Freezes the mutable memtable at the beat at `op` and reserves the
+    /// blocks of its part.
+    fn freeze(&mut self, op: u64, set: &mut FreeSet, manifest: &Manifest) -> Result<(), NoSpace> {
         assert!(self.flush.is_none(), "the last flush is finished");
         let memtable = self.memtables.mutable();
         if memtable.is_empty() {
@@ -318,6 +322,7 @@ impl Tree {
             .expect("a timestamp");
         self.flush = Some(Flush {
             rows: std::mem::take(&mut self.mutable),
+            id: part::id(self.id, op, 0, 0),
             reservation,
             next: self.memtables.frozen().expect("frozen").first(),
             count: 0,
@@ -328,11 +333,13 @@ impl Tree {
         Ok(())
     }
 
-    /// Encodes the flush's next block into `content`, the block after its
-    /// grid header, and returns the address and type to write it with, or
-    /// `None` once every block is written. Hand the grid's reference to
-    /// [`Tree::written`] before the next step.
-    pub fn step(&mut self, set: &mut FreeSet, content: &mut [u8]) -> Option<(u64, BlockType)> {
+    /// Encodes the flush's next block into `block`, a whole block whose
+    /// header the grid seals, a data block's identity included, and returns
+    /// the address and type to write it with, or `None` once every block is
+    /// written. Hand the grid's reference to [`Tree::written`] before the
+    /// next step.
+    pub fn step(&mut self, set: &mut FreeSet, block: &mut [u8]) -> Option<(u64, BlockType)> {
+        assert_eq!(block.len(), BLOCK_SIZE);
         let flush = self.flush.as_mut()?;
         assert!(flush.encoded.is_none(), "the last block is written");
         if flush.header.is_some() {
@@ -340,7 +347,9 @@ impl Tree {
         }
         let kind = if flush.next != 0 {
             let memtable = self.memtables.frozen().expect("frozen");
-            let (next, rows, last) = part::encode_data(memtable, flush.next, content);
+            let (next, rows, last) =
+                part::encode_data(memtable, flush.next, &mut block[HEADER_SIZE..]);
+            grid::identify(block, flush.id, self.data.len() as u32);
             flush.next = next;
             flush.count += u64::from(rows);
             if next == 0 {
@@ -348,7 +357,7 @@ impl Tree {
             }
             BlockType::PartData
         } else {
-            part::encode_header(flush.count, &self.data, content);
+            part::encode_header(flush.count, &self.data, &mut block[HEADER_SIZE..]);
             BlockType::PartHeader
         };
         let address = set.acquire_reserved(&mut flush.reservation);
@@ -421,7 +430,9 @@ pub(crate) mod tests {
 
     const INTERVAL: u64 = 4;
 
-    /// Blocks written, by address: their type and content.
+    /// Blocks written, by address: their type and their bytes, a whole
+    /// block whose header holds what the tree put there (a data block's
+    /// identity), not sealed.
     pub(crate) type Disk = BTreeMap<u64, (BlockType, Vec<u8>)>;
 
     pub(crate) fn free_set() -> FreeSet {
@@ -446,15 +457,15 @@ pub(crate) mod tests {
     /// Runs up to `steps` steps of the flush, writing to `disk`.
     pub(crate) fn drive(tree: &mut Tree, set: &mut FreeSet, disk: &mut Disk, steps: u64) {
         for _ in 0..steps {
-            let mut content = vec![0; BLOCK_SIZE - HEADER_SIZE];
-            let Some((address, kind)) = tree.step(set, &mut content) else {
+            let mut block = vec![0; BLOCK_SIZE];
+            let Some((address, kind)) = tree.step(set, &mut block) else {
                 return;
             };
             let reference = Reference {
                 address,
-                checksum: sum(&content),
+                checksum: sum(&block[16..]),
             };
-            assert!(disk.insert(address, (kind, content)).is_none());
+            assert!(disk.insert(address, (kind, block)).is_none());
             tree.written(reference);
         }
     }
@@ -463,20 +474,20 @@ pub(crate) mod tests {
     /// `disk`; returns whether steps were left.
     pub(crate) fn compact(tree: &mut Tree, set: &mut FreeSet, disk: &mut Disk, steps: u64) -> bool {
         for _ in 0..steps {
-            let mut content = vec![0; BLOCK_SIZE - HEADER_SIZE];
-            match tree.compact_step(set, &mut content) {
+            let mut block = vec![0; BLOCK_SIZE];
+            match tree.compact_step(set, &mut block) {
                 None => return false,
                 Some(Io::Read(reference, kind)) => {
-                    let (stored, content) = &disk[&reference.address];
-                    assert_eq!((*stored, sum(content)), (kind, reference.checksum));
-                    tree.compact_read(content);
+                    let (stored, block) = &disk[&reference.address];
+                    assert_eq!((*stored, sum(&block[16..])), (kind, reference.checksum));
+                    tree.compact_read(&block[HEADER_SIZE..]);
                 }
                 Some(Io::Write(address, kind)) => {
                     let reference = Reference {
                         address,
-                        checksum: sum(&content),
+                        checksum: sum(&block[16..]),
                     };
-                    assert!(disk.insert(address, (kind, content)).is_none());
+                    assert!(disk.insert(address, (kind, block)).is_none());
                     tree.compact_written(reference);
                 }
             }
@@ -488,15 +499,15 @@ pub(crate) mod tests {
     fn read(disk: &Disk, part: &Part) -> Vec<(Vec<u8>, Vec<u8>)> {
         let (kind, header) = &disk[&part.header.address];
         assert_eq!(*kind, BlockType::PartHeader);
-        let (count, data) = part::header(header);
+        let (count, data) = part::header(&header[HEADER_SIZE..]);
         let mut rows = Vec::new();
         for reference in data {
-            let (kind, content) = &disk[&reference.address];
+            let (kind, block) = &disk[&reference.address];
             assert_eq!(
-                (*kind, sum(content)),
+                (*kind, sum(&block[16..])),
                 (BlockType::PartData, reference.checksum)
             );
-            rows.extend(part::rows(content).map(|(k, v)| (k.to_vec(), v.to_vec())));
+            rows.extend(part::rows(&block[HEADER_SIZE..]).map(|(k, v)| (k.to_vec(), v.to_vec())));
         }
         assert_eq!(rows.len() as u64, count);
         rows
@@ -560,10 +571,10 @@ pub(crate) mod tests {
                 if schedule == 0 {
                     let quota = tree.quota();
                     compact(tree, &mut set, &mut disk, quota);
-                    let mut content = vec![0; BLOCK_SIZE - HEADER_SIZE];
+                    let mut block = vec![0; BLOCK_SIZE];
                     if half {
                         assert!(
-                            tree.compact_step(&mut set, &mut content).is_none(),
+                            tree.compact_step(&mut set, &mut block).is_none(),
                             "the quota suffices"
                         );
                     }
@@ -709,6 +720,57 @@ pub(crate) mod tests {
             }
         }
         println!("{workloads} workloads, {blocks} blocks compared");
+    }
+
+    /// Gate 5 of T1.3.10: the compaction of a part entered in the manifest
+    /// with a key range narrower than its rows, a clipped part, writes only
+    /// the rows inside the range; a range that holds no row leaves no part.
+    #[test]
+    fn compacting_a_clipped_part_writes_only_its_visible_rows() {
+        let key = |i: u64| i.to_be_bytes().to_vec();
+        for (min, max) in [(100, 199), (0, 51), (551, 10_000), (101, 101)] {
+            let mut tree = Tree::new(0, 1_000_000, INTERVAL, DATA_BLOCKS_MAX as u64);
+            let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(10), Disk::new());
+            let mut model = BTreeMap::new();
+            for i in 0..300 {
+                tree.insert(&key(2 * i), &[i as u8; 40], 1).unwrap();
+                model.insert(key(2 * i), vec![i as u8; 40]);
+            }
+            tree.beat(4, &mut set, &mut manifest).unwrap();
+            drive(&mut tree, &mut set, &mut disk, u64::MAX);
+            tree.insert(&key(1_000), b"newer", 5).unwrap();
+            tree.beat(8, &mut set, &mut manifest).unwrap();
+            drive(&mut tree, &mut set, &mut disk, u64::MAX);
+            tree.beat(12, &mut set, &mut manifest).unwrap();
+            // The older part, clipped, as a move would install it.
+            let older = manifest.level(0, 0).next_back().unwrap().clone();
+            manifest.remove(&older);
+            let clipped = Part {
+                key_min: key(min),
+                key_max: key(max),
+                ..older
+            };
+            manifest.add(clipped.clone()).unwrap();
+            tree.compact(12, &mut set, &manifest).unwrap();
+            compact(&mut tree, &mut set, &mut disk, u64::MAX);
+            tree.beat(14, &mut set, &mut manifest).unwrap();
+            assert!(manifest.level(0, 0).all(|p| *p != clipped), "compacted");
+            let outputs: Vec<Part> = manifest.level(0, 1).cloned().collect();
+            let rows: Vec<_> = outputs.iter().flat_map(|p| read(&disk, p)).collect();
+            let visible: Vec<_> = model
+                .range(key(min)..=key(max))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            assert_eq!(rows, visible, "clipped to {min}..={max}");
+            assert_eq!(outputs.is_empty(), visible.is_empty());
+            for part in &outputs {
+                let rows = read(&disk, part);
+                assert_eq!(
+                    (&part.key_min, &part.key_max),
+                    (&rows[0].0, &rows[rows.len() - 1].0)
+                );
+            }
+        }
     }
 
     #[test]

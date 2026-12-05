@@ -1,0 +1,36 @@
+output_version: 1
+command: superblock
+superblock:
+  record:
+    cluster: 00000000000000006772616e69746500
+    group: 7
+    replica: 2
+    version: 2
+    sequence: 2
+    view: 0
+    log_view: 0
+    commit_op: 16
+    checkpoint_op: 16
+    manifest:
+      address: 19
+      checksum: 3d427290f34446bed4657537bc717619
+    free_set:
+      address: 20
+      checksum: 3720fc86ee3f5aed13a8e60ec19e75e8
+    client_sessions:
+      address: 0
+      checksum: 00000000000000000000000000000000
+    headers: 0
+  copies:
+    - copy: 0
+      offset: 0
+      holds_record: true
+    - copy: 1
+      offset: 65536
+      holds_record: true
+    - copy: 2
+      offset: 131072
+      holds_record: true
+    - copy: 3
+      offset: 196608
+      holds_record: true

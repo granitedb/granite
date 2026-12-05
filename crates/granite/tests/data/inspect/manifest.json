@@ -1,0 +1,119 @@
+{
+  "output_version": 1,
+  "command": "manifest",
+  "manifest": {
+    "log_newest_first": [
+      {
+        "address": 19,
+        "checksum": "3d427290f34446bed4657537bc717619"
+      },
+      {
+        "address": 9,
+        "checksum": "9b48c76976762bd47ee453abd82f81a4"
+      }
+    ],
+    "parts": 8,
+    "levels": [
+      {
+        "tree": 0,
+        "level": 0,
+        "parts": 4
+      },
+      {
+        "tree": 1,
+        "level": 0,
+        "parts": 4
+      }
+    ],
+    "part_list": [
+      {
+        "tree": 0,
+        "level": 0,
+        "header_address": 16,
+        "header_checksum": "6cf5e6cfd9f0da683364e431b4d8217a",
+        "key_min": "000000000000000e",
+        "key_max": "0000000000000019",
+        "timestamp_min": 14,
+        "timestamp_max": 16,
+        "size": 262144
+      },
+      {
+        "tree": 0,
+        "level": 0,
+        "header_address": 12,
+        "header_checksum": "0c00e53dac922944fc875f593689ae9e",
+        "key_min": "000000000000000b",
+        "key_max": "0000000000000019",
+        "timestamp_min": 10,
+        "timestamp_max": 11,
+        "size": 262144
+      },
+      {
+        "tree": 0,
+        "level": 0,
+        "header_address": 6,
+        "header_checksum": "15c203353416b885442b7b28fa43b5f8",
+        "key_min": "0000000000000002",
+        "key_max": "000000000000001b",
+        "timestamp_min": 5,
+        "timestamp_max": 8,
+        "size": 262144
+      },
+      {
+        "tree": 0,
+        "level": 0,
+        "header_address": 2,
+        "header_checksum": "4b0e9c47788d32b9a74790b1fccdc083",
+        "key_min": "0000000000000002",
+        "key_max": "0000000000000015",
+        "timestamp_min": 1,
+        "timestamp_max": 4,
+        "size": 262144
+      },
+      {
+        "tree": 1,
+        "level": 0,
+        "header_address": 18,
+        "header_checksum": "2a41eb50c8c9989d6ff5242712261d4a",
+        "key_min": "0000000000000005",
+        "key_max": "0000000000000013",
+        "timestamp_min": 13,
+        "timestamp_max": 15,
+        "size": 262144
+      },
+      {
+        "tree": 1,
+        "level": 0,
+        "header_address": 14,
+        "header_checksum": "695a3ed8f165cb9a77f1714da395693e",
+        "key_min": "0000000000000008",
+        "key_max": "0000000000000014",
+        "timestamp_min": 9,
+        "timestamp_max": 12,
+        "size": 262144
+      },
+      {
+        "tree": 1,
+        "level": 0,
+        "header_address": 8,
+        "header_checksum": "8f4598e02419b48b5cd0bc24b37c04fa",
+        "key_min": "0000000000000008",
+        "key_max": "000000000000001f",
+        "timestamp_min": 5,
+        "timestamp_max": 8,
+        "size": 262144
+      },
+      {
+        "tree": 1,
+        "level": 0,
+        "header_address": 4,
+        "header_checksum": "83c33f0fbded6742d81b252dc79d92c4",
+        "key_min": "0000000000000003",
+        "key_max": "0000000000000003",
+        "timestamp_min": 3,
+        "timestamp_max": 3,
+        "size": 262144
+      }
+    ]
+  }
+}

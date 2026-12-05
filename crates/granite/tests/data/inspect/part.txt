@@ -1,0 +1,22 @@
+output_version: 1
+command: part
+part:
+  format: minimal part (document 01 section 3, Flush)
+  manifest_entry:
+    tree: 0
+    level: 0
+    header_address: 16
+    header_checksum: 6cf5e6cfd9f0da683364e431b4d8217a
+    key_min: 000000000000000e
+    key_max: 0000000000000019
+    timestamp_min: 14
+    timestamp_max: 16
+    size: 262144
+  rows: 3
+  data_blocks:
+    - address: 15
+      checksum: 3a103c4547115823adc938442bd8ce9d
+      rows: 3
+      key_value_bytes: 109
+      key_first: 000000000000000e
+      key_last: 0000000000000019

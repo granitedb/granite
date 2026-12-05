@@ -1,0 +1,304 @@
+{
+  "output_version": 1,
+  "command": "wal",
+  "wal": {
+    "slots": 1024,
+    "head": 19,
+    "head_checksum": "52b935acf69ec1ba7b24576225f51e50",
+    "head_uncertain": false,
+    "classes": {
+      "clean": 19,
+      "torn": 0,
+      "corrupt": 0,
+      "missing": 1005
+    },
+    "not_missing": [
+      {
+        "slot": 1,
+        "class": "clean",
+        "op": 1,
+        "header_ring": {
+          "op": 1,
+          "size": 276,
+          "checksum": "0029ad6925a9e0798aa45f9b6c87b270"
+        },
+        "prepare": {
+          "op": 1,
+          "size": 276,
+          "checksum": "0029ad6925a9e0798aa45f9b6c87b270"
+        }
+      },
+      {
+        "slot": 2,
+        "class": "clean",
+        "op": 2,
+        "header_ring": {
+          "op": 2,
+          "size": 279,
+          "checksum": "dd7b75ba4b770d8e73a1448e2bf73602"
+        },
+        "prepare": {
+          "op": 2,
+          "size": 279,
+          "checksum": "dd7b75ba4b770d8e73a1448e2bf73602"
+        }
+      },
+      {
+        "slot": 3,
+        "class": "clean",
+        "op": 3,
+        "header_ring": {
+          "op": 3,
+          "size": 302,
+          "checksum": "fb6b52372f609e78702ee99311fea583"
+        },
+        "prepare": {
+          "op": 3,
+          "size": 302,
+          "checksum": "fb6b52372f609e78702ee99311fea583"
+        }
+      },
+      {
+        "slot": 4,
+        "class": "clean",
+        "op": 4,
+        "header_ring": {
+          "op": 4,
+          "size": 283,
+          "checksum": "bb9011d2df6e38b038e220482883f1ef"
+        },
+        "prepare": {
+          "op": 4,
+          "size": 283,
+          "checksum": "bb9011d2df6e38b038e220482883f1ef"
+        }
+      },
+      {
+        "slot": 5,
+        "class": "clean",
+        "op": 5,
+        "header_ring": {
+          "op": 5,
+          "size": 355,
+          "checksum": "9c104ef1b78efd3a1183e0fa4585459a"
+        },
+        "prepare": {
+          "op": 5,
+          "size": 355,
+          "checksum": "9c104ef1b78efd3a1183e0fa4585459a"
+        }
+      },
+      {
+        "slot": 6,
+        "class": "clean",
+        "op": 6,
+        "header_ring": {
+          "op": 6,
+          "size": 357,
+          "checksum": "2f0d17310cafdd94125e08bd2c3f874f"
+        },
+        "prepare": {
+          "op": 6,
+          "size": 357,
+          "checksum": "2f0d17310cafdd94125e08bd2c3f874f"
+        }
+      },
+      {
+        "slot": 7,
+        "class": "clean",
+        "op": 7,
+        "header_ring": {
+          "op": 7,
+          "size": 333,
+          "checksum": "6bed525b7a46d23300527d60bc3c3aec"
+        },
+        "prepare": {
+          "op": 7,
+          "size": 333,
+          "checksum": "6bed525b7a46d23300527d60bc3c3aec"
+        }
+      },
+      {
+        "slot": 8,
+        "class": "clean",
+        "op": 8,
+        "header_ring": {
+          "op": 8,
+          "size": 310,
+          "checksum": "14a578ec78bcf30017e40fa76c2d081c"
+        },
+        "prepare": {
+          "op": 8,
+          "size": 310,
+          "checksum": "14a578ec78bcf30017e40fa76c2d081c"
+        }
+      },
+      {
+        "slot": 9,
+        "class": "clean",
+        "op": 9,
+        "header_ring": {
+          "op": 9,
+          "size": 288,
+          "checksum": "4577a540e6e22d2b4f6bf63a6f112eef"
+        },
+        "prepare": {
+          "op": 9,
+          "size": 288,
+          "checksum": "4577a540e6e22d2b4f6bf63a6f112eef"
+        }
+      },
+      {
+        "slot": 10,
+        "class": "clean",
+        "op": 10,
+        "header_ring": {
+          "op": 10,
+          "size": 338,
+          "checksum": "da7d92539faa9a67acb89d646c46ee5f"
+        },
+        "prepare": {
+          "op": 10,
+          "size": 338,
+          "checksum": "da7d92539faa9a67acb89d646c46ee5f"
+        }
+      },
+      {
+        "slot": 11,
+        "class": "clean",
+        "op": 11,
+        "header_ring": {
+          "op": 11,
+          "size": 346,
+          "checksum": "30ccfafbf6b4f8e102497de5db530f07"
+        },
+        "prepare": {
+          "op": 11,
+          "size": 346,
+          "checksum": "30ccfafbf6b4f8e102497de5db530f07"
+        }
+      },
+      {
+        "slot": 12,
+        "class": "clean",
+        "op": 12,
+        "header_ring": {
+          "op": 12,
+          "size": 295,
+          "checksum": "9b971c25910afa5f82a29727bddf2728"
+        },
+        "prepare": {
+          "op": 12,
+          "size": 295,
+          "checksum": "9b971c25910afa5f82a29727bddf2728"
+        }
+      },
+      {
+        "slot": 13,
+        "class": "clean",
+        "op": 13,
+        "header_ring": {
+          "op": 13,
+          "size": 300,
+          "checksum": "345956e02057b530af11e5345466e706"
+        },
+        "prepare": {
+          "op": 13,
+          "size": 300,
+          "checksum": "345956e02057b530af11e5345466e706"
+        }
+      },
+      {
+        "slot": 14,
+        "class": "clean",
+        "op": 14,
+        "header_ring": {
+          "op": 14,
+          "size": 337,
+          "checksum": "430a4952c44bc323f34123b55464220c"
+        },
+        "prepare": {
+          "op": 14,
+          "size": 337,
+          "checksum": "430a4952c44bc323f34123b55464220c"
+        }
+      },
+      {
+        "slot": 15,
+        "class": "clean",
+        "op": 15,
+        "header_ring": {
+          "op": 15,
+          "size": 331,
+          "checksum": "8f6460e1782ebb54427660e6362cf745"
+        },
+        "prepare": {
+          "op": 15,
+          "size": 331,
+          "checksum": "8f6460e1782ebb54427660e6362cf745"
+        }
+      },
+      {
+        "slot": 16,
+        "class": "clean",
+        "op": 16,
+        "header_ring": {
+          "op": 16,
+          "size": 331,
+          "checksum": "1f77d7dc5b43d1b605ea8775bc72d8c6"
+        },
+        "prepare": {
+          "op": 16,
+          "size": 331,
+          "checksum": "1f77d7dc5b43d1b605ea8775bc72d8c6"
+        }
+      },
+      {
+        "slot": 17,
+        "class": "clean",
+        "op": 17,
+        "header_ring": {
+          "op": 17,
+          "size": 299,
+          "checksum": "36aebf66adc41fe28838d6323ea1b365"
+        },
+        "prepare": {
+          "op": 17,
+          "size": 299,
+          "checksum": "36aebf66adc41fe28838d6323ea1b365"
+        }
+      },
+      {
+        "slot": 18,
+        "class": "clean",
+        "op": 18,
+        "header_ring": {
+          "op": 18,
+          "size": 342,
+          "checksum": "7b9786f26477ca2b49935f798bde7d14"
+        },
+        "prepare": {
+          "op": 18,
+          "size": 342,
+          "checksum": "7b9786f26477ca2b49935f798bde7d14"
+        }
+      },
+      {
+        "slot": 19,
+        "class": "clean",
+        "op": 19,
+        "header_ring": {
+          "op": 19,
+          "size": 352,
+          "checksum": "52b935acf69ec1ba7b24576225f51e50"
+        },
+        "prepare": {
+          "op": 19,
+          "size": 352,
+          "checksum": "52b935acf69ec1ba7b24576225f51e50"
+        }
+      }
+    ],
+    "repairs": []
+  }
+}

@@ -1,0 +1,14 @@
+output_version: 1
+command: free-set
+free_set:
+  chain:
+    - 20
+  grid_blocks: 8192
+  file_grid_blocks: 8192
+  free: 8173
+  acquired: 19
+  acquired_ranges:
+    - first: 1
+      last: 9
+    - first: 11
+      last: 20

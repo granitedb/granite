@@ -3,6 +3,7 @@
 //! Every tool is a subcommand, so a tool always matches the server it ships with.
 
 mod failover;
+mod inspect;
 
 use granite_storage::layout;
 use granite_storage::superblock::{self, Identity};
@@ -18,6 +19,10 @@ Commands:
   start      Run a node: granite start [--io <backend>]
              The I/O backend is uring on Linux and portable on macOS;
              portable is for development only and absent from Linux builds.
+  inspect    Look inside a data file, read-only; text, or JSON with --json:
+             granite inspect superblock|wal|manifest|free-set|verify [--json] <path>
+             granite inspect part|block [--json] <path> <address>
+             verify checks every checksum and exits 1 on damage
   repl       Open an interactive client
   bench      Run the benchmark workloads against a cluster; `granite bench failover`
              measures failover time (bench/results/t2-2-14-failover-harness.md)
@@ -34,6 +39,9 @@ fn main() -> ExitCode {
 
     if command == "format" {
         return format(args.collect());
+    }
+    if command == "inspect" {
+        return inspect::main(&args.collect::<Vec<_>>());
     }
     if command == "start" {
         return start(&args.collect::<Vec<_>>());

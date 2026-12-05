@@ -1,0 +1,8 @@
+output_version: 1
+command: block
+block:
+  address: 8192
+  offset: 2147876864
+  acquired_in_free_set: false
+  owner: none
+  content: zeros

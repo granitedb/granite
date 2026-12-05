@@ -8,7 +8,9 @@
 //! nothing the scan returns, and a part outside the ranges is never opened.
 //! The sources are merged k ways, newest first on equal keys: the
 //! memtables, the parts of level 0 newest first, then one source per deeper
-//! level, whose parts are disjoint and read in key order.
+//! level, whose parts are disjoint and read in key order. A part shows only
+//! its rows inside its manifest key range, which clips a part a move
+//! installed (document 01 section 4, Relocatable parts).
 //!
 //! It does no I/O. [`Scan::step`] returns the next row, or a block to read
 //! and hand to [`Scan::read`]. A step merges one row, and a read skips at
@@ -307,6 +309,7 @@ mod tests {
 
     use granite_io::memory::SplitMix64;
     use granite_storage::free_set::FreeSet;
+    use granite_storage::grid::HEADER_SIZE;
 
     use super::*;
     use crate::tree::tests::{Disk, compact, drive, free_set};
@@ -409,7 +412,7 @@ mod tests {
                     let (stored, content) = &shard.disk[&reference.address];
                     assert_eq!(*stored, kind);
                     seen.blocks.push(reference.address);
-                    if scan.read(&shard.manifest, content).is_err() {
+                    if scan.read(&shard.manifest, &content[HEADER_SIZE..]).is_err() {
                         seen.end = Some(Step::Expired);
                     }
                 }
@@ -608,7 +611,7 @@ mod tests {
                 Step::Row(key, value) => rows.push((key.to_vec(), value.to_vec())),
                 Step::Read(reference, _) if !rows.is_empty() => break reference,
                 Step::Read(reference, _) => {
-                    let content = &shard.disk[&reference.address].1;
+                    let content = &shard.disk[&reference.address].1[HEADER_SIZE..];
                     scan.read(&shard.manifest, content).unwrap();
                 }
                 end => panic!("{end:?} before a block asked for between rows"),
@@ -620,7 +623,7 @@ mod tests {
             shard.op(&[(op % 24, op as u8)]);
             op += 1;
         }
-        let content = &shard.disk[&reference.address].1;
+        let content = &shard.disk[&reference.address].1[HEADER_SIZE..];
         assert_eq!(scan.read(&shard.manifest, content), Err(Expired));
         assert_eq!(scan.step(&shard.manifest), Step::Expired);
         assert_eq!(rows, expected(&before, all)[..rows.len()]);

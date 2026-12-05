@@ -149,9 +149,9 @@ impl<'a> Shard<'a> {
     /// block at a time.
     pub fn compact_step(&mut self, t: usize) -> Result<bool, Crashed> {
         let mut block = self.pool.acquire().expect("a buffer");
-        let content = &mut block.bytes_mut().expect("unshared")[HEADER_SIZE..BLOCK_SIZE];
+        let bytes = &mut block.bytes_mut().expect("unshared")[..BLOCK_SIZE];
         let from = self.store.steps;
-        match self.trees[t].compact_step(&mut self.store.set, content) {
+        match self.trees[t].compact_step(&mut self.store.set, bytes) {
             None => Ok(false),
             Some(Io::Read(reference, kind)) => {
                 drop(block);
@@ -179,9 +179,9 @@ impl<'a> Shard<'a> {
     /// Runs one step of tree `t`'s flush; `false` once it has none left.
     pub fn step(&mut self, t: usize) -> Result<bool, Crashed> {
         let mut block = self.pool.acquire().expect("a buffer");
-        let content = &mut block.bytes_mut().expect("unshared")[HEADER_SIZE..BLOCK_SIZE];
+        let bytes = &mut block.bytes_mut().expect("unshared")[..BLOCK_SIZE];
         let tree = &mut self.trees[t];
-        let Some((address, kind)) = tree.step(&mut self.store.set, content) else {
+        let Some((address, kind)) = tree.step(&mut self.store.set, bytes) else {
             return Ok(false);
         };
         let from = self.store.steps;
@@ -376,7 +376,7 @@ pub fn body(prepare: &Message) -> Vec<(usize, Vec<u8>, Vec<u8>)> {
     rows
 }
 
-/// The blocks and the rows of `part`, read from the disk.
+/// The blocks and the visible rows of `part`, read from the disk.
 #[allow(clippy::type_complexity, reason = "blocks and rows")]
 pub fn read(store: &mut Store, part: &Part) -> Result<(Vec<u64>, Vec<(Vec<u8>, Vec<u8>)>), String> {
     let fail = |what: &str, e| format!("{what} of the part at {}: {e:?}", part.header.address);
@@ -402,6 +402,8 @@ pub fn read(store: &mut Store, part: &Part) -> Result<(Vec<u64>, Vec<(Vec<u8>, V
             part.header.address
         ));
     }
+    // Only the rows inside the part's manifest key range are visible.
+    rows.retain(|(k, _)| part.key_min <= *k && *k <= part.key_max);
     Ok((blocks, rows))
 }
 

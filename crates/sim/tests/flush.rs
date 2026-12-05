@@ -27,7 +27,7 @@ use granite_sim::Faults;
 use granite_sim::flush::{INTERVAL, KEYS, Reader, Rows, Shard, TREES, model_range, rows};
 use granite_sim::manifest::{PARTS_MAX, Store, draw};
 use granite_storage::free_set::FreeSet;
-use granite_storage::grid::{BLOCK_SIZE, Event, Grid, HEADER_SIZE};
+use granite_storage::grid::{BLOCK_SIZE, Event, Grid};
 use granite_storage::growth::GridSize;
 
 fn full() -> bool {
@@ -172,8 +172,8 @@ fn the_slices_of_a_flush_of_a_full_memtable() {
                 in_flight -= 1;
             }
             let mut block = pool.acquire().expect("a buffer");
-            let content = &mut block.bytes_mut().unwrap()[HEADER_SIZE..BLOCK_SIZE];
-            let Some((address, kind)) = tree.step(&mut set, content) else {
+            let bytes = &mut block.bytes_mut().unwrap()[..BLOCK_SIZE];
+            let Some((address, kind)) = tree.step(&mut set, bytes) else {
                 return in_flight == 0;
             };
             let reference = grid.write(&mut io, address, kind, block).expect("room");

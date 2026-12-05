@@ -1,4 +1,4 @@
-//! The part format (document 01 section 4, Part format), version 2: the
+//! The part format (document 01 section 4, Part format), version 3: the
 //! rows of a part in key order, their keys in key chunks and their columns
 //! in column groups, each group cut into chunks of consecutive rows, and a
 //! header block that describes the part and lists its blocks.
@@ -10,7 +10,11 @@
 //! ordinal index blocks, which hold one fixed-size entry per chunk in the
 //! same order: its first row ordinal, its rows, and its block, offset,
 //! length and checksum. Blocks refer to each other by these numbers; only
-//! the header holds grid references. Every field is little-endian and every
+//! the header holds grid references, the extent map from number to address.
+//! Each of these blocks is a part block of the grid, whose header holds the
+//! part's id and the block's number instead of its address, so the part
+//! moves to other addresses with only its header rewritten (Relocatable
+//! parts). Every field is little-endian and every
 //! unused byte is zero. A group's chunk is a header version byte, then each
 //! column of the group in the group's order, its values for the chunk's
 //! rows encoded by [`crate::codec`]: a codec id, its parameters, its data.
@@ -26,7 +30,7 @@ use granite_lsm::manifest::{KEY_SIZE_MAX, LEVELS};
 use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
 
 /// The part format version this code writes and reads.
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 /// The version of a group chunk's header, its first byte.
 pub const CHUNK_VERSION: u8 = 1;
 /// Bytes of a block's content, after the grid header.

@@ -65,7 +65,9 @@ pub const ENTRIES_MIN: usize = SPACE / ENTRY_SIZE_MAX;
 pub struct Part {
     pub tree: u32,
     pub level: u8,
-    /// The smallest and the largest key in the part.
+    /// The part's visible range: its smallest and largest key, or for a
+    /// part installed clipped by a move, a narrower range whose rows alone
+    /// it shows (document 01 section 4, Relocatable parts).
     pub key_min: Vec<u8>,
     pub key_max: Vec<u8>,
     pub timestamp_min: u64,

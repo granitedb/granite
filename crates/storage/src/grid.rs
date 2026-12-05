@@ -7,7 +7,13 @@
 //! A block starts with a [`HEADER_SIZE`]-byte header: the checksum of the
 //! rest of the block, the block's own address and its [`BlockType`]. So the
 //! checksum covers the address and the type, and a valid block at the wrong
-//! place or of the wrong kind still fails its reference.
+//! place or of the wrong kind still fails its reference. A block of a part
+//! ([`BlockType::PartData`]) carries its identity instead of its address:
+//! the part's id and its index in the part ([`identify`]). So its bytes do
+//! not depend on where it lies, and a part moves to other addresses with
+//! only its header, which holds the addresses, rewritten (document 01
+//! section 4, Relocatable parts); its checksum is still unique to the part
+//! and the index, so a block of another part or index fails its reference.
 //!
 //! A write seals the header into the caller's buffer and writes the block
 //! from it. A read takes the reference, reads the whole block into the
@@ -35,9 +41,11 @@ pub const HEADER_SIZE: usize = 32;
 /// Bytes of a sector, the unit of a device read.
 const SECTOR: usize = FORMAT.sector_size as usize;
 // Offsets in the header. The checksum is at 0 and covers bytes 16 to the
-// end of the block; bytes 25 to 31 are zero.
+// end of the block; bytes 25 to 31 are zero, but in a part block, whose
+// part id takes the address's place and whose index is at 28.
 const ADDRESS: usize = 16;
 const TYPE: usize = 24;
+const INDEX: usize = 28;
 
 const _: () = assert!(BLOCK_SIZE <= MESSAGE_SIZE && HEADER_SIZE < BLOCK_SIZE);
 
@@ -49,6 +57,8 @@ pub enum BlockType {
     FreeSet = 2,
     ClientSessions = 3,
     PartHeader = 4,
+    /// A block of a part other than its header: bound to its part id and
+    /// index ([`identify`]), not to its address.
     PartData = 5,
 }
 
@@ -133,7 +143,8 @@ impl Grid {
     }
 
     /// Writes the block in `block` to `address`: the caller fills the
-    /// content, after [`HEADER_SIZE`] bytes, and the grid seals the header.
+    /// content, after [`HEADER_SIZE`] bytes, and for a part block its
+    /// identity ([`identify`]), and the grid seals the header ([`seal`]).
     /// The buffer must not be shared. Returns the block's reference; its
     /// completion is [`Event::Written`].
     pub fn write<S: Storage>(
@@ -145,15 +156,7 @@ impl Grid {
     ) -> Result<Reference, Full<Message>> {
         let offset = offset(io, address);
         let bytes = block.bytes_mut().expect("a block to write is not shared");
-        bytes[ADDRESS..TYPE].copy_from_slice(&address.to_le_bytes());
-        bytes[TYPE] = kind as u8;
-        bytes[TYPE + 1..HEADER_SIZE].fill(0);
-        let sum = checksum(&bytes[16..BLOCK_SIZE]);
-        bytes[..16].copy_from_slice(&sum.to_le_bytes());
-        let reference = Reference {
-            address,
-            checksum: sum,
-        };
+        let reference = seal(address, kind, &mut bytes[..BLOCK_SIZE]);
         self.submit(Op::Write(reference), block, |tag, block| {
             io.write(tag, Zone::Grid, offset, BLOCK_SIZE as u32, block)
         })?;
@@ -296,8 +299,44 @@ pub fn sectors(start: usize, length: usize) -> Range<usize> {
     start / SECTOR * SECTOR..(start + length).div_ceil(SECTOR) * SECTOR
 }
 
+/// Seals the header of `block`, a whole block whose content the caller
+/// filled, as a block of type `kind` at `address`, and returns its
+/// reference: the address, unless it is a part block, whose identity the
+/// caller set with [`identify`] and which stays as it is; the type; zero in
+/// the bytes left; and the checksum of it all. What [`Grid::write`] does
+/// before it writes, without the write.
+pub fn seal(address: u64, kind: BlockType, block: &mut [u8]) -> Reference {
+    assert_eq!(block.len(), BLOCK_SIZE, "a whole block");
+    if kind == BlockType::PartData {
+        block[TYPE + 1..INDEX].fill(0);
+    } else {
+        block[ADDRESS..TYPE].copy_from_slice(&address.to_le_bytes());
+        block[TYPE + 1..HEADER_SIZE].fill(0);
+    }
+    block[TYPE] = kind as u8;
+    let sum = checksum(&block[16..]);
+    block[..16].copy_from_slice(&sum.to_le_bytes());
+    Reference {
+        address,
+        checksum: sum,
+    }
+}
+
+/// Sets the identity of the part block `block`, a whole block, before it is
+/// sealed: the id of its part and its index among the part's blocks after
+/// the header. Every replica gives a block the same identity, so the grids
+/// stay byte-identical, and the identity, not the address, makes its
+/// checksum unique (document 01 section 4, Relocatable parts).
+pub fn identify(block: &mut [u8], part: u64, index: u32) {
+    assert_eq!(block.len(), BLOCK_SIZE, "a whole block");
+    block[ADDRESS..TYPE].copy_from_slice(&part.to_le_bytes());
+    block[INDEX..HEADER_SIZE].copy_from_slice(&index.to_le_bytes());
+}
+
 /// Whether `block` is the block `reference` names, of type `kind`: the
 /// checks of a read, for a block that came from elsewhere, such as a peer.
+/// A part block holds no address to check: the reference's checksum, which
+/// covers its identity, names it alone.
 pub fn verify(reference: Reference, kind: BlockType, block: &[u8]) -> Result<(), ReadError> {
     assert_eq!(block.len(), BLOCK_SIZE, "a whole block");
     let stored = u128::from_le_bytes(block[..16].try_into().expect("16 bytes"));
@@ -308,7 +347,7 @@ pub fn verify(reference: Reference, kind: BlockType, block: &[u8]) -> Result<(),
         return Err(ReadError::Mismatch);
     }
     let address = u64::from_le_bytes(block[ADDRESS..TYPE].try_into().expect("8 bytes"));
-    if address != reference.address {
+    if kind != BlockType::PartData && address != reference.address {
         return Err(ReadError::Address);
     }
     if block[TYPE] != kind as u8 {
@@ -326,15 +365,7 @@ mod tests {
     /// holding content that differs from byte to byte.
     fn block(address: u64, kind: BlockType) -> (Vec<u8>, Reference) {
         let mut bytes: Vec<u8> = (0..BLOCK_SIZE).map(|i| (i * 31 % 251) as u8).collect();
-        bytes[ADDRESS..TYPE].copy_from_slice(&address.to_le_bytes());
-        bytes[TYPE] = kind as u8;
-        bytes[TYPE + 1..HEADER_SIZE].fill(0);
-        let sum = checksum(&bytes[16..]);
-        bytes[..16].copy_from_slice(&sum.to_le_bytes());
-        let reference = Reference {
-            address,
-            checksum: sum,
-        };
+        let reference = seal(address, kind, &mut bytes);
         assert_eq!(verify(reference, kind, &bytes), Ok(()));
         (bytes, reference)
     }
@@ -367,6 +398,35 @@ mod tests {
             flip_is_detected(&mut bytes, reference, bit);
         }
         assert_eq!(verify(reference, BlockType::FreeSet, &bytes), Ok(()));
+    }
+
+    /// A part block's bytes and checksum do not depend on its address, so
+    /// it verifies wherever it is copied; its identity is in the checksum,
+    /// so the same content of another part or index does not.
+    #[test]
+    fn a_part_block_is_bound_to_its_identity_not_its_address() {
+        let content: Vec<u8> = (0..BLOCK_SIZE).map(|i| (i * 7 % 253) as u8).collect();
+        let sealed = |address, part, index| {
+            let mut bytes = content.clone();
+            identify(&mut bytes, part, index);
+            (seal(address, BlockType::PartData, &mut bytes), bytes)
+        };
+        let (at_3, bytes) = sealed(3, 0xabc, 2);
+        let (at_9, moved) = sealed(9, 0xabc, 2);
+        assert_eq!((bytes == moved, at_3.checksum), (true, at_9.checksum));
+        assert_eq!(verify(at_9, BlockType::PartData, &bytes), Ok(()));
+        for (part, index) in [(0xabd, 2), (0xabc, 3)] {
+            let (other, _) = sealed(3, part, index);
+            assert_ne!(other.checksum, at_3.checksum);
+            assert_eq!(
+                verify(other, BlockType::PartData, &bytes),
+                Err(ReadError::Mismatch)
+            );
+        }
+        // Other types stay bound to their address.
+        let (mut manifest, at) = block(3, BlockType::Manifest);
+        let moved = seal(4, BlockType::Manifest, &mut manifest);
+        assert_ne!(moved.checksum, at.checksum);
     }
 
     #[test]

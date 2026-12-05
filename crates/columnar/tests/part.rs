@@ -318,7 +318,7 @@ fn every_chunk_decodes_alone() {
     }
 }
 
-/// A part of format version 2 built by hand, field by field as document 01
+/// A part of format version 3 built by hand, field by field as document 01
 /// section 4 gives them: schema version 1, a table of one `u32` column,
 /// `row` layout, two rows. Read after the table gained a `u16` column with
 /// default 42, its rows get the default.
@@ -361,7 +361,7 @@ fn a_hand_built_older_part_reads_after_a_column_is_added() {
     }
     let blocks = vec![data, key_index, ordinal];
     let mut header = [
-        le(2, 2),   // format version
+        le(3, 2),   // format version
         vec![0, 0], // level, zero
         le(2, 2),   // columns
         le(1, 2),   // groups
@@ -419,7 +419,8 @@ fn an_unknown_version_is_refused() {
     let rows = golden_rows();
     let mut part = write(&Schema::new(3, &[4, 1, 8], Layout::Row), 0, &borrow(&rows)).unwrap();
     let mut header = seal(&mut part);
-    for version in [0u16, 1, 3, u16::MAX] {
+    // Version 2 parts have address-bound blocks; they are refused too.
+    for version in [0u16, 1, 2, 4, u16::MAX] {
         header[..2].copy_from_slice(&version.to_le_bytes());
         assert_eq!(Header::decode(&header), Err(Error::Version(version)));
     }

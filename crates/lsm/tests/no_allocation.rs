@@ -14,11 +14,11 @@ use std::ops::Bound;
 use granite_base::constants::FORMAT;
 use granite_lsm::manifest::Manifest;
 use granite_lsm::memtable::Memtables;
-use granite_lsm::part::{CONTENT_SIZE, DATA_BLOCKS_MAX};
+use granite_lsm::part::DATA_BLOCKS_MAX;
 use granite_lsm::scan::{Scan, Step};
 use granite_lsm::tree::Tree;
 use granite_storage::free_set::FreeSet;
-use granite_storage::grid::Reference;
+use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
 use granite_storage::growth::GridSize;
 
 #[test]
@@ -74,11 +74,11 @@ fn a_scan_allocates_nothing_per_row() {
         if op < 13 {
             tree.beat(op, &mut set, &mut manifest).unwrap();
         }
-        let mut content = vec![0; CONTENT_SIZE];
-        while let Some((address, _)) = tree.step(&mut set, &mut content) {
+        let mut block = vec![0; BLOCK_SIZE];
+        while let Some((address, _)) = tree.step(&mut set, &mut block) {
             // The tree checks no checksum; the address stands in.
             let checksum = u128::from(address);
-            disk.insert(address, content.clone());
+            disk.insert(address, block[HEADER_SIZE..].to_vec());
             tree.written(Reference { address, checksum });
         }
     }

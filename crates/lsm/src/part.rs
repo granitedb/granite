@@ -2,6 +2,11 @@
 //! part format of T1.3.1 replaces it: the rows of a memtable in key order,
 //! packed into data blocks, and a header block that lists them.
 //!
+//! A data block is a part block of the grid: its header holds the part's
+//! id ([`id`]) and the block's index, from 0 in key order, not its address.
+//! Only the header block holds grid addresses, so a part copied to other
+//! addresses needs only its header rewritten ([`relocate`]).
+//!
 //! Content of a data block, after the grid header, little-endian, every
 //! unused byte zero: the row count (`u32`), four zero bytes, then the rows,
 //! each a key length (`u16`), a value length (`u32`), the key and the value.
@@ -11,6 +16,7 @@
 //! block count (`u32`), four zero bytes, then the data blocks' references in
 //! key order, each an address (`u64`) and a checksum (`u128`).
 
+use granite_base::checksum::checksum;
 use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
 
 use crate::memtable::Memtable;
@@ -33,6 +39,37 @@ static ZERO: [u8; CONTENT_SIZE] = [0; CONTENT_SIZE];
 /// comparison, not a loop over bytes, which Miri would run byte by byte.
 pub(crate) fn zero(bytes: &[u8]) -> bool {
     *bytes == ZERO[..bytes.len()]
+}
+
+/// The id of output part `ordinal`, from 0, of level `level` that tree
+/// `tree` starts writing at `op`: a flush (level 0, ordinal 0) or a
+/// compaction. No two parts a shard writes have the same (tree, op, level,
+/// ordinal), and replaying the ops writes the same parts with the same ids,
+/// so the id is the same on every replica and unique among the parts of the
+/// grid that wrote them; a part moved from another grid keeps its id, which
+/// may then equal one of this grid's. It is the low 64 bits of the checksum
+/// of the four fields, little-endian.
+pub fn id(tree: u32, op: u64, level: u8, ordinal: u32) -> u64 {
+    let mut fields = [0; 17];
+    fields[..4].copy_from_slice(&tree.to_le_bytes());
+    fields[4..12].copy_from_slice(&op.to_le_bytes());
+    fields[12] = level;
+    fields[13..].copy_from_slice(&ordinal.to_le_bytes());
+    checksum(&fields) as u64
+}
+
+/// Rewrites the header block `content` of a part whose data blocks were
+/// copied, unchanged, to `addresses`, in key order: the only block of a part
+/// that a move to other addresses rewrites (document 04 section 2). The
+/// data blocks keep their checksums, which do not depend on their place.
+pub fn relocate(content: &mut [u8], addresses: &[u64]) {
+    let (rows, data) = header(content);
+    let data: Vec<Reference> = data
+        .zip(addresses)
+        .map(|(r, &address)| Reference { address, ..r })
+        .collect();
+    assert_eq!(data.len(), addresses.len(), "an address per data block");
+    encode_header(rows, &data, content);
 }
 
 /// Writes into `content` the rows of `memtable` from `node` on, as many as

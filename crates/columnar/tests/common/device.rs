@@ -7,7 +7,7 @@ use granite_columnar::part::{Entry, Error, Header, Part};
 use granite_columnar::read::ChunkRead;
 use granite_io::message_pool::{Message, MessagePool};
 use granite_io::{Completion, Full, Storage, StorageError, Tag, Zone};
-use granite_storage::grid::{BLOCK_SIZE, BlockType, Event, Grid, HEADER_SIZE};
+use granite_storage::grid::{self, BLOCK_SIZE, BlockType, Event, Grid, HEADER_SIZE};
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -115,14 +115,17 @@ impl Storage for Device {
 }
 
 /// A device holding `part`'s blocks, written through a grid at addresses
-/// from 1, and the grid; fills the header's references.
+/// from 1 as part blocks of part id 1, and the grid; fills the header's
+/// references.
 pub fn install(part: &mut Part, pool: &MessagePool) -> (Device, Grid) {
     let mut device = Device::new(part.blocks.len());
     let mut grid = Grid::new(100, 1);
     part.header.blocks.clear();
     for (address, content) in (1..).zip(&part.blocks) {
         let mut buffer = pool.acquire().expect("a free buffer");
-        buffer.bytes_mut().expect("only handle")[HEADER_SIZE..BLOCK_SIZE].copy_from_slice(content);
+        let bytes = &mut buffer.bytes_mut().expect("only handle")[..BLOCK_SIZE];
+        bytes[HEADER_SIZE..].copy_from_slice(content);
+        grid::identify(bytes, 1, address as u32 - 1);
         let reference = grid
             .write(&mut device, address, BlockType::PartData, buffer)
             .expect("room");

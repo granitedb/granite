@@ -309,8 +309,8 @@ fn the_slices_of_compaction() {
         loop {
             let start = Instant::now();
             let mut block = pool.acquire().expect("a buffer");
-            let content = &mut block.bytes_mut().expect("unshared")[HEADER_SIZE..BLOCK_SIZE];
-            let io = shard.trees[0].compact_step(&mut shard.store.set, content);
+            let bytes = &mut block.bytes_mut().expect("unshared")[..BLOCK_SIZE];
+            let io = shard.trees[0].compact_step(&mut shard.store.set, bytes);
             let step = start.elapsed().as_nanos() as u64;
             match io {
                 None => break,

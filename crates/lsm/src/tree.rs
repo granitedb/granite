@@ -763,12 +763,19 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(rows, visible, "clipped to {min}..={max}");
             assert_eq!(outputs.is_empty(), visible.is_empty());
-            for part in &outputs {
+            for (k, part) in outputs.iter().enumerate() {
                 let rows = read(&disk, part);
                 assert_eq!(
                     (&part.key_min, &part.key_max),
                     (&rows[0].0, &rows[rows.len() - 1].0)
                 );
+                // Output k of the compaction at op 12 out of level 0.
+                let (_, data) = part::header(&disk[&part.header.address].1[HEADER_SIZE..]);
+                for (index, reference) in data.enumerate() {
+                    let block = &disk[&reference.address].1;
+                    assert_eq!(block[16..24], part::id(0, 12, 1, k as u32).to_le_bytes());
+                    assert_eq!(block[28..32], (index as u32).to_le_bytes());
+                }
             }
         }
     }

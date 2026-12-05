@@ -129,9 +129,7 @@ impl Recovery {
         } else {
             while self.next < SLOTS {
                 let offset = self.next * FORMAT.message_size_max;
-                // A prepare other than the named one is classified by its
-                // header alone, so the named one's length is enough.
-                let len = read_len(&self.named(self.next));
+                let len = self.read_len(self.next);
                 if !self.read(io, pool, self.next, Zone::WalPrepares, offset, len) {
                     break;
                 }
@@ -194,10 +192,22 @@ impl Recovery {
                 .unwrap_or(0);
         } else {
             assert!(self.slots[at as usize].is_none(), "each slot is read once");
-            let len = read_len(&self.named(at)) as usize;
+            let len = self.read_len(at) as usize;
             let bytes = result.is_ok().then(|| &buffer.bytes()[..len]);
             let held = held(at, bytes);
             let class = classify(self.head, at, self.named(at), &held);
+            // Rows 3 to 5 whose slot holds its op's prepare whole: the
+            // prepare names the header the ring lost, so the log keeps
+            // naming the op. The slot stays corrupt, and a read finds it
+            // whole.
+            if let Held::Whole(header) = held
+                && self.lost(at)
+                && Some(header.op.get()) == expected(self.head, at)
+            {
+                let ring = self.headers.as_mut().expect("the header ring is read");
+                let ring = ring.bytes_mut().expect("recovery's buffer is not shared");
+                ring[entry(at)].copy_from_slice(&buffer.bytes()[..HEADER]);
+            }
             if class == Slot::Torn {
                 // The op whose append tore: the slot's own header, or the
                 // first op the slot gets after the head.
@@ -237,6 +247,12 @@ impl Recovery {
     /// after the head is damaged, so that op may have been appended.
     pub fn uncertain(&self) -> bool {
         matches!(self.named((self.head + 1) % SLOTS), Named::Damaged)
+    }
+
+    /// Whether the header ring's entry for `slot` is damaged: neither zeros
+    /// nor a valid prepare header that belongs in the slot.
+    pub fn damaged(&self, slot: u64) -> bool {
+        matches!(self.named(slot), Named::Damaged)
     }
 
     /// The class of `slot`.
@@ -298,6 +314,29 @@ impl Recovery {
 /// How much of a slot recovery reads: as far as the prepare the header ring
 /// names reaches, or one sector. A prepare other than the named one is
 /// classified by its header alone.
+impl Recovery {
+    /// Whether an op up to the head maps to `slot` but the header ring's
+    /// entry does not name it (rows 3 to 5). Not the slot of the op after
+    /// the head: its entry may be that op's, and a damaged one keeps the
+    /// head uncertain.
+    fn lost(&self, slot: u64) -> bool {
+        let expected = expected(self.head, slot);
+        expected.is_some()
+            && slot != (self.head + 1) % SLOTS
+            && !matches!(self.named(slot), Named::Prepare(h) if Some(h.op.get()) == expected)
+    }
+
+    /// The bytes of `slot` to read. A prepare other than the named one is
+    /// classified by its header alone, so the named one's length is enough;
+    /// a slot whose op the entry lost is read whole, to find its prepare.
+    fn read_len(&self, slot: u64) -> u32 {
+        match self.lost(slot) {
+            true => FORMAT.message_size_max as u32,
+            false => read_len(&self.named(slot)),
+        }
+    }
+}
+
 fn read_len(named: &Named) -> u32 {
     match named {
         Named::Prepare(header) => header.size.get(),

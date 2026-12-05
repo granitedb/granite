@@ -636,6 +636,39 @@ fn a_truncated_log_drops_its_later_ops_and_appends_after_its_head() {
     assert_eq!(rig.wal.header_of(3).map(|h| h.checksum.get()), Some(other));
 }
 
+/// A rewind keeps the ops after its head as copies: their headers stay and
+/// they read back, until an append after the head takes a slot.
+#[test]
+fn a_rewound_log_keeps_its_later_ops_until_appends_overwrite_them() {
+    let mut sim = sim(12);
+    let disk = disk(&mut sim, 8, Faults::default());
+    let mut rig = Rig::new(sim, disk);
+    for _ in 0..5 {
+        rig.append();
+    }
+    rig.settle();
+    let kept = rig.checksums[2];
+    rig.wal.rewind(2, kept);
+    for op in 3..=5 {
+        assert_eq!(
+            rig.wal.header_of(op).map(|h| h.checksum.get()),
+            Some(rig.checksums[op as usize])
+        );
+        let buffer = rig.read(op).unwrap().expect("a clean read");
+        rig.assert_holds(op, &buffer);
+    }
+    let (message, other) = prepare(&rig.pool, 3, kept, body_len(3) + 1);
+    rig.wal.append(&mut rig.io, message).expect("room");
+    rig.appended.truncate(3);
+    rig.appended.push(false);
+    rig.settle();
+    assert_eq!(rig.wal.header_of(3).map(|h| h.checksum.get()), Some(other));
+    assert_eq!(
+        rig.wal.header_of(4).map(|h| h.checksum.get()),
+        Some(rig.checksums[4])
+    );
+}
+
 /// A damaged header, a damaged body, another prepare in the slot and a
 /// failed read each give their typed error and no bytes.
 #[test]

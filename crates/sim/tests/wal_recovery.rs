@@ -385,9 +385,11 @@ fn row_2_a_prepare_without_its_header_is_torn() {
 fn row_3_a_lost_header_is_corrupt() {
     let mut image = Image::new(WRAPPED);
     image.header(5).fill(0);
+    // The slot, read whole, holds the op's prepare, which names its
+    // checksum (T2.2.5).
     let repair = Repair {
         op: SLOTS + 5,
-        checksum: None,
+        checksum: Some(image.checksums[(SLOTS + 5) as usize]),
     };
     check(image, WRAPPED, 5, Slot::Corrupt, false, &[repair]);
 }
@@ -396,9 +398,11 @@ fn row_3_a_lost_header_is_corrupt() {
 fn row_4_a_damaged_header_is_corrupt() {
     let mut image = Image::new(WRAPPED);
     flip(image.header(5), 40);
+    // The slot, read whole, holds the op's prepare, which names its
+    // checksum (T2.2.5).
     let repair = Repair {
         op: SLOTS + 5,
-        checksum: None,
+        checksum: Some(image.checksums[(SLOTS + 5) as usize]),
     };
     check(image, WRAPPED, 5, Slot::Corrupt, false, &[repair]);
 
@@ -417,9 +421,11 @@ fn row_5_a_stale_header_is_corrupt() {
     let mut image = Image::new(WRAPPED);
     let (old, _) = image.prepare(5);
     image.header(5).copy_from_slice(&old[..HEADER]);
+    // The slot's prepare, read whole as far as the stale header reaches,
+    // names the op's checksum (T2.2.5).
     let repair = Repair {
         op: SLOTS + 5,
-        checksum: None,
+        checksum: Some(image.checksums[(SLOTS + 5) as usize]),
     };
     check(image, WRAPPED, 5, Slot::Corrupt, false, &[repair]);
 }

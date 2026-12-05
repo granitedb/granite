@@ -190,8 +190,8 @@ impl Writer<'_> {
         for t in 0..self.trees.len() {
             loop {
                 let mut block = self.pool.acquire().expect("a buffer");
-                let content = &mut block.bytes_mut().expect("unshared")[HEADER_SIZE..BLOCK_SIZE];
-                let Some((address, kind)) = self.trees[t].step(&mut self.set, content) else {
+                let bytes = &mut block.bytes_mut().expect("unshared")[..BLOCK_SIZE];
+                let Some((address, kind)) = self.trees[t].step(&mut self.set, bytes) else {
                     break;
                 };
                 let reference = self.write(address, kind, block);

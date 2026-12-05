@@ -160,40 +160,74 @@ pub(crate) fn encode_header(rows: u64, data: &[Reference], content: &mut [u8]) {
 /// The row count and the data blocks of the header block `content`, after
 /// its grid header, as the grid verified it.
 pub fn header(content: &[u8]) -> (u64, impl Iterator<Item = Reference> + '_) {
+    try_header(content).unwrap_or_else(|problem| panic!("{problem}"))
+}
+
+/// [`header`], with a malformed header an `Err`, not a panic: for a reader
+/// that trusts a file no further than its checksums, such as an offline tool.
+pub fn try_header(content: &[u8]) -> Result<(u64, impl Iterator<Item = Reference> + '_), String> {
     assert_eq!(content.len(), CONTENT_SIZE);
     let rows = u64::from_le_bytes(content[..8].try_into().expect("8 bytes"));
     let count = u32::from_le_bytes(content[8..12].try_into().expect("4 bytes")) as usize;
-    assert!(
-        (1..=DATA_BLOCKS_MAX).contains(&count),
-        "{count} data blocks"
-    );
+    if !(1..=DATA_BLOCKS_MAX).contains(&count) {
+        return Err(format!("{count} data blocks"));
+    }
     let end = REFERENCES + REFERENCE * count;
-    assert!(
-        zero(&content[12..REFERENCES]) && zero(&content[end..]),
-        "zero outside the references"
-    );
+    if !(zero(&content[12..REFERENCES]) && zero(&content[end..])) {
+        return Err("zero outside the references".to_string());
+    }
     let references = content[REFERENCES..end]
         .chunks(REFERENCE)
         .map(|r| Reference {
             address: u64::from_le_bytes(r[..8].try_into().expect("8 bytes")),
             checksum: u128::from_le_bytes(r[8..].try_into().expect("16 bytes")),
         });
-    (rows, references)
+    Ok((rows, references))
 }
 
 /// The rows of the data block `content`, after its grid header, as the grid
 /// verified it, in key order.
 pub fn rows(content: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
-    let (mut left, mut at) = count(content);
+    try_rows(content).map(|row| row.unwrap_or_else(|problem| panic!("{problem}")))
+}
+
+/// [`rows`], with a malformed block an `Err`, the last item, not a panic.
+pub fn try_rows(content: &[u8]) -> impl Iterator<Item = Result<(&[u8], &[u8]), String>> {
+    assert_eq!(content.len(), CONTENT_SIZE);
+    let mut left = u32::from_le_bytes(content[..4].try_into().expect("4 bytes"));
+    let mut at = ROWS;
+    let mut done = false;
     std::iter::from_fn(move || {
-        if left == 0 {
-            assert!(zero(&content[at..]), "zero after the rows");
+        if done {
             return None;
         }
-        left -= 1;
-        let (key, value, end) = row(content, at);
-        at = end;
-        Some((key, value))
+        let problem = if !zero(&content[4..ROWS]) {
+            Some("zero after the count".to_string())
+        } else if left == 0 {
+            (!zero(&content[at..])).then(|| "zero after the rows".to_string())
+        } else {
+            left -= 1;
+            let row = content.get(at..at + ROW).and_then(|h| {
+                let key = usize::from(u16::from_le_bytes([h[0], h[1]]));
+                let value = u32::from_le_bytes([h[2], h[3], h[4], h[5]]) as usize;
+                let start = at + ROW;
+                let end = start.checked_add(key)?.checked_add(value)?;
+                Some((
+                    content.get(start..start + key)?,
+                    content.get(start + key..end)?,
+                    end,
+                ))
+            });
+            match row {
+                Some((key, value, end)) => {
+                    at = end;
+                    return Some(Ok((key, value)));
+                }
+                None => Some(format!("the row at byte {at} runs past the block")),
+            }
+        };
+        done = true;
+        problem.map(Err)
     })
 }
 
@@ -204,6 +238,20 @@ mod tests {
     #[test]
     fn the_layout_is_the_one_document_01_gives() {
         assert_eq!((SPACE, DATA_BLOCKS_MAX), (131_032, 5_459));
+    }
+
+    /// A malformed header or data block is an `Err`, not a panic.
+    #[test]
+    fn malformed_blocks_are_errors() {
+        let mut content = vec![0; CONTENT_SIZE];
+        assert_eq!(try_header(&content).err().as_deref(), Some("0 data blocks"));
+        // One row, whose key would run past the block.
+        content[0] = 1;
+        content[ROWS..ROWS + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+        content[ROWS + 2..ROWS + ROW].copy_from_slice(&(SPACE as u32).to_le_bytes());
+        let read: Vec<_> = try_rows(&content).collect();
+        assert_eq!(read.len(), 1);
+        assert!(read[0].is_err());
     }
 
     #[test]

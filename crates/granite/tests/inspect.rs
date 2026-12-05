@@ -126,15 +126,23 @@ fn each_subcommand_prints_its_expected_output_and_leaves_the_file_unchanged() {
 
     let (manifest, _) = inspect(&["manifest", "--json", p]);
     let part = number_after(&manifest, "\"header_address\"");
+    let log = number_after(&manifest, "\"log_newest_first\"");
+    let (free_set, _) = inspect(&["free-set", "--json", p]);
+    let chain = number_after(&free_set, "\"chain\"");
+    let (data, _) = inspect(&["part", "--json", p, &part]);
+    let data = number_after(&data, "\"data_blocks\"");
     let last = (zones(FORMAT.grid_growth_step)[Zone::Grid as usize].size / FORMAT.grid_block_size)
         .to_string();
-    let runs: [(&str, &[&str], i32); 8] = [
+    let runs: [(&str, &[&str], i32); 11] = [
         ("superblock", &["superblock"], 0),
         ("wal", &["wal"], 0),
         ("manifest", &["manifest"], 0),
         ("free-set", &["free-set"], 0),
         ("part", &["part"], 0),
         ("block-owned", &["block"], 0),
+        ("block-manifest", &["block"], 0),
+        ("block-free-set", &["block"], 0),
+        ("block-data", &["block"], 0),
         ("block-free", &["block"], 0),
         ("verify", &["verify"], 0),
     ];
@@ -143,6 +151,9 @@ fn each_subcommand_prints_its_expected_output_and_leaves_the_file_unchanged() {
     for (name, command, code) in runs {
         let address = match name {
             "part" | "block-owned" => Some(part.as_str()),
+            "block-manifest" => Some(log.as_str()),
+            "block-free-set" => Some(chain.as_str()),
+            "block-data" => Some(data.as_str()),
             "block-free" => Some(last.as_str()),
             _ => None,
         };
@@ -169,6 +180,43 @@ fn each_subcommand_prints_its_expected_output_and_leaves_the_file_unchanged() {
         differ.is_empty(),
         "outputs differ from the expected ones (GRANITE_REGENERATE=1 rewrites them):\n{}",
         differ.join("\n")
+    );
+}
+
+/// A flipped bit in a part's header is damage: verify names the block and
+/// its owner and exits 1.
+#[test]
+fn damage_makes_verify_exit_1() {
+    let scratch = Scratch::new("damaged");
+    let path = scratch.0.join("data");
+    expand(&path);
+    let p = path.to_str().unwrap();
+    let (manifest, _) = inspect(&["manifest", "--json", p]);
+    let part: u64 = number_after(&manifest, "\"header_address\"")
+        .parse()
+        .unwrap();
+    let z = zones(FORMAT.grid_growth_step);
+    let at = z[Zone::Grid as usize].offset + (part - 1) * FORMAT.grid_block_size + 1_000;
+    let file = OpenOptions::new()
+        .write(true)
+        .read(true)
+        .open(&path)
+        .unwrap();
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, at).unwrap();
+    file.write_all_at(&[byte[0] ^ 1], at).unwrap();
+    drop(file);
+
+    let (out, code) = inspect(&["verify", p]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("damage: 1\n"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "    - zone: grid\n      address: {part}\n      offset: {}\n      owner: header of \
+             part {part} (tree 0, level 0)\n      severity: damage\n",
+            at - 1_000
+        )),
+        "{out}"
     );
 }
 

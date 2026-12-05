@@ -15,8 +15,8 @@ The file is 2,148,007,936 bytes (its WAL alone is 1 GiB and its grid one 1 GiB g
 ### 1. Read-only: no write path, the hash unchanged after every subcommand, and a run on a read-only mount
 
 - No write path: the file is opened with `File::open`, which opens it for reading only, and the `Storage` the crates read through (`disk::Disk`) stops the process on a write, an fsync or a growth.
-- Test `each_subcommand_prints_its_expected_output_and_leaves_the_file_unchanged`: the checksum of every byte of the file is the same after each of the 16 runs (8 subcommands, text and JSON).
-- The read-only mount, recorded on 2026-12-05 with the debug build of the branch (`granite` below is `target/debug/granite`; `hdiutil`'s deprecation warnings left out). The sample was expanded onto a fresh APFS disk image attached read-write, which was then detached and attached read-only:
+- Test `each_subcommand_prints_its_expected_output_and_leaves_the_file_unchanged`: the checksum of every byte of the file is the same after each of the 22 runs (11 subcommand runs, text and JSON).
+- The read-only mount, recorded on 2026-12-05 with the debug build of the branch, on the sample regenerated after data blocks came to carry their part's identity (T1.3.10) (`granite` below is `target/debug/granite`; `hdiutil`'s deprecation warnings left out). The sample was expanded onto a fresh APFS disk image attached read-write, which was then detached and attached read-only:
 
 ```
 $ hdiutil create -size 4g -fs APFS -volname granite-ro -type SPARSE ro.sparseimage
@@ -29,7 +29,7 @@ $ touch /Volumes/granite-ro/sample
 touch: /Volumes/granite-ro/sample: Read-only file system
 (exit 1)
 $ shasum -a 256 /Volumes/granite-ro/sample
-231bf34d6b0d1252b7eb2b0b2b50554578e580f2601cf3d80e7c9a32c1ededc1  /Volumes/granite-ro/sample
+647fca5c0a37c28b1b65ea8a039908680529d4f6116f66727375b298dba3ae48  /Volumes/granite-ro/sample
 $ granite inspect superblock /Volumes/granite-ro/sample | head -12
 output_version: 1
 command: superblock
@@ -64,9 +64,9 @@ command: manifest
 manifest:
   log_newest_first:
     - address: 19
-      checksum: 3d427290f34446bed4657537bc717619
+      checksum: b0207eea586fc08e6bcfb8f13010fc1d
     - address: 9
-      checksum: 9b48c76976762bd47ee453abd82f81a4
+      checksum: ff96d28f2488c598189bea90bba5bc35
   parts: 8
   levels:
     - tree: 0
@@ -103,7 +103,7 @@ part:
     tree: 0
     level: 0
     header_address: 16
-    header_checksum: 6cf5e6cfd9f0da683364e431b4d8217a
+    header_checksum: f4b0e4cc4a241edfff0553288025ce50
     key_min: 000000000000000e
     key_max: 0000000000000019
     timestamp_min: 14
@@ -117,7 +117,7 @@ block:
   acquired_in_free_set: true
   owner: header of part 16 (tree 0, level 0)
   type: 4
-  expected_checksum: 6cf5e6cfd9f0da683364e431b4d8217a
+  expected_checksum: f4b0e4cc4a241edfff0553288025ce50
   verification: ok
 (exit 0)
 $ granite inspect block /Volumes/granite-ro/sample 10
@@ -142,7 +142,7 @@ $ granite inspect verify --json /Volumes/granite-ro/sample
 }
 (exit 0)
 $ shasum -a 256 /Volumes/granite-ro/sample
-231bf34d6b0d1252b7eb2b0b2b50554578e580f2601cf3d80e7c9a32c1ededc1  /Volumes/granite-ro/sample
+647fca5c0a37c28b1b65ea8a039908680529d4f6116f66727375b298dba3ae48  /Volumes/granite-ro/sample
 $ hdiutil detach /Volumes/granite-ro                 # then the image was deleted
 ```
 
@@ -150,13 +150,13 @@ Block 10 is the free set block the first checkpoint wrote and the second release
 
 ### 2. Each subcommand has a test against the committed sample with expected output
 
-Same test: `superblock`, `wal`, `manifest`, `free-set`, `part` (the first part of the manifest), `block` (that part's header, an owned block, and the grid's last block, a free one) and `verify`, each in text and JSON, compared with `crates/granite/tests/data/inspect/<name>.<txt|json>`, with the expected exit code.
+Same test: `superblock`, `wal`, `manifest`, `free-set`, `part` (the first part of the manifest), `block` (that part's header, the newest manifest log block, the free set block, the part's data block, and the grid's last block, a free one; so the owner labels of each kind are pinned) and `verify`, each in text and JSON, compared with `crates/granite/tests/data/inspect/<name>.<txt|json>`, with the expected exit code. Test `damage_makes_verify_exit_1` flips a bit in a part's header and requires the finding with its offset, its owner and severity `damage`, and exit code 1.
 
 ### 3. Verify finds a single flipped bit anywhere and names the zone, the address and the owner
 
-Unit test `a_flipped_bit_anywhere_is_found_with_its_zone_address_and_owner`, seed `0x0f119b17` (252812055, printed by the test; `GRANITE_SEED=<n>` runs another): 10,000 positions, half drawn over the whole file and half over its sectors that hold data. For each, the bit is flipped in an in-memory copy of the sample, `verify` runs over the whole file, and the test requires a finding with the zone, the address (superblock copy, WAL slot or grid block) and the owner that the position has in the sound file. The sound sample gives no finding. The positions run on up to 8 threads, each on its own copy of the sample.
+Unit test `a_flipped_bit_anywhere_is_found_with_its_zone_address_and_owner`, seed `0x0f119b17` (252812055, printed by the test; `GRANITE_SEED=<n>` runs another): 10,000 positions, half drawn over the whole file and half over its sectors that hold data. For each, the bit is flipped in an in-memory copy of the sample, `verify` runs over the whole file, and the test requires a finding with the zone, the address (superblock copy, WAL slot or grid block) and the owner that the position has in the sound file, and, for a position in a block a structure names, severity `damage`. The sound sample gives no finding. The positions run on up to 8 threads, each on its own copy of the sample.
 
-Recorded run (`cargo test -p granite`, debug build, on the loaded laptop): passed, 10,000 positions in 119 s; by zone: grid 4,693, WAL prepares 4,638, superblock 450, WAL headers 219.
+Recorded run (in `just check`, debug build, on the loaded laptop, on the sample regenerated after T1.3.10): passed, 10,000 positions within the 29 s the crate's unit tests took; by zone: grid 4,693, WAL prepares 4,638, superblock 450, WAL headers 219.
 
 Its first run failed, at bit 2,775,885: a damaged header ring entry of an unused slot was reported in the prepare zone, because the check "the header ring names the slot's op" compared two absent ops as equal. That was fixed. With an injected bug, the check that a missing slot and the bytes after a clean prepare are zero removed, the test fails within seconds, for example `seed 252812055: bit 5373684137 (wal-prepares 640, unused slot) gave []`.
 
@@ -169,6 +169,8 @@ What verify checks, so that no byte is outside a check:
 | WAL prepares | recovery's class of each slot; the bytes of a clean slot after its prepare and of a missing slot are zero |
 | Grid, named blocks | read through the grid against the reference that names them |
 | Grid, other blocks | zeros, or a whole block that matches its own checksum (left by an earlier write) |
+
+A block whose checksum holds but whose content its decoder refuses (a writer's bug) is `damage` too: the tool decodes with the crates' fallible forms, `FreeSet::try_decode`, `manifest::Loader::try_decode` and `try_finish`, and `lsm::part::try_header` and `try_rows`, which the asserting decoders wrap (tests `a_chain_block_that_does_not_fit_is_an_error`, `a_malformed_log_is_an_error`, `malformed_blocks_are_errors`).
 
 A finding on a structure is `damage`; bytes nothing owns, what a crash leaves (a torn slot) and a superblock copy that does not hold the record are `notice`s, since a crash or an older, longer prepare can leave them.
 

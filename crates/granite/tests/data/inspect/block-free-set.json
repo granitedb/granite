@@ -1,0 +1,13 @@
+{
+  "output_version": 1,
+  "command": "block",
+  "block": {
+    "address": 20,
+    "offset": 1076756480,
+    "acquired_in_free_set": true,
+    "owner": "free set block 0",
+    "type": 2,
+    "expected_checksum": "3720fc86ee3f5aed13a8e60ec19e75e8",
+    "verification": "ok"
+  }
+}

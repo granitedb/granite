@@ -342,20 +342,36 @@ impl FreeSet {
     /// returns the reference of the block after it (address 0 after the
     /// last).
     pub fn decode(&mut self, address: u64, content: &[u8]) -> Reference {
+        self.try_decode(address, content)
+            .unwrap_or_else(|problem| panic!("{problem}"))
+    }
+
+    /// [`FreeSet::decode`], with a block that does not fit the chain an
+    /// `Err`, not a panic, for a reader that trusts a file no further than
+    /// its checksums; after an `Err` the set is of no further use.
+    pub fn try_decode(&mut self, address: u64, content: &[u8]) -> Result<Reference, String> {
         assert!(content.len() == CONTENT_SIZE && !self.checkpointing);
         let at = self.blocks.len();
         let blocks = u64::from_le_bytes(content[..NEXT].try_into().expect("8 bytes"));
         if at == 0 {
             assert!(self.grid.size() == 0 && self.free == 0, "a set built empty");
-            let size = blocks.checked_mul(FORMAT.grid_block_size).expect("fits");
+            let size = blocks.checked_mul(FORMAT.grid_block_size);
+            let Some(size) = size
+                .filter(|&s| s <= self.grid.limit() && s.is_multiple_of(FORMAT.grid_growth_step))
+            else {
+                return Err(format!(
+                    "a grid of {blocks} blocks is not one this set holds"
+                ));
+            };
             self.grid = GridSize::new(size, self.grid.limit());
             self.free = blocks;
         }
-        assert_eq!(blocks, self.grid.blocks(), "every block of a chain agrees");
-        assert!(
-            at < encoded_blocks(blocks),
-            "the chain is as long as the set"
-        );
+        if blocks != self.grid.blocks() {
+            return Err("every block of a chain agrees".to_string());
+        }
+        if at >= encoded_blocks(blocks) {
+            return Err("the chain is as long as the set".to_string());
+        }
         let bytes = &content[WORDS..];
         for (i, w) in self.chunk(at).enumerate() {
             let word = u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().expect("8 bytes"));
@@ -368,15 +384,17 @@ impl FreeSet {
             checksum: u128::from_le_bytes(content[NEXT + 8..WORDS].try_into().expect("16 bytes")),
         };
         if next.address == 0 {
-            assert_eq!(self.blocks.len(), encoded_blocks(blocks), "the whole chain");
+            if self.blocks.len() != encoded_blocks(blocks) {
+                return Err("the whole chain".to_string());
+            }
             for at in 0..self.blocks.len() {
-                assert!(
-                    self.is_acquired(self.blocks[at]),
-                    "the encoding is acquired"
-                );
+                let block = self.blocks[at];
+                if !(1..=blocks).contains(&block) || !self.is_acquired(block) {
+                    return Err("the encoding is acquired".to_string());
+                }
             }
         }
-        next
+        Ok(next)
     }
 
     /// Blocks the next checkpoint's encoding takes, which acquire and
@@ -509,6 +527,27 @@ mod tests {
                 assert_eq!(decoded.free, 0, "seed {seed:#x} case {case}: full");
             }
         }
+    }
+
+    /// A chain block whose checksum holds but whose grid size does not fit
+    /// is an `Err` from `try_decode`, not a panic.
+    #[test]
+    fn a_chain_block_that_does_not_fit_is_an_error() {
+        let block = |blocks: u64| {
+            let mut content = vec![0; CONTENT_SIZE];
+            content[..NEXT].copy_from_slice(&blocks.to_le_bytes());
+            content[NEXT..NEXT + 8].copy_from_slice(&7u64.to_le_bytes());
+            content
+        };
+        let steps = STEP / FORMAT.grid_block_size;
+        let mut set = FreeSet::new(GridSize::new(0, 3 * STEP));
+        assert!(set.try_decode(1, &block(u64::MAX)).is_err());
+        let mut set = FreeSet::new(GridSize::new(0, 3 * STEP));
+        assert_eq!(set.try_decode(1, &block(steps)).map(|r| r.address), Ok(7));
+        assert_eq!(
+            set.try_decode(7, &block(2 * steps)),
+            Err("every block of a chain agrees".to_string())
+        );
     }
 
     /// Acquire and reserve on a full set return `NoSpace`, never an address,

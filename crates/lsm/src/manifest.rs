@@ -106,12 +106,21 @@ impl Part {
         ENTRY + self.key_min.len() + self.key_max.len()
     }
 
-    fn check(&self) {
-        assert!(self.level < LEVELS, "level {} below {LEVELS}", self.level);
-        assert!(self.key_min.len() <= KEY_SIZE_MAX && self.key_max.len() <= KEY_SIZE_MAX);
-        assert!(self.key_min <= self.key_max, "the key range is ordered");
-        assert!(self.timestamp_min <= self.timestamp_max);
-        assert!(self.header.address != 0, "the header is a block");
+    fn valid(&self) -> Result<(), String> {
+        let problem = if self.level >= LEVELS {
+            format!("level {} below {LEVELS}", self.level)
+        } else if self.key_min.len() > KEY_SIZE_MAX || self.key_max.len() > KEY_SIZE_MAX {
+            format!("keys of at most {KEY_SIZE_MAX} bytes")
+        } else if self.key_min > self.key_max {
+            "the key range is ordered".to_string()
+        } else if self.timestamp_min > self.timestamp_max {
+            "the timestamp range is ordered".to_string()
+        } else if self.header.address == 0 {
+            "the header is a block".to_string()
+        } else {
+            return Ok(());
+        };
+        Err(problem)
     }
 
     fn contains(&self, key: &[u8]) -> bool {
@@ -296,7 +305,15 @@ impl Manifest {
     }
 
     fn insert(&mut self, part: Part) {
-        part.check();
+        if let Err(problem) = self.try_insert(part) {
+            panic!("{problem}");
+        }
+    }
+
+    /// [`Manifest::insert`], with what it refuses an `Err`, after which the
+    /// manifest is of no further use.
+    fn try_insert(&mut self, part: Part) -> Result<(), String> {
+        part.valid()?;
         let level = self.levels.entry((part.tree, part.level)).or_default();
         if part.level > 0 {
             let key = &part.key_min[..];
@@ -304,19 +321,25 @@ impl Manifest {
                 .range::<[u8], _>((Unbounded, Included(key)))
                 .next_back();
             let above = level.range::<[u8], _>((Excluded(key), Unbounded)).next();
-            assert!(
-                below.is_none_or(|(_, p)| p.key_max < part.key_min)
-                    && above.is_none_or(|(_, p)| part.key_max < p.key_min),
-                "a part overlaps another in level {} of tree {}",
-                part.level,
-                part.tree
-            );
+            if !(below.is_none_or(|(_, p)| p.key_max < part.key_min)
+                && above.is_none_or(|(_, p)| part.key_max < p.key_min))
+            {
+                let (n, tree) = (part.level, part.tree);
+                return Err(format!(
+                    "a part overlaps another in level {n} of tree {tree}"
+                ));
+            }
+        }
+        if level.contains_key(&part.slot()) {
+            return Err("a part is added once".to_string());
+        }
+        if self.len == self.parts_max {
+            return Err(format!("at most {} parts", self.parts_max));
         }
         self.live_bytes += part.encoded_size();
-        let old = level.insert(part.slot(), part);
-        assert!(old.is_none(), "a part is added once");
+        level.insert(part.slot(), part);
         self.len += 1;
-        assert!(self.len <= self.parts_max);
+        Ok(())
     }
 
     /// Calls `found` with every part of `tree` whose range holds `key`,
@@ -604,15 +627,19 @@ fn u16_at(bytes: &[u8], at: usize) -> usize {
 }
 
 /// Decodes the entry at `at` of `entries`, and returns it with its end.
-fn entry(entries: &[u8], at: usize) -> (Change, Part, usize) {
-    let e = &entries[at..at + ENTRY];
+fn entry(entries: &[u8], at: usize) -> Result<(Change, Part, usize), String> {
+    let past = || format!("the entry at byte {at} runs past the block");
+    let e = entries.get(at..at + ENTRY).ok_or_else(past)?;
     let change = match e[0] {
         1 => Change::Insert,
         2 => Change::Remove,
-        other => panic!("manifest entry of change {other}"),
+        other => return Err(format!("manifest entry of change {other}")),
     };
     let (min, max) = (u16_at(e, 6), u16_at(e, 8));
     let keys = at + ENTRY;
+    if keys + min + max > entries.len() {
+        return Err(past());
+    }
     let part = Part {
         tree: u32::from_le_bytes(e[2..6].try_into().expect("4 bytes")),
         level: e[1],
@@ -626,8 +653,8 @@ fn entry(entries: &[u8], at: usize) -> (Change, Part, usize) {
             checksum: u128_at(e, 42),
         },
     };
-    part.check();
-    (change, part, keys + min + max)
+    part.valid()?;
+    Ok((change, part, keys + min + max))
 }
 
 /// Reads a manifest back from its log, newest block first. Read each block
@@ -663,42 +690,60 @@ impl Loader {
     /// Decodes `content`, the block [`Loader::next`] named, after its grid
     /// header, as the grid verified it.
     pub fn decode(&mut self, content: &[u8]) {
+        if let Err(problem) = self.try_decode(content) {
+            panic!("{problem}");
+        }
+    }
+
+    /// [`Loader::decode`], with a malformed block an `Err`, not a panic, for
+    /// a reader that trusts a file no further than its checksums; after an
+    /// `Err` the loader is of no further use.
+    pub fn try_decode(&mut self, content: &[u8]) -> Result<(), String> {
         assert!(self.next.address != 0 && content.len() == CONTENT_SIZE);
         let count = u32::from_le_bytes(content[COUNT..COUNT + 4].try_into().expect("4 bytes"));
-        assert!(
-            crate::part::zero(&content[COUNT + 4..ENTRIES]),
-            "zero after the count"
-        );
+        if !crate::part::zero(&content[COUNT + 4..ENTRIES]) {
+            return Err("zero after the count".to_string());
+        }
         let entries = &content[ENTRIES..];
         let mut at = 0;
         for _ in 0..count {
-            let (change, part, end) = entry(entries, at);
+            let (change, part, end) = entry(entries, at)?;
             at = end;
             // The newest entry of a part decides; the blocks come newest first.
             self.seen
                 .entry(part.id())
                 .or_insert((change == Change::Insert).then_some(part));
         }
-        assert!(crate::part::zero(&entries[at..]), "zero after the entries");
+        if !crate::part::zero(&entries[at..]) {
+            return Err("zero after the entries".to_string());
+        }
         self.blocks.push(self.next.address);
         self.next = Reference {
             address: u64_at(content, 0),
             checksum: u128_at(content, 8),
         };
+        Ok(())
     }
 
     /// The manifest of at most `parts_max` parts the log holds, which must be
     /// read to its oldest block.
     pub fn finish(self, parts_max: usize) -> Manifest {
+        self.try_finish(parts_max)
+            .unwrap_or_else(|problem| panic!("{problem}"))
+    }
+
+    /// [`Loader::finish`], with parts that cannot be held together, such as
+    /// two that overlap in a level below 0, an `Err`, not a panic.
+    pub fn try_finish(self, parts_max: usize) -> Result<Manifest, String> {
         assert!(self.next().is_none(), "the whole log is read");
         let mut manifest = Manifest::new(parts_max);
         for part in self.seen.into_values().flatten() {
-            manifest.insert(part);
+            manifest.try_insert(part)?;
         }
         manifest.blocks = self.blocks;
         manifest.blocks.reverse();
         manifest.root = self.root;
-        manifest
+        Ok(manifest)
     }
 }
 
@@ -785,6 +830,42 @@ mod tests {
         manifest.add(part(0, 1, 10, 20, 1)).unwrap();
         manifest.add(part(0, 1, 30, 40, 2)).unwrap();
         manifest.add(part(0, 1, 20, 25, 3)).unwrap();
+    }
+
+    /// A log block whose checksum would hold but whose entries are wrong is
+    /// an `Err` from the loader, not a panic: an unknown change, or parts
+    /// that overlap below level 0.
+    #[test]
+    fn a_malformed_log_is_an_error() {
+        let (mut manifest, mut set) = (Manifest::new(8), free_set());
+        manifest.add(part(0, 1, 10, 20, 1)).unwrap();
+        manifest.add(part(0, 1, 30, 40, 2)).unwrap();
+        let blocks = checkpoint(&mut manifest, &mut set);
+        let [(address, content)] = &blocks[..] else {
+            panic!("one block")
+        };
+        let root = Reference {
+            address: *address,
+            checksum: 0,
+        };
+        let mut overlapping = content.clone();
+        let at = overlapping
+            .windows(8)
+            .position(|w| w == 30u64.to_be_bytes())
+            .expect("the second part's smallest key");
+        overlapping[at..at + 8].copy_from_slice(&15u64.to_be_bytes());
+        let mut loader = Loader::new(root);
+        assert_eq!(loader.try_decode(&overlapping), Ok(()));
+        assert_eq!(
+            loader.try_finish(8).err().as_deref(),
+            Some("a part overlaps another in level 1 of tree 0")
+        );
+        let mut unknown = content.clone();
+        unknown[ENTRIES] = 9;
+        assert_eq!(
+            Loader::new(root).try_decode(&unknown),
+            Err("manifest entry of change 9".to_string())
+        );
     }
 
     /// A change during a checkpoint that appends to the log: its blocks

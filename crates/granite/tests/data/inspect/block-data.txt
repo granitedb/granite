@@ -1,0 +1,10 @@
+output_version: 1
+command: block
+block:
+  address: 15
+  offset: 1076101120
+  acquired_in_free_set: true
+  owner: data block 0 of part 16 (tree 0, level 0)
+  type: 5
+  expected_checksum: 06a1f9e5b3fc8a0fbdf140966820bba2
+  verification: ok

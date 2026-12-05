@@ -6,5 +6,5 @@ block:
   acquired_in_free_set: true
   owner: header of part 16 (tree 0, level 0)
   type: 4
-  expected_checksum: 6cf5e6cfd9f0da683364e431b4d8217a
+  expected_checksum: f4b0e4cc4a241edfff0553288025ce50
   verification: ok

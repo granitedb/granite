@@ -6,16 +6,17 @@ part:
     tree: 0
     level: 0
     header_address: 16
-    header_checksum: 6cf5e6cfd9f0da683364e431b4d8217a
+    header_checksum: f4b0e4cc4a241edfff0553288025ce50
     key_min: 000000000000000e
     key_max: 0000000000000019
     timestamp_min: 14
     timestamp_max: 16
     size: 262144
   rows: 3
+  rows_in_manifest_range: 3
   data_blocks:
     - address: 15
-      checksum: 3a103c4547115823adc938442bd8ce9d
+      checksum: 06a1f9e5b3fc8a0fbdf140966820bba2
       rows: 3
       key_value_bytes: 109
       key_first: 000000000000000e

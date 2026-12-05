@@ -8,18 +8,24 @@
 //! functions, so a format change reaches it without an edit here: the
 //! superblock with `superblock::open`, the log with `wal::recovery`, blocks
 //! with `grid::Grid` against their references, the free set with
-//! `FreeSet::decode`, the manifest with `manifest::Loader` and parts with
-//! `lsm::part`. A damaged structure is reported, never a reason to stop: the
-//! tool shows what the rest of the file still holds.
+//! `FreeSet::try_decode`, the manifest with `manifest::Loader`'s
+//! `try_decode` and `try_finish` and parts with `lsm::part`'s `try_header`
+//! and `try_rows`: the fallible forms of the decoders, so that a block whose
+//! checksum holds but whose content a writer's bug made wrong is a finding.
+//! A damaged structure is reported, never a reason to stop: the tool shows
+//! what the rest of the file still holds.
 //!
 //! Subcommands, each `granite inspect <subcommand> [--json] <path>`:
 //!
 //! - `superblock`: the record open chooses and which copies hold it.
 //! - `wal`: the head, whether it is uncertain, every slot that is not
 //!   missing with its class (document 01, WAL recovery), and the repairs.
-//! - `manifest`: the log's blocks, the parts per tree and level, each part.
+//! - `manifest`: the log's blocks, the parts per tree and level, each part,
+//!   and what the walk of the checkpoint found.
 //! - `part <header address>`: a part's header and its data blocks, each with
-//!   its rows and key range. The tree writes the minimal part of document 01
+//!   its rows and key range, and how many rows lie in the part's manifest
+//!   range, which a part installed clipped narrows (document 01 section 4,
+//!   Relocatable parts). The tree writes the minimal part of document 01
 //!   section 3, which has no index blocks; the part format of section 4 is
 //!   not written into a tree yet, so a block of type 4 is always the former.
 //! - `block <address>`: who names the block, and its verification against
@@ -180,8 +186,9 @@ pub struct Finding {
     pub zone: &'static str,
     /// The superblock copy, the WAL slot or the grid block.
     pub address: u64,
-    /// The offset in the file of the copy, entry, slot or block.
-    pub offset: u64,
+    /// The offset in the file of the copy, entry, slot or block; none for
+    /// a block no offset can hold.
+    pub offset: Option<u64>,
     /// What the bytes belong to.
     pub owner: String,
     /// Damage to a structure, or a notice: what a crash leaves, or bytes
@@ -439,9 +446,20 @@ impl<'a> File<'a> {
         self.disk.zone(Zone::Grid).size / FORMAT.grid_block_size
     }
 
-    /// The offset in the file of the block at `address`, 1 or more.
-    fn block_offset(&self, address: u64) -> u64 {
-        self.disk.zone(Zone::Grid).offset + (address - 1) * FORMAT.grid_block_size
+    /// The offset in the file of the block at `address`, 1 or more, or
+    /// `None` for an address no offset can hold, as a damaged reference may
+    /// name.
+    fn block_offset(&self, address: u64) -> Option<u64> {
+        let from = address
+            .checked_sub(1)?
+            .checked_mul(FORMAT.grid_block_size)?;
+        from.checked_add(self.disk.zone(Zone::Grid).offset)
+    }
+
+    /// [`File::block_offset`] of a block of the file's grid.
+    fn grid_offset(&self, address: u64) -> u64 {
+        assert!((1..=self.blocks()).contains(&address));
+        self.block_offset(address).expect("a block of the grid")
     }
 
     /// A finding at `address` of `zone`.
@@ -453,21 +471,20 @@ impl<'a> File<'a> {
         damage: bool,
         problem: String,
     ) -> Finding {
+        let base = self.disk.zone(zone).offset;
         let (name, offset) = match zone {
-            Zone::Superblock => ("superblock", address * COPY),
-            Zone::WalHeaders => ("wal-headers", address * FORMAT.header_size),
-            Zone::WalPrepares => ("wal-prepares", address * FORMAT.message_size_max),
-            Zone::Grid => ("grid", self.block_offset(address.max(1))),
-        };
-        let base = if zone == Zone::Grid {
-            0
-        } else {
-            self.disk.zone(zone).offset
+            Zone::Superblock => ("superblock", Some(base + address * COPY)),
+            Zone::WalHeaders => ("wal-headers", Some(base + address * FORMAT.header_size)),
+            Zone::WalPrepares => (
+                "wal-prepares",
+                Some(base + address * FORMAT.message_size_max),
+            ),
+            Zone::Grid => ("grid", self.block_offset(address)),
         };
         Finding {
             zone: name,
             address,
-            offset: base + offset,
+            offset,
             owner,
             damage,
             problem,
@@ -666,28 +683,15 @@ impl<'a> File<'a> {
                 chained = false;
                 break;
             };
-            let content = &block.bytes()[HEADER_SIZE..BLOCK_SIZE];
-            // The chain's grid size (offset 0 of the content, document 01),
-            // checked before the decoder asserts on it.
-            let size = u64::from_le_bytes(content[..8].try_into().expect("8 bytes"))
-                .checked_mul(FORMAT.grid_block_size);
-            if walk.chain.is_empty()
-                && !size.is_some_and(|s| s <= limit && s.is_multiple_of(FORMAT.grid_growth_step))
-            {
-                let problem = "covers a grid larger than the file's".to_string();
-                walk.findings.push(self.finding(
-                    Zone::Grid,
-                    next.address,
-                    owner.to_string(),
-                    true,
-                    problem,
-                ));
-                walk.complete = false;
-                chained = false;
-                break;
-            }
             walk.chain.push(next.address);
-            next = set.decode(next.address, content);
+            match set.try_decode(next.address, &block.bytes()[HEADER_SIZE..BLOCK_SIZE]) {
+                Ok(reference) => next = reference,
+                Err(problem) => {
+                    self.malformed(&mut walk, next.address, owner.to_string(), problem);
+                    chained = false;
+                    break;
+                }
+            }
         }
         if chained {
             walk.set = Some(set);
@@ -703,11 +707,21 @@ impl<'a> File<'a> {
                 loaded = false;
                 break;
             };
-            loader.decode(&block.bytes()[HEADER_SIZE..BLOCK_SIZE]);
+            if let Err(problem) = loader.try_decode(&block.bytes()[HEADER_SIZE..BLOCK_SIZE]) {
+                self.malformed(&mut walk, reference.address, owner.to_string(), problem);
+                loaded = false;
+                break;
+            }
             index += 1;
         }
         if loaded {
-            walk.manifest = Some(loader.finish(usize::MAX));
+            match loader.try_finish(usize::MAX) {
+                Ok(manifest) => walk.manifest = Some(manifest),
+                Err(problem) => {
+                    let (root, owner) = (checkpoint.manifest.address, "manifest log".to_string());
+                    self.malformed(&mut walk, root, owner, problem);
+                }
+            }
         }
 
         if checkpoint.client_sessions.address != 0 {
@@ -729,9 +743,14 @@ impl<'a> File<'a> {
                 part: at,
             };
             let header = self.own(&mut walk, p.header, BlockType::PartHeader, owner, true);
-            let data = header.map(|block| {
-                let (rows, data) = part::header(&block.bytes()[HEADER_SIZE..BLOCK_SIZE]);
-                (rows, data.collect::<Vec<_>>())
+            let data = header.and_then(|block| {
+                match part::try_header(&block.bytes()[HEADER_SIZE..BLOCK_SIZE]) {
+                    Ok((rows, data)) => Some((rows, data.collect::<Vec<_>>())),
+                    Err(problem) => {
+                        self.malformed(&mut walk, at, owner.to_string(), problem);
+                        None
+                    }
+                }
             });
             for (index, &reference) in data.iter().flat_map(|(_, d)| d).enumerate() {
                 let owner = Owner::PartData {
@@ -745,6 +764,16 @@ impl<'a> File<'a> {
             walk.parts.push(PartView { part: p, data });
         }
         walk
+    }
+
+    /// Reports the block at `address`, which matches its reference, as
+    /// holding what its decoder refuses: a writer's bug, since the checksum
+    /// holds.
+    fn malformed(&self, walk: &mut Walk, address: u64, owner: String, problem: String) {
+        let problem = format!("matches its checksum, but does not decode: {problem}");
+        walk.findings
+            .push(self.finding(Zone::Grid, address, owner, true, problem));
+        walk.complete = false;
     }
 
     /// The walk of the checkpoint the superblock names, or why there is none.
@@ -820,6 +849,7 @@ impl<'a> File<'a> {
                 "part_list",
                 Value::List(manifest.parts().map(part_value).collect()),
             ),
+            ("findings", findings_value(&walk.findings)),
         ])
     }
 
@@ -895,6 +925,9 @@ impl<'a> File<'a> {
         };
         let mut ok = true;
         let mut blocks = Vec::new();
+        // A part installed clipped shows only the rows in its manifest range.
+        let mut visible = 0u64;
+        let shown = p.key_min.as_slice()..=p.key_max.as_slice();
         for reference in data {
             let mut entry = vec![
                 ("address", reference.address.into()),
@@ -908,8 +941,17 @@ impl<'a> File<'a> {
                 Ok(block) => {
                     let content = &block.bytes()[HEADER_SIZE..BLOCK_SIZE];
                     let (mut n, mut size, mut first, mut last) = (0u64, 0u64, None, None);
-                    for (key, value) in part::rows(content) {
+                    let mut problem = None;
+                    for row in part::try_rows(content) {
+                        let (key, value) = match row {
+                            Ok(row) => row,
+                            Err(e) => {
+                                problem = Some(format!("does not decode: {e}"));
+                                break;
+                            }
+                        };
                         n += 1;
+                        visible += u64::from(shown.contains(&key));
                         size += (key.len() + value.len()) as u64;
                         first.get_or_insert_with(|| key.to_vec());
                         last = Some(key.to_vec());
@@ -918,11 +960,16 @@ impl<'a> File<'a> {
                     entry.push(("key_value_bytes", size.into()));
                     entry.push(("key_first", first.as_deref().map(bytes).into()));
                     entry.push(("key_last", last.as_deref().map(bytes).into()));
+                    if let Some(problem) = problem {
+                        ok = false;
+                        entry.push(("problem", problem.into()));
+                    }
                 }
             }
             blocks.push(Value::Map(entry));
         }
         fields.push(("rows", rows.into()));
+        fields.push(("rows_in_manifest_range", visible.into()));
         fields.push(("data_blocks", Value::List(blocks)));
         (Value::Map(fields), ok)
     }
@@ -934,7 +981,7 @@ impl<'a> File<'a> {
         }
         let mut fields = vec![
             ("address", address.into()),
-            ("offset", self.block_offset(address).into()),
+            ("offset", self.grid_offset(address).into()),
         ];
         let mut walk = match self.checkpoint() {
             Ok(walk) => walk,
@@ -979,25 +1026,37 @@ impl<'a> File<'a> {
     /// What a block nothing names holds: zeros, a whole block an earlier
     /// write left, or bytes that are neither.
     fn unowned(&self, address: u64) -> std::io::Result<String> {
-        let offset = self.block_offset(address);
+        let offset = self.grid_offset(address);
         if self.source().zero(offset, FORMAT.grid_block_size)? {
             return Ok("zeros".to_string());
         }
         let mut block = vec![0; BLOCK_SIZE];
         self.source().read(offset, &mut block)?;
         // A block header starts with the block's own checksum (document 01,
-        // Grid); a type mismatch still means a whole block of another type.
+        // Grid). Verifying as each type checks the address of every type but
+        // a part's data block, which carries its part's identity instead.
         let stored = u128::from_le_bytes(block[..16].try_into().expect("16 bytes"));
         let reference = Reference {
             address,
             checksum: stored,
         };
-        Ok(match grid::verify(reference, BlockType::PartData, &block) {
-            Ok(()) | Err(ReadError::Type) => "a whole block left by an earlier write".to_string(),
-            Err(_) => {
+        let kinds = [
+            BlockType::Manifest,
+            BlockType::FreeSet,
+            BlockType::ClientSessions,
+            BlockType::PartHeader,
+            BlockType::PartData,
+        ];
+        Ok(
+            if kinds
+                .iter()
+                .any(|&k| grid::verify(reference, k, &block).is_ok())
+            {
+                "a whole block left by an earlier write".to_string()
+            } else {
                 "bytes that are not a whole block: an interrupted write, or damage".to_string()
-            }
-        })
+            },
+        )
     }
 
     /// Every finding in the file.
@@ -1010,7 +1069,7 @@ impl<'a> File<'a> {
             findings.push(Finding {
                 zone: "file",
                 address: 0,
-                offset: self.disk.zone(Zone::Grid).end(),
+                offset: Some(self.disk.zone(Zone::Grid).end()),
                 owner: "nothing".to_string(),
                 damage: false,
                 problem: format!("{extra} bytes after the last whole growth step of the grid"),
@@ -1097,7 +1156,7 @@ impl<'a> File<'a> {
                             "bytes after the prepare are not zero: left by an older, longer \
                              prepare, or damage"
                         }
-                        Ok(false) => "an unused slot holds bytes: damage",
+                        Ok(false) => "an unused slot holds bytes: left by a torn write, or damage",
                         Err(_) => "unreadable",
                     };
                     let problem = problem.to_string();
@@ -1164,7 +1223,7 @@ impl<'a> File<'a> {
             let len = (run.end - run.start) * FORMAT.grid_block_size;
             if self
                 .source()
-                .zero(self.block_offset(run.start), len)
+                .zero(self.grid_offset(run.start), len)
                 .unwrap_or(false)
             {
                 continue;
@@ -1256,13 +1315,19 @@ mod tests {
     }
 
     /// The zone, address and owner verify must name for a bit flipped at
-    /// byte `byte` of the sample.
-    fn expected(file: &File, wal: &WalView, walk: &Walk, byte: u64) -> (&'static str, u64, String) {
+    /// byte `byte` of the sample, and whether the finding must be damage: a
+    /// flip in a block a structure names is.
+    fn expected(
+        file: &File,
+        wal: &WalView,
+        walk: &Walk,
+        byte: u64,
+    ) -> (&'static str, u64, String, bool) {
         let zone = |z: Zone| file.disk.zone(z);
         let at = |z: Zone, unit: u64| (byte - zone(z).offset) / unit;
         if byte < zone(Zone::WalHeaders).offset {
             let copy = at(Zone::Superblock, COPY);
-            ("superblock", copy, format!("superblock copy {copy}"))
+            ("superblock", copy, format!("superblock copy {copy}"), false)
         } else if byte < zone(Zone::WalPrepares).offset {
             let slot = at(Zone::WalHeaders, FORMAT.header_size);
             let owner = wal
@@ -1270,20 +1335,18 @@ mod tests {
                 .map_or("unused header entry".to_string(), |op| {
                     format!("header of op {op}")
                 });
-            ("wal-headers", slot, owner)
+            ("wal-headers", slot, owner, false)
         } else if byte < zone(Zone::Grid).offset {
             let slot = at(Zone::WalPrepares, FORMAT.message_size_max);
             let owner = wal.op(slot).map_or("unused slot".to_string(), |op| {
                 format!("prepare of op {op}")
             });
-            ("wal-prepares", slot, owner)
+            ("wal-prepares", slot, owner, false)
         } else {
             let block = at(Zone::Grid, FORMAT.grid_block_size) + 1;
-            let owner = walk
-                .owners
-                .get(&block)
-                .map_or("free block".to_string(), |o| o.owner.to_string());
-            ("grid", block, owner)
+            let owned = walk.owners.get(&block);
+            let owner = owned.map_or("free block".to_string(), |o| o.owner.to_string());
+            ("grid", block, owner, owned.is_some())
         }
     }
 
@@ -1326,22 +1389,24 @@ mod tests {
             for positions in expected.chunks(share) {
                 let mut image = image.clone();
                 scope.spawn(move || {
-                    for (bit, (zone, address, owner)) in positions {
+                    for (bit, (zone, address, owner, damage)) in positions {
                         image.flip(*bit);
                         let findings = verify(&image);
                         image.flip(*bit);
                         assert!(
-                            findings
-                                .iter()
-                                .any(|f| (f.zone, f.address, &f.owner) == (*zone, *address, owner)),
-                            "seed {seed}: bit {bit} ({zone} {address}, {owner}) gave {findings:#?}"
+                            findings.iter().any(|f| {
+                                (f.zone, f.address, &f.owner) == (*zone, *address, owner)
+                                    && (f.damage || !damage)
+                            }),
+                            "seed {seed}: bit {bit} ({zone} {address}, {owner}, damage \
+                             {damage}) gave {findings:#?}"
                         );
                     }
                 });
             }
         });
         let mut zones = BTreeMap::new();
-        for (_, (zone, _, _)) in &expected {
+        for (_, (zone, ..)) in &expected {
             *zones.entry(*zone).or_insert(0) += 1;
         }
         eprintln!("positions by zone: {zones:?}");

@@ -3,9 +3,9 @@ command: manifest
 manifest:
   log_newest_first:
     - address: 19
-      checksum: 3d427290f34446bed4657537bc717619
+      checksum: b0207eea586fc08e6bcfb8f13010fc1d
     - address: 9
-      checksum: 9b48c76976762bd47ee453abd82f81a4
+      checksum: ff96d28f2488c598189bea90bba5bc35
   parts: 8
   levels:
     - tree: 0
@@ -18,7 +18,7 @@ manifest:
     - tree: 0
       level: 0
       header_address: 16
-      header_checksum: 6cf5e6cfd9f0da683364e431b4d8217a
+      header_checksum: f4b0e4cc4a241edfff0553288025ce50
       key_min: 000000000000000e
       key_max: 0000000000000019
       timestamp_min: 14
@@ -27,7 +27,7 @@ manifest:
     - tree: 0
       level: 0
       header_address: 12
-      header_checksum: 0c00e53dac922944fc875f593689ae9e
+      header_checksum: 7136df621509d81d499cda660d08d78a
       key_min: 000000000000000b
       key_max: 0000000000000019
       timestamp_min: 10
@@ -36,7 +36,7 @@ manifest:
     - tree: 0
       level: 0
       header_address: 6
-      header_checksum: 15c203353416b885442b7b28fa43b5f8
+      header_checksum: 62724ed44c71068f15887d4599afe93b
       key_min: 0000000000000002
       key_max: 000000000000001b
       timestamp_min: 5
@@ -45,7 +45,7 @@ manifest:
     - tree: 0
       level: 0
       header_address: 2
-      header_checksum: 4b0e9c47788d32b9a74790b1fccdc083
+      header_checksum: b432def2ad9b88615a62216e441f8690
       key_min: 0000000000000002
       key_max: 0000000000000015
       timestamp_min: 1
@@ -54,7 +54,7 @@ manifest:
     - tree: 1
       level: 0
       header_address: 18
-      header_checksum: 2a41eb50c8c9989d6ff5242712261d4a
+      header_checksum: ef60c4a1a9e3f5f53db2ed827fceeb3f
       key_min: 0000000000000005
       key_max: 0000000000000013
       timestamp_min: 13
@@ -63,7 +63,7 @@ manifest:
     - tree: 1
       level: 0
       header_address: 14
-      header_checksum: 695a3ed8f165cb9a77f1714da395693e
+      header_checksum: 0fe0387a7baeb9d8fa6e9e7c4a53211c
       key_min: 0000000000000008
       key_max: 0000000000000014
       timestamp_min: 9
@@ -72,7 +72,7 @@ manifest:
     - tree: 1
       level: 0
       header_address: 8
-      header_checksum: 8f4598e02419b48b5cd0bc24b37c04fa
+      header_checksum: 8a95fa870857b2ed2df1c521049d6a0d
       key_min: 0000000000000008
       key_max: 000000000000001f
       timestamp_min: 5
@@ -81,9 +81,10 @@ manifest:
     - tree: 1
       level: 0
       header_address: 4
-      header_checksum: 83c33f0fbded6742d81b252dc79d92c4
+      header_checksum: 19061f466762fcdcf341d7df9c0fbcef
       key_min: 0000000000000003
       key_max: 0000000000000003
       timestamp_min: 3
       timestamp_max: 3
       size: 262144
+  findings: []

@@ -36,6 +36,11 @@ pub const HEAD: Faults = Faults {
 pub const ALL: Faults = Faults {
     storage: storage::Faults {
         torn_writes: true,
+        bit_flip: 0,
+        misdirected_write: 0,
+        lost_write: 0,
+        misdirected_read: 0,
+        read_error: 0,
         ..HEAD.storage
     },
     crash: 0,

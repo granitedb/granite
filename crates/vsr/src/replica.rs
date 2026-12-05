@@ -245,11 +245,11 @@ fn accepted(command: Command) -> Result<&'static [Status], Dropped> {
         // view, that sees a prepare or commit of a later view asks for the
         // start_view it missed.
         C::Prepare | C::Commit => &[Normal, ViewChange, Recovering],
-        // The new primary repairs its log during the view change.
-        C::RequestHeaders | C::RequestPrepare => &[Normal, ViewChange],
-        // A replica with an uncertain head repairs the headers it checks a
-        // start_view against.
-        C::Headers => &[Normal, ViewChange, RecoveringHead],
+        // The new primary repairs its log during the view change. A replica
+        // with an uncertain head repairs the headers it checks a start_view
+        // against, and answers repair from what it holds, never with a
+        // nack: its copy may be the only intact one.
+        C::RequestHeaders | C::Headers | C::RequestPrepare => &[Normal, ViewChange, RecoveringHead],
         // Only a new primary collecting its log reads a nack.
         C::NackPrepare => &[ViewChange],
         // A recovering replica votes for the next view (document 02
@@ -3861,9 +3861,10 @@ mod tests {
     }
 
     /// A replica in recovering_head takes no part in a view change and
-    /// acknowledges nothing: it never votes, and drops votes, do_view_change
-    /// and prepares by status, so it sends no start_view_change,
-    /// do_view_change, prepare_ok or nack_prepare.
+    /// acknowledges nothing: it never votes, drops votes, do_view_change
+    /// and prepares by status, and answers no request_prepare with a nack,
+    /// so it sends no start_view_change, do_view_change, prepare_ok or
+    /// nack_prepare.
     #[test]
     fn a_replica_in_recovering_head_sends_no_do_view_change_and_no_prepare_ok() {
         let (hub, pool) = (Hub::new(), MessagePool::new(16));
@@ -3890,7 +3891,8 @@ mod tests {
         drain(&mut io, &mut r);
         assert_eq!(
             (r.status(), r.view(), r.dropped(Dropped::WrongStatus)),
-            (Status::RecoveringHead, 0, 5)
+            (Status::RecoveringHead, 0, 4),
+            "a request_prepare is answered, never with a nack"
         );
         for command in [
             Command::StartViewChange,

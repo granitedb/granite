@@ -385,6 +385,19 @@ impl Wal {
         self.ringed = head;
     }
 
+    /// Like [`Wal::truncate`], but the slots after `head` keep their headers
+    /// until appends overwrite them, and reads of them may be in flight: a
+    /// replica restarted with an uncertain head keeps those ops as copies,
+    /// each named by its checksum, that peers may still need.
+    pub fn rewind(&mut self, head: u64, head_checksum: u128) {
+        assert!(self.oldest > self.head, "no append is in flight");
+        assert!(head <= self.head);
+        self.head = head;
+        self.head_checksum = head_checksum;
+        self.oldest = head + 1;
+        self.ringed = head;
+    }
+
     /// Whether a read of an op after `head` is in flight: its completion
     /// needs the op's header, which a truncation to `head` drops.
     pub fn reading_after(&self, head: u64) -> bool {

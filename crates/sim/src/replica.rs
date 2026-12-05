@@ -522,6 +522,12 @@ pub struct Outcome {
     /// were on crashed replicas, so no repair can complete the log, and
     /// the completeness check does not apply.
     pub unrepairable: Option<u64>,
+    /// Of an unrepairable op, when too few live replicas may nack it for a
+    /// nack quorum, as those in recovering_head and those whose slot of it
+    /// is damaged never do: it may have committed, so by design it blocks
+    /// the view change (document 02 section 4) and the recovery check does
+    /// not apply.
+    pub stuck: Option<u64>,
     /// Prepares taken from repair, nack_prepare messages sent, and answers
     /// that an op was outside a peer's WAL, summed over the replicas.
     pub repaired: u64,
@@ -1418,6 +1424,13 @@ pub fn run_plan(
     if outcome.incomplete.is_some() {
         outcome.unrepairable = unrepairable(&group_replicas, faults);
     }
+    outcome.stuck = outcome.unrepairable.filter(|&op| {
+        let nackers = live()
+            .filter_map(|i| group_replicas[i].as_ref())
+            .filter(|r| r.status() != Status::RecoveringHead && !r.damaged(op))
+            .count();
+        nackers < n - n.div_ceil(2) + 1
+    });
     for (i, replica) in group_replicas.iter().enumerate() {
         if let Some(replica) = replica {
             take(i, replica, &mut outcome);
@@ -1719,7 +1732,7 @@ pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
         if live < quorum || outcome.certain < quorum {
             return None;
         }
-        if outcome.recovered.is_none_or(|at| at > RECOVERY) {
+        if outcome.recovered.is_none_or(|at| at > RECOVERY) && outcome.stuck.is_none() {
             return Some(format!(
                 "with {live} replicas alive, the group was not back in status normal within \
                  {} ms of the faults stopping",

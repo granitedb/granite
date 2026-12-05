@@ -316,10 +316,13 @@ impl Recovery {
 /// classified by its header alone.
 impl Recovery {
     /// Whether an op up to the head maps to `slot` but the header ring's
-    /// entry does not name it (rows 3 to 5).
+    /// entry does not name it (rows 3 to 5). Not the slot of the op after
+    /// the head: its entry may be that op's, and a damaged one keeps the
+    /// head uncertain.
     fn lost(&self, slot: u64) -> bool {
         let expected = expected(self.head, slot);
         expected.is_some()
+            && slot != (self.head + 1) % SLOTS
             && !matches!(self.named(slot), Named::Prepare(h) if Some(h.op.get()) == expected)
     }
 

@@ -28,7 +28,7 @@ use granite_storage::growth::GridSize;
 type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 type Found = Vec<(Vec<u8>, Vec<u8>)>;
 
-const CAPACITY: u32 = 1 << 20;
+const CAPACITY: u32 = 1_000_000;
 /// Blocks taken before a part is written, so that its addresses are at
 /// least this: above any row count of a data block, and, with every value
 /// byte at least 0x20 and every key's first byte at least 0x80, no eight

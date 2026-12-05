@@ -110,7 +110,7 @@ Recovery (`granite_storage::wal::recovery`) reads the header ring once, takes th
 - A prepare slot is *zeros* (its header bytes are zero), *whole* (a valid prepare header that maps to the slot, and a body that matches it) or damaged, with or without a valid header that maps to the slot.
 - The **head** is the highest op the header ring names, or 0 when it names none. Because the header ring on disk is a prefix of the appended ops, every op up to the head was appended, and each slot's op is the highest op up to the head that maps to it, if any.
 - The head is **uncertain** when the header ring entry of the slot that the op after the head maps to is damaged: that op may have been appended and acknowledged. A damaged entry anywhere else cannot hide a later op, since the prefix would then include the op after the head. A corrupt slot below the head does not make the head uncertain (document 02 section 5).
-- Every **corrupt** slot to which an op up to the head maps needs repair: that op, with its header checksum when the header ring still holds it (the hash chain gives it otherwise).
+- Every **corrupt** slot to which an op up to the head maps needs repair: that op, with its header checksum when the header ring still holds it, or when the slot holds that op's prepare whole (rows 3 to 5) and is not the slot of the op after the head, whose header then enters the recovered header ring, so that the log goes on naming the op; the hash chain gives the checksum otherwise. The slot stays corrupt, and a read of the op finds its prepare whole.
 
 | Row | Header ring entry | Prepare slot | Class |
 |---|---|---|---|

@@ -1,0 +1,6 @@
+output_version: 1
+command: verify
+verify:
+  damage: 0
+  notices: 0
+  findings: []

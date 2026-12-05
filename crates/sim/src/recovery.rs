@@ -15,7 +15,8 @@
 //!
 //! Checked, besides what crate::replica checks (invariants 1 and 2, durable
 //! views, recovery to status normal and complete, identical logs once the
-//! faults stop, the complete logs holding every op committed, before the
+//! faults stop, unless an op with no intact copy can gather no nack quorum
+//! (`Outcome::stuck`), which blocks the view change by design, the complete logs holding every op committed, before the
 //! crashes as after): every restart whose head document 01's recovery, run
 //! by the checker on the disk just before, finds uncertain takes status
 //! recovering_head.

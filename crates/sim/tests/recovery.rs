@@ -254,3 +254,21 @@ fn an_op_whose_only_intact_copy_crashed_is_repaired_after_the_restart() {
         |o| o.sole_copies > 0 && o.complete.is_some() && o.unrepairable.is_none(),
     );
 }
+
+/// Seeds of the recovery scenario that once stalled pass: 2415, whose only
+/// intact copy of a committed op sat past a hole in a restarted replica's
+/// WAL; 3451, whose replica in recovering_head had a durable view ahead of
+/// the group's; and 4522, whose view change an op with no intact copy and
+/// too few replicas to nack it blocks by design.
+#[test]
+fn seeds_that_once_stalled_pass() {
+    let pool = MessagePool::new(recovery::SCENARIO.pool);
+    for seed in [2415, 3451, 4522] {
+        let result = (recovery::SCENARIO.run)(seed, &mut Log::new(0), &pool);
+        assert!(
+            result.is_ok(),
+            "seed {seed}: {:?}",
+            result.err().map(|f| f.message)
+        );
+    }
+}

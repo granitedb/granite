@@ -756,8 +756,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     ///
     /// Ops of the WAL past the log, a truncation's leftovers on disk, are
     /// dropped, unless the head is uncertain: then they stay, as copies
-    /// named by their checksums, until appends overwrite them. Ops it holds whose slot is corrupt are faulty, repaired from
-    /// peers and never nacked.
+    /// named by their checksums, until appends overwrite them. Ops it holds
+    /// whose slot is corrupt are faulty, repaired from peers and never
+    /// nacked.
     fn recover<I: Io>(&mut self, io: &mut I, recovery: &Recovery) {
         let vsr = self.superblock.record().expect("opened").vsr.clone();
         (self.view, self.log_view, self.vote_view) = (vsr.view, vsr.log_view, vsr.view);

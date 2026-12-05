@@ -95,6 +95,67 @@ pub fn check(outcome: &replica::Outcome) -> Option<String> {
         .then(|| format!("{missed} restarts with an uncertain head skipped recovering_head"))
 }
 
+/// The liveness checks [`violation`] skipped in a run that would have
+/// failed them, each with the reason it skipped: too few replicas live,
+/// too few out of recovering_head, an op that blocks the view change by
+/// design ([`replica::Outcome::stuck`]), or one no repair can complete
+/// ([`replica::Outcome::unrepairable`]).
+pub fn exclusions(outcome: &replica::Outcome, faults: Faults) -> Vec<&'static str> {
+    if !faults.active() {
+        return Vec::new();
+    }
+    let quorum = outcome.executed.len() / 2 + 1;
+    let unrecovered = outcome.recovered.is_none_or(|at| at > replica::RECOVERY);
+    let incomplete = outcome.complete.is_none_or(|at| at > replica::COMPLETE);
+    if !unrecovered && !incomplete {
+        return Vec::new();
+    }
+    if outcome.live < quorum {
+        return vec!["fewer than a quorum live"];
+    }
+    if outcome.certain < quorum {
+        return vec!["fewer than a quorum out of recovering_head"];
+    }
+    let mut skipped = Vec::new();
+    if unrecovered && outcome.stuck.is_some() {
+        skipped.push("stuck");
+    }
+    if incomplete && outcome.unrepairable.is_some() {
+        skipped.push("unrepairable");
+    }
+    skipped
+}
+
+/// Seeds of the recovery scenario's runs that [`exclusions`] lists, as
+/// failures that name them, so that a seed range counts them; a seed with
+/// none passes. It checks nothing more than [`SCENARIO`] does.
+pub const EXCLUSIONS: Scenario = Scenario {
+    name: "recovery-exclusions",
+    pool: replica::POOL,
+    swarm: SCENARIO.swarm,
+    run: |seed, log, pool| {
+        let (cluster, group) = ids(seed);
+        let mut found = Vec::new();
+        for (replicas, faults, name) in runs(seed) {
+            log.push(0, LogEvent::Note("replicas", u64::from(replicas)));
+            let outcome = run(seed, replicas, cluster, group, faults, pool, log);
+            if let Some(message) = violation(&outcome, faults).or_else(|| check(&outcome)) {
+                found.push(format!("{replicas} replicas, {name}: violation: {message}"));
+            }
+            for skipped in exclusions(&outcome, faults) {
+                found.push(format!("{replicas} replicas, {name}: excluded: {skipped}"));
+            }
+        }
+        if found.is_empty() {
+            return Ok(());
+        }
+        Err(Failure {
+            checker: "recovery-exclusions: the liveness checks the recovery scenario skipped",
+            message: found.join("; "),
+        })
+    },
+};
+
 const CHECKER: &str = "recovery: restarts recover their log, recovering_head exactly when the \
      head is uncertain, complete logs hold every committed op, and the checks of the replica \
      scenario";

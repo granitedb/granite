@@ -1078,6 +1078,20 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             .copied()
     }
 
+    /// The head of the log whose last [`VIEW_HEADERS`] headers are held, as
+    /// do_view_change and the superblock carry them: the log's head, or its
+    /// last prepare when the headers repair has yet to bring reach into
+    /// that window. Past its last prepare it acknowledged nothing, so the
+    /// shorter log is one it may stand on.
+    fn held_op(&self) -> u64 {
+        let head = self.log_op();
+        if window(head).all(|op| self.log_header(op).is_some()) {
+            head
+        } else {
+            self.op
+        }
+    }
+
     /// The checksum of op `op` of the log, op 0 being the root.
     fn log_checksum(&self, op: u64) -> Option<u128> {
         if op == 0 {
@@ -1976,7 +1990,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         record.vsr.view = self.view;
         record.vsr.log_view = self.log_view;
         record.vsr.headers.clear();
-        for op in window(self.log_op()) {
+        for op in window(self.held_op()) {
             let h = self
                 .log_header(op)
                 .expect("the log's last headers are held");
@@ -2030,15 +2044,16 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         );
         self.sent_log_view = self.sent_log_view.max(self.log_view);
         let mut header = self.header(Command::DoViewChange);
-        header.op = self.log_op().into();
+        let head = self.held_op();
+        header.op = head.into();
         header.commit = self.commit_max.into();
         // The slots a read or recovery found damaged.
-        let first = *window(self.log_op()).start();
-        let faulty = window(self.log_op())
+        let first = *window(head).start();
+        let faulty = window(head)
             .filter(|&op| self.is_faulty(op))
             .fold(0, |bits, op| bits | 1 << (op - first));
         let prefix = [u64::from(self.log_view), self.durable, faulty];
-        let ops = window(self.log_op());
+        let ops = window(head);
         let Some(message) = self.headers_message(&mut header, &prefix, ops) else {
             return; // Sent again on the next heartbeat.
         };
@@ -2695,8 +2710,12 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                         }
                     }
                 }
-                // Read whole after all: the fault was in the read.
-                self.set_faulty(op, false);
+                // Read whole after all: the fault was in the read, and
+                // repair goes on to the next op now.
+                if self.is_faulty(op) {
+                    self.set_faulty(op, false);
+                    self.progress();
+                }
                 // Replay, or a new primary filling its pipeline, goes on.
                 self.execute(io);
                 self.advance(io);
@@ -2738,6 +2757,20 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if head && self.start_view.is_none() {
             // Asks each replica in turn; a primary in status normal answers.
             return Some(Need::StartView);
+        }
+        // A damaged op that replay, or a new primary's fill, reads next
+        // comes first: neither moves on until it is repaired. Not in
+        // recovering_head, which takes no prepare until its head is fixed.
+        let replay = (self.commit_min < self.commit_max).then_some(self.commit_min + 1);
+        let fill = (installing && !self.filled())
+            .then(|| self.pipeline.front().map_or(self.op, |e| e.op - 1));
+        let next = [replay, fill].into_iter().flatten().filter(|_| !head);
+        if let Some(op) = next
+            .into_iter()
+            .find(|&op| op <= self.op && self.is_faulty(op))
+        {
+            let checksum = self.checksum_at(op)?;
+            return Some(Need::Prepare { op, checksum });
         }
         let adopting = (self.status == Status::ViewChange || head) && self.start_view.is_some();
         if installing || adopting {
@@ -2833,10 +2866,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                 self.message_with(&mut header, &first.to_le_bytes())
             }
             Need::Prepare { op, checksum } => {
+                // A damaged slot is read again on the first ask, and a copy
+                // the WAL kept on each: whichever comes first repairs. Only
+                // once for a damaged slot, as a read in flight makes the WAL
+                // refuse to write the peer's copy back.
+                let first = self.asked != op;
                 self.asked = op;
-                // A damaged slot, or a copy the WAL kept, is read from disk
-                // too: whichever comes first repairs.
-                if self.is_faulty(op) || self.kept(op, checksum) {
+                if first && self.is_faulty(op) || self.kept(op, checksum) {
                     self.read_again(io, op);
                 }
                 header = self.header(Command::RequestPrepare);
@@ -3125,6 +3161,7 @@ impl<I: Io, S: StateMachine> Tasks<I> for Replica<'_, S> {
                 {
                     self.set_faulty(op, false);
                     self.repaired += 1;
+                    self.progress(); // The next damaged op goes out now.
                 }
                 if let Some(op) = last {
                     self.on_durable(io, op);

@@ -8,7 +8,7 @@
 
 use granite_io::message_pool::MessagePool;
 use granite_sim::recovery::{self, HEAD, check};
-use granite_sim::replica::{Faults, Outcome, POOL, ids, run, violation};
+use granite_sim::replica::{self, Faults, Outcome, POOL, ids, run, violation};
 use granite_sim::runner::Log;
 use granite_vsr::replica::Status;
 
@@ -255,20 +255,49 @@ fn an_op_whose_only_intact_copy_crashed_is_repaired_after_the_restart() {
     );
 }
 
-/// Seeds of the recovery scenario that once stalled pass: 2415, whose only
-/// intact copy of a committed op sat past a hole in a restarted replica's
-/// WAL; 3451, whose replica in recovering_head had a durable view ahead of
-/// the group's; and 4522, whose view change an op with no intact copy and
-/// too few replicas to nack it blocks by design.
+/// Seeds that once stalled now recover and complete, every run of them,
+/// with no exclusion: 2415, whose only intact copy of a committed op sat
+/// past a hole in a restarted replica's WAL; 3451 and 7272, whose replica
+/// in recovering_head had a durable view ahead of the group's; 163, whose
+/// restarted replica repaired damaged slots one per timeout. Seed 4522
+/// passes because its 3-replica run with damaged heads is stuck by design
+/// (`Outcome::stuck`): an uncommitted op with no intact copy, and the third
+/// replica in recovering_head, leave no nack quorum.
 #[test]
-fn seeds_that_once_stalled_pass() {
-    let pool = MessagePool::new(recovery::SCENARIO.pool);
-    for seed in [2415, 3451, 4522] {
-        let result = (recovery::SCENARIO.run)(seed, &mut Log::new(0), &pool);
-        assert!(
-            result.is_ok(),
-            "seed {seed}: {:?}",
-            result.err().map(|f| f.message)
-        );
+fn seeds_that_once_stalled_recover() {
+    let pool = MessagePool::new(POOL);
+    let outcomes = |seed: u64| {
+        let (cluster, group) = ids(seed);
+        recovery::runs(seed).map(|(replicas, faults, _)| {
+            let outcome = run(
+                seed,
+                replicas,
+                cluster,
+                group,
+                faults,
+                &pool,
+                &mut Log::new(0),
+            );
+            let failed = violation(&outcome, faults).or_else(|| check(&outcome));
+            assert_eq!(failed, None, "seed {seed}, {replicas} replicas");
+            outcome
+        })
+    };
+    for seed in [163, 2415, 3451, 7272] {
+        for (i, outcome) in outcomes(seed).iter().enumerate() {
+            assert!(outcome.complete.is_some(), "seed {seed}, run {i}");
+            assert_eq!(outcome.stuck, None, "seed {seed}, run {i}");
+        }
     }
+    let stuck = outcomes(4522).map(|o| o.stuck.is_some());
+    assert_eq!(stuck, [true, false, false, false]);
+}
+
+/// Seed 291 of the replica scenario once stopped on a do_view_change whose
+/// window of headers reached into a gap that repair had yet to fill.
+#[test]
+fn a_do_view_change_stands_on_headers_held() {
+    let pool = MessagePool::new(replica::SCENARIO.pool);
+    let result = (replica::SCENARIO.run)(291, &mut Log::new(0), &pool);
+    assert!(result.is_ok(), "{:?}", result.err().map(|f| f.message));
 }

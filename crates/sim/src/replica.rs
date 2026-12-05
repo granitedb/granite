@@ -597,9 +597,6 @@ pub struct Outcome {
     /// Crashes after which the head was damaged on purpose, of the header
     /// ring's entry and of the prepare ([`Faults::head_damage`]).
     pub head_damaged: [u64; 2],
-    /// Crashed replicas left down because their WAL lost an op they
-    /// acknowledged while its head looks certain.
-    pub unrestarted: u64,
     /// Live replicas at the end not in status recovering_head: fewer than
     /// a view-change quorum can start no view, by design.
     pub certain: usize,
@@ -1190,11 +1187,7 @@ pub fn run_plan(
                         storage,
                     );
                     log.push(now, LogEvent::Note("crash", i as u64));
-                    if !faults.restart || lone_crash(i) {
-                        continue;
-                    }
-                    if !restartable {
-                        outcome.unrestarted += 1;
+                    if !faults.restart || lone_crash(i) || !restartable {
                         continue;
                     }
                     let roll = restarts.next_u64() % u64::from(storage::MILLION);

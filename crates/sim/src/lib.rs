@@ -14,6 +14,7 @@ pub mod manifest;
 pub mod model;
 pub mod network;
 pub mod node;
+pub mod recovery;
 pub mod replica;
 pub mod runner;
 pub mod scheduler;

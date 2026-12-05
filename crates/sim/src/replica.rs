@@ -113,6 +113,8 @@ pub const RECOVERY: u64 = CONNECT_TIMEOUT + 1_500 * MILLISECOND;
 pub const COMPLETE: u64 = RECOVERY + 400 * MILLISECOND;
 /// Virtual time a run with network or crash faults runs in all.
 pub const FAULT_DURATION: u64 = FAULT_TIME + RECOVERY + 500 * MILLISECOND;
+/// Longest virtual time a crashed replica stays down in the fault phase.
+pub const RESTART_DELAY: u64 = 100 * MILLISECOND;
 /// Requests in a run with network or crash faults, a burst on one tick in
 /// `FAULT_BURST_EVERY`, so that view changes find prepares in flight.
 pub const FAULT_REQUESTS: u64 = 800;
@@ -219,6 +221,19 @@ pub struct Faults {
     /// scrubber checks, and the storage faults hit the grid instead of the
     /// WAL.
     pub grid: bool,
+    /// A crashed replica restarts from its disk, after up to
+    /// [`RESTART_DELAY`] in the fault phase and at once when it ends; one
+    /// whose WAL lost an op it acknowledged with its head certain, the
+    /// known limit of local recovery (document 01, WAL recovery), stays
+    /// down. A replica of [`Lone`] stays down too.
+    pub restart: bool,
+    /// Chance, in millionths, that a crash of the run's one damaged replica
+    /// (drawn from the seed) also damages its WAL's head, outside the
+    /// faults' bound: the header ring's entry of its last op, which makes
+    /// the head uncertain, or that op's prepare, which leaves it certain.
+    pub head_damage: u32,
+    /// When every replica crashes at once, if ever.
+    pub crash_all: Option<u64>,
 }
 
 impl Faults {
@@ -246,6 +261,9 @@ impl Faults {
         },
         lone: None,
         grid: false,
+        restart: false,
+        head_damage: 0,
+        crash_all: None,
     };
 
     /// Message drop, delay, reordering and duplication.
@@ -267,6 +285,7 @@ impl Faults {
     /// Process crashes at I/O boundaries, and nothing else.
     pub const CRASHES: Faults = Faults {
         crash: 300,
+        restart: true,
         ..Faults::NONE
     };
 
@@ -283,6 +302,7 @@ impl Faults {
         // Lower than CRASHES: these runs are five times as long, and most
         // should keep a view-change quorum for the recovery check.
         crash: 60,
+        restart: true,
         ..Faults::NONE
     };
 
@@ -308,7 +328,14 @@ impl Faults {
         let n = self.network;
         let message = n.reset | n.drop | n.delay | n.duplicate | n.reorder;
         let clock = u32::from(self.clock.nodes);
-        message | n.symmetric_partition | n.asymmetric_partition | self.crash | self.wal() | clock
+        let all = u32::from(self.crash_all.is_some());
+        message
+            | n.symmetric_partition
+            | n.asymmetric_partition
+            | self.crash
+            | self.wal()
+            | clock
+            | all
             != 0
     }
 
@@ -334,6 +361,7 @@ impl Faults {
             | u32::from(self.cut_off)
             | u32::from(self.clock.nodes)
             | u32::from(self.lone.is_some())
+            | u32::from(self.crash_all.is_some())
             == 0
     }
 }
@@ -541,6 +569,40 @@ pub struct Outcome {
     pub unread: Option<String>,
     /// A block a live replica's grid did not hold as written at the end.
     pub grid_damaged: Option<String>,
+    /// Restarts that finished loading, those that took status
+    /// recovering_head, and those whose WAL the checker, reading it with
+    /// document 01's recovery just before the restart, found with an
+    /// uncertain head or short of the superblock's headers.
+    pub restarts: u64,
+    pub head_restarts: u64,
+    pub uncertain_restarts: u64,
+    /// Restarts that took status recovering_head with a head the checker
+    /// found certain: the replica's log could not be checked against the
+    /// headers it installed last.
+    pub needless_head_restarts: u64,
+    /// Of the uncertain restarts, those whose head is certain but whose WAL
+    /// ends before the headers its superblock names begin, so that its log
+    /// cannot be checked against them: a crash while it repaired toward a
+    /// log it had adopted.
+    pub gap_restarts: u64,
+    /// Restarts that did not take status recovering_head with a head the
+    /// checker found uncertain.
+    pub missed_head_restarts: u64,
+    /// Status changes seen, by status before and after (`Status as usize`).
+    /// A restarted replica starts in status recovering.
+    pub transitions: [[u64; 4]; 4],
+    /// Crashes that took down the only intact copy of an op among the live
+    /// replicas: once it restarts, repair brings that op to the others.
+    pub sole_copies: u64,
+    /// Crashes after which the head was damaged on purpose, of the header
+    /// ring's entry and of the prepare ([`Faults::head_damage`]).
+    pub head_damaged: [u64; 2],
+    /// Crashed replicas left down because their WAL lost an op they
+    /// acknowledged while its head looks certain.
+    pub unrestarted: u64,
+    /// Live replicas at the end not in status recovering_head: fewer than
+    /// a view-change quorum can start no view, by design.
+    pub certain: usize,
 }
 
 /// With [`Plan::corrupt`]: `block` of the state machines' blocks is
@@ -625,12 +687,13 @@ fn format(disk: &mut Disk, identity: Identity, pool: &MessagePool) {
     panic!("formatting a disk does not finish");
 }
 
-/// Recovers the WAL on the disk of a crashed node and returns its head.
-fn recovered_head(disk: &mut Disk, pool: &MessagePool) -> u64 {
+/// Recovers the WAL on the disk of a crashed node and returns its head, and
+/// whether the head is uncertain.
+fn recovered_head(disk: &mut Disk, pool: &MessagePool) -> (u64, bool) {
     let mut recovery = Recovery::new(0);
     for _ in 0..1_000_000 {
         if recovery.done() {
-            return recovery.head();
+            return (recovery.head(), recovery.uncertain());
         }
         recovery.pump(disk, pool);
         while let Some(completion) = disk.poll() {
@@ -640,13 +703,13 @@ fn recovered_head(disk: &mut Disk, pool: &MessagePool) -> u64 {
     panic!("recovery of a crashed replica's WAL does not finish");
 }
 
-/// Opens the superblock on the disk of a crashed node and returns its view
-/// and log_view.
+/// Opens the superblock on the disk of a crashed node and returns its view,
+/// its log_view, and the first op of the headers it names, or 0.
 fn durable_views(
     disk: &mut Disk,
     identity: Identity,
     pool: &MessagePool,
-) -> Result<(u32, u32), OpenError> {
+) -> Result<(u32, u32, u64), OpenError> {
     let buffer = pool.acquire().expect("a buffer for the superblock");
     let mut superblock = Superblock::new(identity, 0, buffer);
     superblock.open(disk);
@@ -656,7 +719,13 @@ fn durable_views(
             && let Some(result) = superblock.complete(disk, completion)
         {
             let vsr = &superblock.record().expect("opened").vsr;
-            return result.map(|()| (vsr.view, vsr.log_view));
+            let first = vsr.headers.first().map_or(0, |h| {
+                Header::decode(h)
+                    .expect("a header the replica wrote")
+                    .op
+                    .get()
+            });
+            return result.map(|()| (vsr.view, vsr.log_view, first));
         }
     }
     panic!("opening a crashed replica's superblock does not finish");
@@ -806,6 +875,11 @@ pub fn run_plan(
         assert!(lone.replica < n && lone.at > 0);
         assert!(lone.at.is_multiple_of(TICK) && lone.length.is_multiple_of(TICK));
     }
+    assert!(
+        faults
+            .crash_all
+            .is_none_or(|at| at.is_multiple_of(TICK) && at < FAULT_TIME)
+    );
     let crash_at = (faults.lone)
         .filter(|l| l.fault == LoneFault::Crash)
         .map(|l| l.at);
@@ -841,21 +915,18 @@ pub fn run_plan(
         l.assert_slices();
     }
     let peers: Vec<Peer> = (0..replicas).map(|i| Peer(u64::from(i))).collect();
-    let mut group_replicas: Vec<Option<Replica<'_, Recorder>>> = (0..replicas)
-        .map(|replica| {
-            let config = Config {
-                cluster,
-                group,
-                replica,
-                peers: peers.clone(),
-            };
-            let node = &mut nodes[usize::from(replica)];
-            let recorder = Recorder {
-                grid: faults.grid,
-                ..Recorder::default()
-            };
-            Some(Replica::new(node, config, recorder, pool))
-        })
+    let config = |replica: usize| Config {
+        cluster,
+        group,
+        replica: replica as u8,
+        peers: peers.clone(),
+    };
+    let recorder = || Recorder {
+        grid: faults.grid,
+        ..Recorder::default()
+    };
+    let mut group_replicas: Vec<Option<Replica<'_, Recorder>>> = (0..n)
+        .map(|i| Some(Replica::new(&mut nodes[i], config(i), recorder(), pool)))
         .collect();
     let mut outcome = Outcome {
         fired: vec![[0; 2]; n],
@@ -914,6 +985,17 @@ pub fn run_plan(
     let mut reads: Vec<Vec<(Reference, bool)>> = vec![Vec::new(); n];
     let mut choose = SplitMix64(seed ^ 0x4752_4944);
     let mut seen = vec![BTreeMap::new(); n];
+    // Restarts, from their own generator: when each crashed replica
+    // restarts, whether it is loading its state, and whether the checker
+    // found its head uncertain just before.
+    let mut restarts = SplitMix64(seed ^ 0x5245_5354_4152_5453);
+    let victim = (restarts.next_u64() % n as u64) as usize;
+    let mut restart_at: Vec<Option<u64>> = vec![None; n];
+    let mut opening = vec![false; n];
+    let mut uncertain = vec![false; n];
+    let mut status = vec![Status::Normal; n];
+    let lone_crash =
+        |i: usize| (faults.lone).is_some_and(|l| l.replica == i && l.fault == LoneFault::Crash);
     sim.schedule(TICK, Event::Tick).expect("room");
     while sim.now() < duration && (active || crash_at.is_some() || outcome.left_normal.is_none()) {
         let now = sim.now();
@@ -931,6 +1013,24 @@ pub fn run_plan(
                     continue;
                 }
                 loops[i].iterate(&mut nodes[i], replica);
+                if replica.status() != status[i] {
+                    outcome.transitions[status[i] as usize][replica.status() as usize] += 1;
+                    status[i] = replica.status();
+                }
+                if opening[i] && !replica.opening() {
+                    opening[i] = false;
+                    if !quiet {
+                        nodes[i].disk.set_faults(faults.storage);
+                    }
+                    let head = replica.status() == Status::RecoveringHead;
+                    outcome.restarts += 1;
+                    outcome.head_restarts += u64::from(head);
+                    outcome.uncertain_restarts += u64::from(uncertain[i]);
+                    outcome.needless_head_restarts += u64::from(head && !uncertain[i]);
+                    outcome.missed_head_restarts += u64::from(uncertain[i] && !head);
+                    let note = if head { "recovering_head" } else { "recovered" };
+                    log.push(now, LogEvent::Note(note, i as u64));
+                }
                 while let Some((reference, result)) = replica.take_read() {
                     let k = (reads[i].iter())
                         .position(|&(r, issued)| r == reference && issued)
@@ -1067,11 +1167,19 @@ pub fn run_plan(
                 grid_checkpoint(&group_replicas, &nodes, &mut seen, &mut outcome);
             }
             for i in 0..n {
-                if nodes[i].down()
-                    && let Some(replica) = group_replicas[i].take()
-                {
+                if nodes[i].down() && group_replicas[i].is_some() {
+                    // An op whose only intact copy goes down with it.
+                    let before = unrepairable(&group_replicas, faults);
+                    let replica = group_replicas[i].take().expect("live");
+                    let sole = before.is_none() && unrepairable(&group_replicas, faults).is_some();
+                    outcome.sole_copies += u64::from(sole);
                     reads[i].clear();
-                    crashed(
+                    let storage = if quiet {
+                        storage::Faults::default()
+                    } else {
+                        faults.storage
+                    };
+                    let (head, restartable) = crashed(
                         i,
                         replica,
                         &mut nodes[i],
@@ -1079,8 +1187,24 @@ pub fn run_plan(
                         pool,
                         identity(i as u8),
                         header_faults[i],
+                        storage,
                     );
                     log.push(now, LogEvent::Note("crash", i as u64));
+                    if !faults.restart || lone_crash(i) {
+                        continue;
+                    }
+                    if !restartable {
+                        outcome.unrestarted += 1;
+                        continue;
+                    }
+                    let roll = restarts.next_u64() % u64::from(storage::MILLION);
+                    if i == victim && head > 0 && roll < u64::from(faults.head_damage) {
+                        let entry = restarts.next_u64() & 1 == 0;
+                        damage_head(&mut nodes[i].disk, head, entry);
+                        outcome.head_damaged[usize::from(!entry)] += 1;
+                        log.push(now, LogEvent::Note("damage head", i as u64));
+                    }
+                    restart_at[i] = Some(now + TICK + restarts.next_u64() % RESTART_DELAY);
                 }
             }
         }
@@ -1112,6 +1236,27 @@ pub fn run_plan(
             && complete(&group_replicas, faults).is_ok()
         {
             outcome.complete = Some(now - FAULT_TIME);
+            // Complete logs hold every op committed, through every crash and
+            // restart: those of a group that crashed at once too.
+            let live: Vec<_> = (0..n)
+                .filter(|i| faults.cut_off & 1 << i == 0)
+                .filter_map(|i| group_replicas[i].as_ref().map(|r| (i, r)))
+                .collect();
+            let forgot = live
+                .iter()
+                .filter(|_| live.len() >= view_quorum)
+                .find_map(|(i, r)| {
+                    let lacks = |&&(op, c): &&(u64, u128)| {
+                        r.prepare_header(op).is_none_or(|h| h.checksum.get() != c)
+                    };
+                    let (op, _) = watch.committed.keys().find(lacks)?;
+                    Some(format!(
+                        "replica {i}'s complete log lacks op {op}, which was committed"
+                    ))
+                });
+            if let Some(forgot) = forgot {
+                outcome.broken.get_or_insert(forgot);
+            }
         }
         fabric.faults(&mut network_faults);
         for fault in network_faults.drain(..) {
@@ -1149,6 +1294,36 @@ pub fn run_plan(
                 }
                 if let Some(lone) = faults.lone {
                     lone_fault(lone, sim.now(), &mut nodes, &fabric, faults, log);
+                }
+                if faults.crash_all == Some(sim.now()) {
+                    for node in nodes.iter_mut().filter(|node| !node.down()) {
+                        node.crash();
+                    }
+                    log.push(sim.now(), LogEvent::Note("crash all", 0));
+                }
+                // Crashed replicas restart when due, and all at once when the
+                // faults stop.
+                for i in 0..n {
+                    if restart_at[i].is_some_and(|at| quiet || at <= sim.now()) {
+                        restart_at[i] = None;
+                        nodes[i].disk.set_faults(storage::Faults::default());
+                        // The replica reads its disk with no fault until it is
+                        // open, as the checker did: they find the same head.
+                        // It cannot check its log either when its WAL ends
+                        // before the headers its superblock names begin.
+                        let (head, damaged) = recovered_head(&mut nodes[i].disk, pool);
+                        let views = durable_views(&mut nodes[i].disk, identity(i as u8), pool);
+                        let gap = views.is_ok_and(|(_, _, first)| head + 1 < first);
+                        uncertain[i] = damaged || gap;
+                        outcome.gap_restarts += u64::from(gap && !damaged);
+                        nodes[i].restart();
+                        let replica = Replica::open(&mut nodes[i], config(i), recorder(), pool);
+                        group_replicas[i] = Some(replica);
+                        (watch.executed[i], watch.truncations[i], stamped[i]) = (0, 0, 0);
+                        (outcome.fired[i], deadlines[i]) = ([0; 2], [None; 2]);
+                        (opening[i], status[i]) = (true, Status::Recovering);
+                        log.push(sim.now(), LogEvent::Note("restart", i as u64));
+                    }
                 }
                 if let Some(corrupt) = plan.corrupt
                     && sim.now() == corrupt.at
@@ -1239,6 +1414,13 @@ pub fn run_plan(
     outcome.firings = firings.next_u64();
     let live = || (0..n).filter(|&i| faults.cut_off & 1 << i == 0);
     outcome.live = live().filter(|&i| group_replicas[i].is_some()).count();
+    outcome.certain = live()
+        .filter(|&i| {
+            group_replicas[i]
+                .as_ref()
+                .is_some_and(|r| r.status() != Status::RecoveringHead)
+        })
+        .count();
     outcome.incomplete = complete(&group_replicas, faults).err();
     if outcome.incomplete.is_some() {
         outcome.unrepairable = unrepairable(&group_replicas, faults);
@@ -1461,7 +1643,10 @@ fn take(i: usize, replica: &Replica<'_, Recorder>, outcome: &mut Outcome) {
 
 /// Replica `i` crashed: its process is dropped, and its disk must hold
 /// every op it acknowledged or counted as durable, and the view and
-/// log_view its messages stood on.
+/// log_view its messages stood on. Returns the head of its WAL, and
+/// whether it may restart: not when its WAL lost an op it acknowledged and
+/// its head looks certain, which only a fault of its header ring does.
+#[allow(clippy::too_many_arguments, reason = "the checker's inputs")]
 fn crashed(
     i: usize,
     replica: Replica<'_, Recorder>,
@@ -1470,7 +1655,8 @@ fn crashed(
     pool: &MessagePool,
     identity: Identity,
     header_faults: bool,
-) {
+    storage_faults: storage::Faults,
+) -> (u64, bool) {
     take(i, &replica, outcome);
     outcome.crashed.push(i);
     let claimed = replica.acknowledged().max(replica.durable());
@@ -1478,17 +1664,19 @@ fn crashed(
     drop(replica);
     // The checker reads the disk as it is, with no fault of its own.
     node.disk.set_faults(storage::Faults::default());
-    let head = recovered_head(&mut node.disk, pool);
+    let (head, uncertain) = recovered_head(&mut node.disk, pool);
+    node.disk.set_faults(storage_faults);
+    let lost = head < claimed && !uncertain;
     if header_faults {
         outcome.unchecked_crashes += 1;
-    } else if head < claimed && outcome.lost.is_none() {
+    } else if lost && outcome.lost.is_none() {
         outcome.lost = Some(format!(
             "replica {i} acknowledged op {claimed}, but its WAL holds ops up to {head} after its crash"
         ));
     }
     let broken = match durable_views(&mut node.disk, identity, pool) {
         Err(error) => Some(format!("replica {i}'s superblock does not open: {error:?}")),
-        Ok((view, log_view)) if view < sent_view || log_view < sent_log_view => Some(format!(
+        Ok((view, log_view, _)) if view < sent_view || log_view < sent_log_view => Some(format!(
             "replica {i} sent messages of view {sent_view} and log_view {sent_log_view}, \
              but its superblock holds {view} and {log_view} after its crash"
         )),
@@ -1496,6 +1684,17 @@ fn crashed(
     };
     if let Some(broken) = broken {
         outcome.broken.get_or_insert(broken);
+    }
+    (head, !lost)
+}
+
+/// Damages the WAL on `disk` of a replica whose head is op `head`: a bit
+/// of the header ring's entry of that op, or of its prepare's header.
+fn damage_head(disk: &mut Disk, head: u64, entry: bool) {
+    let slot = head % FORMAT.wal_slot_count;
+    match entry {
+        true => disk.damage(Zone::WalHeaders, slot * FORMAT.header_size + 40),
+        false => disk.damage(Zone::WalPrepares, slot * FORMAT.message_size_max + 40),
     }
 }
 
@@ -1524,7 +1723,7 @@ pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
     }
     if faults.active() {
         let live = outcome.live;
-        if live < quorum {
+        if live < quorum || outcome.certain < quorum {
             return None;
         }
         if outcome.recovered.is_none_or(|at| at > RECOVERY) {

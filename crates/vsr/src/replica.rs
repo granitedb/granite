@@ -131,6 +131,7 @@ use granite_io::event_loop::{Class, Tasks};
 use granite_io::message_pool::{Message, MessagePool};
 use granite_io::{Completion, Connection, Full, Io, Peer, Tag};
 use granite_storage::superblock::{Identity, Superblock};
+use granite_storage::wal::recovery::{Recovery, Slot};
 use granite_storage::wal::{Event, ReadError, Wal};
 use zerocopy::{FromZeros, IntoBytes};
 
@@ -240,12 +241,15 @@ fn accepted(command: Command) -> Result<&'static [Status], Dropped> {
         | C::SyncCheckpoint
         | C::Propose
         | C::Vote => &[Normal],
-        // The new primary repairs its log during the view change; a replica
-        // in a view change that sees a prepare or commit of its new view
-        // asks for the start_view it missed.
-        C::Prepare | C::Commit | C::RequestHeaders | C::Headers | C::RequestPrepare => {
-            &[Normal, ViewChange]
-        }
+        // A replica in a view change, or restarted as the primary of its
+        // view, that sees a prepare or commit of a later view asks for the
+        // start_view it missed.
+        C::Prepare | C::Commit => &[Normal, ViewChange, Recovering],
+        // The new primary repairs its log during the view change.
+        C::RequestHeaders | C::RequestPrepare => &[Normal, ViewChange],
+        // A replica with an uncertain head repairs the headers it checks a
+        // start_view against.
+        C::Headers => &[Normal, ViewChange, RecoveringHead],
         // Only a new primary collecting its log reads a nack.
         C::NackPrepare => &[ViewChange],
         // A recovering replica votes for the next view (document 02
@@ -320,6 +324,15 @@ struct Inbound {
     sending: bool,
     /// It carried a request: a client's, which receives the view hint.
     client: bool,
+}
+
+/// What a restarted replica is loading (document 02 section 5, "Recovery
+/// after crash").
+enum Opening {
+    /// The superblock is being opened.
+    Superblock,
+    /// The WAL is being recovered.
+    Wal(Recovery),
 }
 
 /// A prepare this replica holds.
@@ -402,10 +415,10 @@ pub struct Replica<'a, S> {
     /// At the primary: the hybrid-clock floor, raised by the timestamps it
     /// assigns (and by other groups' with T5.2.5).
     floor: u64,
-    /// The first timestamp the next op executed may take (invariant 5).
-    // shortcut: this and `timestamp` start at zero, as a replica never
-    // restarts yet; recovery (T2.2.5) must set them from the log's last
-    // prepare and the last op executed.
+    /// The first timestamp the next op executed may take (invariant 5). A
+    /// restarted replica executes again from op 1, so it starts at zero.
+    // shortcut: no checkpoint yet, so replay starts at op 1; with
+    // checkpoints (T2.2.7) it starts after the checkpoint's last op.
     executed_timestamp: u64,
     /// The peers' wall clocks, sampled by ping and pong.
     clock: Clock,
@@ -510,6 +523,14 @@ pub struct Replica<'a, S> {
     sent_log_view: u32,
     /// The grid, its repair from peers and its scrubber.
     grid: GridRepair,
+    /// While a restarted replica loads its state; it then takes the status
+    /// recovery leads to.
+    opening: Option<Opening>,
+    /// A prepare read from the WAL for this replica itself: to execute it
+    /// (replay), or to hold it again for a primary's pipeline.
+    loaded: Option<(u64, Message)>,
+    /// Messages sent, by command.
+    sent: [u64; COMMANDS],
 }
 
 impl<'a, S: StateMachine> Replica<'a, S> {
@@ -517,6 +538,43 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// normal at view zero with an empty log, with buffers from `pool`. It
     /// starts connecting to its peers at once.
     pub fn new<I: Io>(io: &mut I, config: Config, state_machine: S, pool: &'a MessagePool) -> Self {
+        let mut this = Self::build(io, config, state_machine, pool, true);
+        this.begin(io);
+        this
+    }
+
+    /// A replica restarted on the data file of a replica that ran before
+    /// (document 02 section 5, "Recovery after crash"): in status
+    /// recovering, it opens the superblock and recovers the WAL, then takes
+    /// the status they lead to and connects to its peers. Its state machine
+    /// is empty: it executes the committed ops again from op 1.
+    pub fn open<I: Io>(
+        io: &mut I,
+        config: Config,
+        state_machine: S,
+        pool: &'a MessagePool,
+    ) -> Self {
+        let mut this = Self::build(io, config, state_machine, pool, false);
+        this.status = Status::Recovering;
+        this.opening = Some(Opening::Superblock);
+        this.superblock.open(io);
+        this
+    }
+
+    /// Whether the replica is still loading its state after a restart.
+    pub fn opening(&self) -> bool {
+        self.opening.is_some()
+    }
+
+    /// The replica, before it connects; `formatted` if its data file was
+    /// just formatted, else its superblock is still to be opened.
+    fn build<I: Io>(
+        io: &mut I,
+        config: Config,
+        state_machine: S,
+        pool: &'a MessagePool,
+        formatted: bool,
+    ) -> Self {
         let count = config.peers.len();
         // The primary keeps acknowledgements as a bit per replica.
         assert!(0 < count && count <= 64);
@@ -535,12 +593,12 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             group,
             replica,
         };
-        let superblock = Superblock::formatted(
-            identity,
-            tag(T_SUPERBLOCK, 0),
-            pool.acquire().expect("a buffer for the superblock"),
-        );
-        let mut this = Replica {
+        let staging = pool.acquire().expect("a buffer for the superblock");
+        let superblock = match formatted {
+            true => Superblock::formatted(identity, tag(T_SUPERBLOCK, 0), staging),
+            false => Superblock::new(identity, tag(T_SUPERBLOCK, 0), staging),
+        };
+        Replica {
             status: Status::Normal,
             view: 0,
             log_view: 0,
@@ -630,12 +688,170 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                 c.heartbeat_interval_ms * MILLISECOND,
                 io.monotonic(),
             ),
+            opening: None,
+            loaded: None,
+            sent: [0; COMMANDS],
             config,
+        }
+    }
+
+    /// Starts the replica's timeouts, connections and pings.
+    fn begin<I: Io>(&mut self, io: &mut I) {
+        self.arm(io.monotonic());
+        self.connect(io);
+        self.send_ping(io);
+    }
+
+    /// A step of loading a restarted replica's state: `completion`, or a
+    /// tick that resubmits what the storage refused.
+    fn open_step<I: Io>(&mut self, io: &mut I, completion: Option<Completion>) {
+        match (&mut self.opening, completion) {
+            (Some(Opening::Superblock), Some(completion)) => {
+                if let Some(result) = self.superblock.complete(io, completion) {
+                    // A replica that cannot read its superblock stops, as one
+                    // that cannot write it does.
+                    result.expect("the superblock opens, or the replica stops");
+                    let mut recovery = Recovery::new(tag(T_WAL, 0));
+                    recovery.pump(io, self.pool);
+                    self.opening = Some(Opening::Wal(recovery));
+                }
+            }
+            (Some(Opening::Superblock), None) => self.superblock.resume(io),
+            (Some(Opening::Wal(recovery)), completion) => {
+                match completion {
+                    Some(completion) => recovery.complete(io, self.pool, completion),
+                    None => recovery.pump(io, self.pool),
+                }
+                if recovery.done() {
+                    let Some(Opening::Wal(recovery)) = self.opening.take() else {
+                        unreachable!("matched")
+                    };
+                    self.recover(io, &recovery);
+                }
+            }
+            (None, _) => unreachable!("only while opening"),
+        }
+    }
+
+    /// The superblock is open and the WAL recovered (document 02 section 5,
+    /// "Recovery after crash"): rebuilds the log from the WAL, checked
+    /// against the headers of the log installed with log_view, and takes
+    /// status:
+    /// - `recovering_head` if the head is uncertain: the log cannot be
+    ///   checked as far as the replica may have acknowledged. It neither
+    ///   votes nor acknowledges until a start_view fixes the head.
+    /// - Else `view_change` if it had joined a view it has not installed;
+    ///   `recovering`, voting for the next view, if it was the primary of
+    ///   its view; and `normal` as a backup otherwise.
+    ///
+    /// The log is its ops from op 1 that chain to one another and to the
+    /// installed headers, then those headers still to come. The head is
+    /// uncertain when, after them, an op of log_view may still follow:
+    /// - an entry of the header ring up to its head is damaged and the
+    ///   slot's prepare does not name the op (a hole);
+    /// - the WAL ends, or leaves the installed log, before the installed
+    ///   headers start, so that what it holds cannot be checked;
+    /// - the entry after the WAL's head is damaged, or one after the log
+    ///   names an op of log_view.
+    ///
+    /// Ops of the WAL past the log, a truncation's leftovers on disk, are
+    /// dropped. Ops it holds whose slot is corrupt are faulty, repaired from
+    /// peers and never nacked.
+    fn recover<I: Io>(&mut self, io: &mut I, recovery: &Recovery) {
+        let vsr = self.superblock.record().expect("opened").vsr.clone();
+        (self.view, self.log_view, self.vote_view) = (vsr.view, vsr.log_view, vsr.view);
+        self.sent_view = vsr.view;
+        let installed: Vec<Header> = vsr
+            .headers
+            .iter()
+            .map(|bytes| *Header::decode(bytes).expect("a header the replica wrote"))
+            .collect();
+        let first = installed.first().map_or(1, |h| h.op.get());
+        let last = installed.last().map_or(0, |h| h.op.get());
+        let named = |op: u64| {
+            (first..=last)
+                .contains(&op)
+                .then(|| installed[(op - first) as usize])
         };
-        this.arm(io.monotonic());
-        this.connect(io);
-        this.send_ping(io);
-        this
+        let buffer = self
+            .pool
+            .acquire()
+            .expect("a buffer for the WAL's header writes");
+        self.wal = recovery.wal(tag(T_WAL, 0), buffer, self.root);
+        let head = recovery.head();
+        let wal = &self.wal;
+        let held = |op: u64| (op <= head).then(|| wal.header_of(op).copied()).flatten();
+        let log_view = self.log_view;
+        // shortcut: the log is checked from op 1, as it never wraps before
+        // checkpoints (T2.2.7) let the WAL overwrite ops; a wrapped log has a
+        // hole at op 1 and restarts in recovering_head.
+        let (mut op, mut parent) = (0, self.root);
+        let uncertain = loop {
+            let k = op + 1;
+            let at = held(k);
+            let on_log = match (at, named(k)) {
+                (Some(w), Some(n)) => w.checksum == n.checksum,
+                // Past the installed headers, only ops of log_view follow.
+                (Some(w), None) => k < first || w.view.get() == log_view,
+                (None, _) => false,
+            };
+            if let Some(w) = at.filter(|w| on_log && w.parent.get() == parent) {
+                op = k;
+                parent = w.checksum.get();
+                continue;
+            }
+            // An op after the head may have been appended (document 01).
+            break recovery.uncertain()
+                || if k <= last {
+                    // Its ops must lead into the installed headers.
+                    k < first
+                        || named(k).expect("named").parent.get() != parent
+                        || k <= head && at.is_none()
+                } else if k > head {
+                    false
+                } else {
+                    // A hole, an op of log_view that does not chain, or a later
+                    // op of log_view.
+                    at.is_none_or(|w| w.view.get() == log_view)
+                        || (k + 1..=head).any(|q| held(q).is_some_and(|w| w.view.get() == log_view))
+                };
+        };
+        if op < head {
+            self.wal.truncate(op, parent);
+        }
+        for k in 1..=op {
+            if recovery.slot(k % SLOTS) == Slot::Corrupt {
+                self.set_faulty(k, true);
+            }
+        }
+        (self.op, self.parent, self.appended, self.durable) = (op, parent, op, op);
+        if let Some(h) = self.prepare_header(op) {
+            // Its events are not known without the body: no more than its
+            // size (`Replica::events`).
+            self.timestamp = h.timestamp.get() + u64::from(h.size.get());
+        }
+        if uncertain {
+            self.status = Status::RecoveringHead;
+        } else {
+            let to_come = installed.iter().filter(|h| h.op.get() > op);
+            self.log_headers.extend(to_come);
+            self.status = if self.log_view < self.view {
+                Status::ViewChange
+            } else if self.primary() == self.config.replica {
+                Status::Recovering
+            } else {
+                Status::Normal
+            };
+        }
+        // The primary that prepared the log's last op had committed every op
+        // `PIPELINE` before it.
+        self.commit_max = self.log_op().saturating_sub(PIPELINE as u64);
+        self.begin(io);
+        match self.status {
+            Status::Recovering => self.on_suspicion(io),
+            Status::ViewChange => self.advance(io),
+            Status::Normal | Status::RecoveringHead => self.execute(io),
+        }
     }
 
     pub fn status(&self) -> Status {
@@ -775,6 +991,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         [&self.heartbeat, &self.suspicion]
     }
 
+    /// Messages of `command` sent, queued or not.
+    pub fn sent(&self, command: Command) -> u64 {
+        self.sent[command as usize]
+    }
+
     /// Messages of `command` dispatched.
     pub fn received(&self, command: Command) -> u64 {
         self.received[command as usize]
@@ -906,6 +1127,10 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         } else if self.status == Status::ViewChange {
             self.heartbeat.start(now);
             self.suspicion.start(now);
+        } else if self.status == Status::RecoveringHead {
+            // It never votes; repair asks for the start_view.
+            self.heartbeat.stop();
+            self.suspicion.stop();
         } else {
             self.heartbeat.stop();
             self.suspicion.start(now);
@@ -929,6 +1154,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// Checks a message received on `from`, an accepted connection, if
     /// any.
     fn check(&mut self, bytes: &[u8], from: Option<Connection>) -> Result<Header, Dropped> {
+        if self.opening.is_some() {
+            return Err(Dropped::WrongStatus); // Its state is not loaded yet.
+        }
         let header = match Header::decode(bytes) {
             Ok(header) => *header,
             Err(Error::Command) => return Err(Dropped::UnknownCommand),
@@ -1353,6 +1581,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             op <= self.durable,
             "op {op} is acknowledged before it is durable"
         );
+        assert_ne!(
+            self.status,
+            Status::RecoveringHead,
+            "an uncertain head acknowledges nothing"
+        );
         self.acknowledged = self.acknowledged.max(op);
         let mut header = self.header(Command::PrepareOk);
         header.op = op.into();
@@ -1379,19 +1612,35 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     fn execute<I: Io>(&mut self, io: &mut I) {
         while self.commit_min < self.commit_max.min(self.op) && !self.grid.writing() {
             let op = self.commit_min + 1;
+            let held = self.index(op);
+            // An op before the prepares held, after a restart, is read from
+            // the WAL: replay.
+            if held.is_none() && !self.is_loaded(op) {
+                return self.load(io, op);
+            }
             let (Some(mut reply), Some(block)) = (self.pool.acquire(), self.pool.acquire()) else {
                 return; // Retried on the next tick.
             };
-            let entry = &self.pipeline[self.index(op).expect("held until executed")];
-            assert_eq!(entry.op, op, "ops are executed once each, in op order");
             let primary = self.is_primary();
-            // The primary never executes, and so never replies, before a
-            // replication quorum holds the op, in its view or an earlier one.
-            assert!(
-                !primary || op <= self.view_commit || self.replicated(entry),
-                "op {op} is not replicated"
-            );
-            let (message, client) = (entry.message.clone(), entry.client);
+            let (message, client) = match held {
+                Some(i) => {
+                    let entry = &self.pipeline[i];
+                    assert_eq!(entry.op, op, "ops are executed once each, in op order");
+                    // The primary never executes, and so never replies,
+                    // before a replication quorum holds the op, in its view
+                    // or an earlier one.
+                    assert!(
+                        !primary || op <= self.view_commit || self.replicated(entry),
+                        "op {op} is not replicated"
+                    );
+                    (entry.message.clone(), entry.client)
+                }
+                None => {
+                    // A primary holds every op its view has not committed.
+                    assert!(!primary || op <= self.view_commit, "op {op} is not held");
+                    (self.loaded.take().expect("loaded").1, None)
+                }
+            };
             let header = *Header::decode(message.bytes()).expect("sealed");
             let body = &message.bytes()[HEADER..header.size.get() as usize];
             let timestamp = header.timestamp.get();
@@ -1411,7 +1660,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                 &mut reply.bytes_mut().expect("only handle")[HEADER..],
             );
             self.commit_min = op;
-            if primary {
+            // A replayed op was committed in an earlier view; its client
+            // had the reply from that view's primary, or retries.
+            if primary && held.is_some() {
                 self.reply(io, &header, reply, len, client);
             }
             self.grid_write(io, block);
@@ -1421,6 +1672,63 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         {
             self.pipeline.pop_front();
         }
+    }
+
+    /// Whether the prepare read from the WAL for this replica is op `op` of
+    /// its log: a read that a truncation overtook is not.
+    fn is_loaded(&self, op: u64) -> bool {
+        self.loaded.as_ref().is_some_and(|(o, message)| {
+            let checksum = Header::decode(message.bytes())
+                .expect("read whole")
+                .checksum;
+            *o == op && self.checksum_at(op) == Some(checksum.get())
+        })
+    }
+
+    /// Reads op `op` of the log from the WAL for this replica, unless a read
+    /// for it is in flight. A read that finds the slot damaged marks it
+    /// faulty, and repair writes it again from a peer's copy.
+    fn load<I: Io>(&mut self, io: &mut I, op: u64) {
+        let me = usize::from(self.config.replica);
+        if self.serving[me].is_none() && op <= self.op {
+            self.loaded = None;
+            if let Some(buffer) = self.pool.acquire()
+                && self.wal.read(io, op, buffer).is_ok()
+            {
+                self.serving[me] = Some(op);
+            }
+        }
+    }
+
+    /// Whether the pipeline holds every op of the log not known committed,
+    /// as a primary needs to commit them in its view. A restarted replica
+    /// holds none, and reads them from the WAL with [`Replica::fill`].
+    fn filled(&self) -> bool {
+        match self.pipeline.front() {
+            Some(entry) => entry.op <= self.commit_max + 1,
+            None => self.op <= self.commit_max,
+        }
+    }
+
+    /// Reads from the WAL the op of the log just before the pipeline, to
+    /// hold it again, until the pipeline is [`Replica::filled`]; takes the
+    /// prepare once read.
+    fn fill<I: Io>(&mut self, io: &mut I) {
+        if self.filled() {
+            return;
+        }
+        let op = self.pipeline.front().map_or(self.op, |e| e.op - 1);
+        if !self.is_loaded(op) {
+            return self.load(io, op);
+        }
+        assert!(self.pipeline.len() < PIPELINE, "the ops not committed fit");
+        let (_, message) = self.loaded.take().expect("loaded");
+        self.pipeline.push_front(Entry {
+            op,
+            message,
+            acks: 0,
+            client: None,
+        });
     }
 
     /// Sends the reply to `prepare`, whose body of `len` bytes is in
@@ -1489,7 +1797,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// size, at least one.
     fn events(&self, header: &Header, body: &[u8]) -> u64 {
         let operation = header.operation().expect("checked");
-        self.state_machine.events(operation, body).max(1)
+        let events = self.state_machine.events(operation, body).max(1);
+        // A restarted replica bounds its last op's events by its size.
+        assert!(
+            events <= u64::from(header.size.get()),
+            "an event takes at least a byte"
+        );
+        events
     }
 
     fn on_heartbeat<I: Io>(&mut self, io: &mut I, now: u64) {
@@ -1524,6 +1838,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// A backup heard nothing from its primary, or a view change did not
     /// complete: it votes for the next view, or the latest one voted for.
     fn on_suspicion<I: Io>(&mut self, io: &mut I) {
+        assert_ne!(self.status, Status::RecoveringHead, "it never votes");
         self.voting = true;
         self.vote(io, self.vote_view.max(self.view + 1));
     }
@@ -1609,6 +1924,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// and starts the view once that log is durable.
     fn advance<I: Io>(&mut self, io: &mut I) {
         self.persist(io);
+        if self.status == Status::RecoveringHead {
+            self.adopt(io);
+        }
         if self.status != Status::ViewChange {
             return;
         }
@@ -1696,8 +2014,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         let mut header = self.header(Command::DoViewChange);
         header.op = self.log_op().into();
         header.commit = self.commit_max.into();
-        // The slots a read found damaged; recovery (T2.2.5) adds those it
-        // finds.
+        // The slots a read or recovery found damaged.
         let first = *window(self.log_op()).start();
         let faulty = window(self.log_op())
             .filter(|&op| self.is_faulty(op))
@@ -1805,11 +2122,14 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             .max_by_key(|(_, d)| (d.log_view, d.op))
             .expect("a quorum is not empty");
         let key = (best.log_view, best.op);
+        // The primary that prepared the log's last op had committed every op
+        // `PIPELINE` before it: a restarted replica's commit may be older.
         let commit = present()
             .map(|d| d.commit)
             .max()
             .expect("a quorum is not empty")
-            .max(self.commit_max);
+            .max(self.commit_max)
+            .max(key.1.saturating_sub(PIPELINE as u64));
         if self.target_key != Some(key) {
             // The first log of the highest (log_view, op): only a higher
             // one replaces it. An interrupted install can report another
@@ -1879,6 +2199,10 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                 .collect(),
             None => Vec::new(),
         };
+        if !self.filled() {
+            // A restarted replica reads the ops it will commit from its WAL.
+            return self.fill(io);
+        }
         for (op, checksum) in dropped {
             self.record_truncated(op, checksum);
         }
@@ -1937,9 +2261,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     }
 
     /// Whether the log can be cut after `op` now: no append past it is in
-    /// flight.
+    /// flight, nor a read of an op past it.
     fn truncate_ready(&self, op: u64) -> bool {
-        op >= self.appended || self.durable == self.appended
+        (op >= self.appended || self.durable == self.appended) && !self.wal.reading_after(op)
     }
 
     /// Drops every op of the log after `op`, from memory and the WAL.
@@ -1966,6 +2290,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         self.parent = parent;
         self.durable = self.durable.min(op);
         self.acknowledged = self.acknowledged.min(op);
+        self.loaded = None;
     }
 
     fn record_truncated(&mut self, op: u64, checksum: u128) {
@@ -1991,6 +2316,16 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if commit > op || !parse_headers(body, window(op), &mut self.scratch) {
             self.dropped[Dropped::Invalid as usize] += 1;
             return;
+        }
+        if self.status == Status::RecoveringHead {
+            // A start_view of its view or a later one, from a primary in
+            // status normal, fixes an uncertain head: adopted once checked.
+            self.target.clear();
+            self.target.extend_from_slice(&self.scratch);
+            self.target_from = primary;
+            self.start_view = Some((view, commit));
+            self.progress();
+            return self.advance(io);
         }
         if view == self.view && self.status == Status::Normal {
             self.stale = false;
@@ -2041,7 +2376,10 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         let Some((view, commit)) = self.start_view else {
             return;
         };
-        if view != self.view || self.log_view == view {
+        // A replica with an uncertain head adopts a start_view of its own
+        // log_view too: its log is checked against the headers either way.
+        let head = self.status == Status::RecoveringHead;
+        if view < self.view || !head && (view != self.view || self.log_view == view) {
             self.start_view = None;
             return;
         }
@@ -2056,6 +2394,14 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         let held = self.op;
         let new = self.target.iter().filter(|h| h.op.get() > held);
         self.log_headers.extend(new);
+        if head {
+            // Its head is the start_view's now: it takes part in the view.
+            self.status = Status::ViewChange;
+            self.view = view;
+            self.vote_view = self.vote_view.max(view);
+            self.votes = 0;
+            self.arm(io.monotonic());
+        }
         self.log_view = view;
         self.commit_max = self.commit_max.max(commit);
         self.start_view = None;
@@ -2170,7 +2516,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             return;
         }
         let parent = self.scratch.last().expect("not empty").checksum.get();
-        let (low, front) = if self.status == Status::ViewChange && self.log_view < self.view {
+        let checking = self.status == Status::ViewChange && self.log_view < self.view
+            || self.status == Status::RecoveringHead && self.start_view.is_some();
+        let (low, front) = if checking {
             (self.commit_min + 1, self.target.first())
         } else if self.status == Status::Normal {
             (self.op + 1, self.log_headers.front())
@@ -2294,11 +2642,16 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                         self.serving[usize::from(to)] = None;
                         if to != self.config.replica {
                             self.send(io, to, &message);
+                        } else {
+                            self.loaded = Some((op, message.clone()));
                         }
                     }
                 }
                 // Read whole after all: the fault was in the read.
                 self.set_faulty(op, false);
+                // Replay, or a new primary filling its pipeline, goes on.
+                self.execute(io);
+                self.advance(io);
             }
             Err(_) => {
                 for serving in &mut self.serving {
@@ -2333,7 +2686,12 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// damaged.
     fn need(&self) -> Option<Need> {
         let installing = self.installing();
-        let adopting = self.status == Status::ViewChange && self.start_view.is_some();
+        let head = self.status == Status::RecoveringHead;
+        if head && self.start_view.is_none() {
+            // Asks each replica in turn; a primary in status normal answers.
+            return Some(Need::StartView);
+        }
+        let adopting = (self.status == Status::ViewChange || head) && self.start_view.is_some();
         if installing || adopting {
             let first = self.target.first()?.op.get();
             let end = self.target.last()?.op.get();
@@ -2501,6 +2859,21 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// a full queue, it is dropped, as the protocol resends.
     fn send<I: Io>(&mut self, io: &mut I, to: u8, message: &Message) {
         let header = Header::decode(message.bytes()).expect("sealed");
+        let command = header.command().expect("sealed");
+        // A replica with an uncertain head never takes part in a view change
+        // and never acknowledges (document 02 section 5).
+        assert!(
+            self.status != Status::RecoveringHead
+                || !matches!(
+                    command,
+                    Command::DoViewChange
+                        | Command::StartViewChange
+                        | Command::PrepareOk
+                        | Command::NackPrepare
+                ),
+            "a replica in recovering_head sends {command:?}"
+        );
+        self.sent[command as usize] += 1;
         // A vote changes nothing at its sender; every other message stands
         // on the sender's view, and in status normal on its log_view, which
         // must be durable first (document 02 section 4).
@@ -2609,6 +2982,9 @@ fn parse_headers(bytes: &[u8], ops: RangeInclusive<u64>, into: &mut Vec<Header>)
 
 impl<I: Io, S: StateMachine> Tasks<I> for Replica<'_, S> {
     fn complete(&mut self, io: &mut I, completion: Completion) {
+        if self.opening.is_some() {
+            return self.open_step(io, Some(completion));
+        }
         match completion {
             Completion::Connected { tag, result } => {
                 let to = u8::try_from(tag & 0xff).expect("an index");
@@ -2716,6 +3092,9 @@ impl<I: Io, S: StateMachine> Tasks<I> for Replica<'_, S> {
     }
 
     fn tick(&mut self, io: &mut I) {
+        if self.opening.is_some() {
+            return self.open_step(io, None);
+        }
         self.connect(io);
         for r in 0..self.replica_count() {
             self.flush(io, r);
@@ -2751,7 +3130,9 @@ impl<I: Io, S: StateMachine> Tasks<I> for Replica<'_, S> {
     }
 
     fn run(&mut self, io: &mut I, class: Class) -> bool {
-        class == Class::Repair && (self.repair(io) || self.grid_repair(io))
+        self.opening.is_none()
+            && class == Class::Repair
+            && (self.repair(io) || self.grid_repair(io))
     }
 }
 
@@ -3461,6 +3842,117 @@ mod tests {
         drain(io, &mut r);
         assert_eq!((r.status(), r.view()), (Status::ViewChange, 1));
         (r, checksums)
+    }
+
+    /// Replica 2 of 3 with an empty log in status recovering_head, as a
+    /// restart with an uncertain head leaves it.
+    fn uncertain<'a>(io: &mut Memory, pool: &'a MessagePool) -> Replica<'a, Noop> {
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 2,
+            peers: (0..3).map(Peer).collect(),
+        };
+        let mut r = Replica::new(io, config, Noop, pool);
+        drain(io, &mut r);
+        r.status = Status::RecoveringHead;
+        r.arm(granite_io::Time::monotonic(io));
+        r
+    }
+
+    /// A replica in recovering_head takes no part in a view change and
+    /// acknowledges nothing: it never votes, and drops votes, do_view_change
+    /// and prepares by status, so it sends no start_view_change,
+    /// do_view_change, prepare_ok or nack_prepare.
+    #[test]
+    fn a_replica_in_recovering_head_sends_no_do_view_change_and_no_prepare_ok() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(16));
+        let mut io = Memory::new(&hub, Peer(2), zones(), 64, 2);
+        let mut r = uncertain(&mut io, &pool);
+        assert!(
+            r.timeouts().iter().all(|t| t.deadline().is_none()),
+            "it never votes"
+        );
+        let root = checksum(&CLUSTER.to_le_bytes());
+        for from in [0, 1] {
+            r.receive(&mut io, &sent(from, Command::StartViewChange, 1, 0, 0, &[]));
+        }
+        r.receive(&mut io, &do_view_change(0, &[], 0, 0));
+        r.receive(&mut io, &prepare(1, root, b"a"));
+        let c = Header::decode(&prepare(1, root, b"a"))
+            .unwrap()
+            .checksum
+            .get();
+        r.receive(
+            &mut io,
+            &sent(1, Command::RequestPrepare, 1, 1, 0, &c.to_le_bytes()),
+        );
+        drain(&mut io, &mut r);
+        assert_eq!(
+            (r.status(), r.view(), r.dropped(Dropped::WrongStatus)),
+            (Status::RecoveringHead, 0, 5)
+        );
+        for command in [
+            Command::StartViewChange,
+            Command::DoViewChange,
+            Command::PrepareOk,
+            Command::NackPrepare,
+        ] {
+            assert_eq!(r.sent(command), 0, "{command:?}");
+        }
+    }
+
+    /// The replica's assertions back the test above: one in recovering_head
+    /// that would send a do_view_change, or acknowledge a prepare, stops.
+    #[test]
+    #[should_panic(expected = "a replica in recovering_head sends DoViewChange")]
+    fn a_replica_in_recovering_head_that_sends_a_do_view_change_stops() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(16));
+        let mut io = Memory::new(&hub, Peer(2), zones(), 64, 2);
+        let mut r = uncertain(&mut io, &pool);
+        let mut header = r.header(Command::DoViewChange);
+        let message = r.message(&mut header).unwrap();
+        r.send(&mut io, 1, &message);
+    }
+
+    #[test]
+    #[should_panic(expected = "an uncertain head acknowledges nothing")]
+    fn a_replica_in_recovering_head_that_acknowledges_stops() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(16));
+        let mut io = Memory::new(&hub, Peer(2), zones(), 64, 2);
+        let (mut r, _) = in_view_change(&mut io, &pool);
+        r.status = Status::RecoveringHead;
+        r.acknowledge(&mut io, 3);
+    }
+
+    /// Edge recovering_head -> view_change -> normal: a start_view of a
+    /// later view from its primary fixes the head; the replica checks its
+    /// log against the headers, makes the view durable and takes status
+    /// normal in that view.
+    #[test]
+    fn recovering_head_adopts_a_start_view_and_takes_status_normal() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(16));
+        let mut io = Memory::new(&hub, Peer(2), zones(), 64, 2);
+        let mut r = uncertain(&mut io, &pool);
+        assert_eq!(
+            r.need(),
+            Some(Need::StartView),
+            "it asks for the start_view"
+        );
+        r.receive(&mut io, &sent(1, Command::StartView, 1, 0, 0, &[]));
+        assert_eq!(
+            (r.status(), r.view(), r.log_view()),
+            (Status::ViewChange, 1, 1)
+        );
+        assert_eq!(
+            r.superblock.record().unwrap().vsr.view,
+            0,
+            "not durable yet"
+        );
+        drain(&mut io, &mut r);
+        assert_eq!((r.status(), r.view(), r.log_view()), (Status::Normal, 1, 1));
+        let vsr = &r.superblock.record().unwrap().vsr;
+        assert_eq!((vsr.view, vsr.log_view), (1, 1));
     }
 
     /// A replica nacks a prepare it never wrote, or another one than it

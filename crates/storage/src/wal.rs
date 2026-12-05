@@ -362,12 +362,17 @@ impl Wal {
 
     /// Drops every op after `head`, whose header checksum is `head_checksum`,
     /// so that the next append is op `head + 1`: a view change truncating
-    /// the log (document 02 section 4). No append may be in flight. The
+    /// the log (document 02 section 4). No append may be in flight, nor a
+    /// read of a dropped op ([`Wal::reading_after`]). The
     /// header ring on disk keeps the dropped headers until their sectors
     /// are next written; the superblock's headers name the log that holds.
     pub fn truncate(&mut self, head: u64, head_checksum: u128) {
         assert!(self.oldest > self.head, "no append is in flight");
         assert!(head <= self.head);
+        assert!(
+            !self.reading_after(head),
+            "no read of a dropped op is in flight"
+        );
         for op in head + 1..=self.head {
             let slot = op % SLOTS;
             if self.header(slot).is_some_and(|h| h.op.get() == op) {
@@ -378,6 +383,12 @@ impl Wal {
         self.head_checksum = head_checksum;
         self.oldest = head + 1;
         self.ringed = head;
+    }
+
+    /// Whether a read of an op after `head` is in flight: its completion
+    /// needs the op's header, which a truncation to `head` drops.
+    pub fn reading_after(&self, head: u64) -> bool {
+        (head + 1..=self.head).any(|op| self.reads[(op % SLOTS) as usize] > 0)
     }
 
     /// The header of op `op`, once it is appended, while its slot holds it:

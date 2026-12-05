@@ -35,6 +35,38 @@ What makes this safe rather than twitchy:
 - Persistent state: superblock (view, log_view, the headers of the log installed with log_view, checkpoint), WAL, grid.
 - Volatile state: op (highest prepared), commit_min (highest executed), commit_max (highest known committed), the pipeline of in-flight prepares.
 
+Status transitions, as `granite_vsr::replica` implements them (section 4 for the view change, section 5 for recovery):
+
+```text
+  formatted data file                     restart, from any status
+          |                                          |
+          v                                          v
+     +---------+  (2) votes, later view  +-------------+  (5)  +------------+
+     | normal  | ----------------------> | view_change | <---- | recovering |
+     |         | <---------------------- |             |       |            |
+     +---------+  (3) log durable        +-------------+       +------------+
+          ^                                     ^                 |      |
+          |                                     | (7)         (6) |      |
+          |                                     |                 v      |
+          |                              +-----------------+             |
+          |                              | recovering_head | <-----------+
+          |                              +-----------------+
+          +------------------------------ (4) -----------------------+
+```
+
+| Edge | When | Test |
+|---|---|---|
+| (1) new -> normal | A replica starts on a freshly formatted data file, in view 0. | `edge_new_to_normal` |
+| (2) normal -> view_change | A view-change quorum of votes for a later view, or a do_view_change or start_view of one (section 4). | `edge_normal_to_view_change_and_back` |
+| (3) view_change -> normal | The log it installed or adopted is durable with its view. | `edge_normal_to_view_change_and_back` |
+| restart -> recovering | A crashed replica restarts: it opens the superblock and recovers the WAL, and handles no message until then. | `edge_restart_to_recovering` |
+| (4) recovering -> normal | Its head is certain, it installed its view's log (log_view = view) and it is a backup of that view. | `edge_recovering_to_normal` |
+| (5) recovering -> view_change | Its head is certain and it had joined a view whose log it had not installed; or it was the primary of its view, voted for the next one and joins it. | `edge_recovering_to_view_change` |
+| (6) recovering -> recovering_head | Its head is uncertain. | `edge_recovering_to_recovering_head` |
+| (7) recovering_head -> view_change | It adopts a start_view of its view or a later one; it takes status normal by edge 3 once the view is durable, at once if it already was. | `edge_recovering_head_to_view_change`, `recovering_head_adopts_a_start_view_and_takes_status_normal` |
+
+The tests are in `crates/sim/tests/recovery.rs`, the last one in `granite_vsr::replica`. There is no other edge (`no_other_edge`): a replica reaches recovering and recovering_head only by a restart, and leaves recovering_head only for view_change. A replica that moves to a later view while in view_change, or votes while in recovering, keeps its status.
+
 Quorums (flexible): replication quorum Qr and view-change quorum Qv with Qr + Qv > N, and Qv a majority (Qv > N / 2) so that any two view-change quorums intersect. The nack quorum, the number of replicas that must each prove they never acknowledged a prepare before it may be truncated (section 4), is Qn = N - Qr + 1: then the replicas that could have acknowledged it number at most Qr - 1, too few to have committed it.
 
 | Replicas | Replication quorum | View-change quorum | Nack quorum |
@@ -50,15 +82,16 @@ All messages share a 256-byte header (document 05) and are checksummed.
 | Message | Direction | Accepted in | Purpose |
 |---|---|---|---|
 | request | client -> primary | normal | A batch of events for one operation type |
-| prepare | primary -> backups | normal, view_change | Header (op, view, commit, parent checksum, timestamp, client, request) plus body |
+| prepare | primary -> backups | normal, view_change, recovering | Header (op, view, commit, parent checksum, timestamp, client, request) plus body |
 | prepare_ok | backup -> primary | normal | Durable acknowledgement of one prepare |
-| commit | primary -> backups | normal, view_change | Heartbeat carrying commit_max; in view_change it shows a missed start_view |
+| commit | primary -> backups | normal, view_change, recovering | Heartbeat carrying commit_max; in view_change or recovering it shows a missed start_view |
 | reply | primary -> client | none: clients receive it | Result of a request |
 | start_view_change | any -> all | normal, view_change, recovering | Vote to leave the current view |
 | do_view_change | any -> new primary | normal, view_change, recovering | Log suffix headers, log_view, op, commit, durable op, faulty slots: the new primary installs a log and counts nacks from it (section 4) |
 | start_view | new primary -> all | all | Authoritative log suffix headers for the new view |
 | request_start_view | replica -> primary | normal | Ask for start_view after falling behind |
-| request_headers, headers | any | normal, view_change | Repair of the header chain (section 5). request_headers asks for the headers of ops `first` to `op`, its body `first` as a little-endian u64. headers answers with the consecutive headers it holds that end at `op`, at most 64, each chained to the one before, laid out as a start_view body. A headers message with no headers says that `op` is outside the sender's WAL ("not available") |
+| headers | any | normal, view_change, recovering_head | Answer to request_headers, below |
+| request_headers | any | normal, view_change | Repair of the header chain (section 5). request_headers asks for the headers of ops `first` to `op`, its body `first` as a little-endian u64. headers answers with the consecutive headers it holds that end at `op`, at most 64, each chained to the one before, laid out as a start_view body. A headers message with no headers says that `op` is outside the sender's WAL ("not available") |
 | request_prepare | any | normal, view_change | Repair of a missing or corrupt prepare by (op, checksum): `op`, and the checksum as a little-endian u128 body. The answer is the prepare message itself, unchanged, from whichever replica holds it; "not available" (an empty headers message for that op) if the op is outside the sender's WAL |
 | nack_prepare | any | view_change | "I certainly never acknowledged this prepare": the sender has no prepare at that op and its slot is not faulty, holds a different prepare there, or holds this one but has not made it durable. A replica whose slot is corrupt never nacks. Lets a new primary truncate safely. `op`, and the checksum as a little-endian u128 body. In a view change the nacks of the do_view_change quorum are read from do_view_change (02a, O4); a replica in the view change also answers the new primary's request_prepare with nack_prepare, and the new primary counts those with them |
 | request_block, block | any | all | Grid repair by (address, checksum) (section 5). request_block carries the address in `op`, the asking replica's last executed op in `commit`, and as its body the checksum as a little-endian u128 and then the block type as a byte. A replica that has executed fewer ops than `commit`, or has not yet written the block its state machine wrote last, does not answer: it may still write the block. block answers with the same `op` and the block as its body, whole and checked against the reference by the sender's read; or, when the sender does not hold that block whole, with the checksum alone as its body ("not available") |
@@ -112,7 +145,13 @@ Timeouts are deadlines on the monotonic clock, checked on every event-loop tick.
   - A replica answers request_prepare from memory or by reading its WAL. A read that finds the slot damaged marks it faulty: the replica then answers nothing for it, never nacks it, and repairs it in turn, writing the peer's copy back to the slot.
   - Repair runs in its own scheduling class, with one request in flight per replica, sent first to the replica the log came from (the primary in status normal) and, when no answer comes within a heartbeat interval, to the next replica, with backoff. That bounds the load it puts on the commit path.
   - An op older than the WAL holds is answered "not available": the asking replica needs state sync.
-- **Recovery after crash:** load superblock, classify WAL slots (document 01), replay from checkpoint. A slot that the superblock headers name but whose prepare is missing or damaged is faulty and repaired; it does not make the head uncertain. If the head of the WAL is uncertain, enter `recovering_head` and learn the true head from a start_view before participating. A replica never votes on the basis of a log it cannot verify. A replica that was the primary of its log_view does not resume that view after a restart: its pipeline is lost, and resuming could assign again op numbers whose prepares it already sent. It takes status `recovering` and votes for the next view.
+- **Recovery after crash:** load superblock, classify WAL slots (document 01), replay from checkpoint. A slot that the superblock headers name but whose prepare is missing or damaged is faulty and repaired; it does not make the head uncertain. If the head of the WAL is uncertain, enter `recovering_head` and learn the true head from a start_view before participating. A replica never votes on the basis of a log it cannot verify. A replica that was the primary of its log_view does not resume that view after a restart: its pipeline is lost, and resuming could assign again op numbers whose prepares it already sent. It takes status `recovering` and votes for the next view. As `granite_vsr::replica` implements it:
+  - A restarted replica is in status recovering while it opens the superblock and recovers the WAL, and drops every message until both are done. It takes view and log_view from the superblock.
+  - Its log is the WAL's ops from op 1 that chain to one another, each op the superblock's headers name agreeing with them, and then the headers the superblock names that the WAL lacks, which repair brings. Ops of the WAL past that log, the leftovers on disk of a truncation, are dropped. An op it holds whose slot is corrupt is faulty.
+  - The head is uncertain, and the replica takes status recovering_head, when an op after its log may have been appended in log_view: the header ring's entry after the WAL's head is damaged (document 01); an entry up to the head is damaged and the slot holds no whole prepare of its op (a hole); the WAL ends, or leaves the installed log, before the superblock's headers begin, so that what it holds cannot be checked against them; or past the log an entry names an op of log_view. Otherwise it takes the status of the edges 4 and 5 of section 1.
+  - In recovering_head it sends no start_view_change, do_view_change, prepare_ok or nack_prepare (assertions), runs no timeout, and drops votes, do_view_change, prepares and requests for repair (section 2). It asks the replicas in turn for the start_view; only a primary in status normal answers. It adopts a start_view of its view or a later one as section 4 step 5 says, its log checked against the headers, which repair extends when it cannot be. A start_view of its own view will do: that view's primary holds every op the replica may have acknowledged in it. The log adopted holds every committed op, so what the replica may have acknowledged past it was never committed.
+  - Its state machine is empty, so it executes the committed ops again from its WAL, and it knows as committed every op 8 or more before its log's head (the pipeline bound: the primary that prepared the head had committed them). A new primary reads into its pipeline from the WAL the ops of its log not known committed, so that it commits them in its view.
+  - Not yet: replay starts at op 1, and a WAL that has wrapped restarts in recovering_head, until checkpoints let replay start from one (T2.2.7).
 - **Grid repair:** request blocks by (address, checksum). A replica also scrubs its grid in the background at a fixed pace and repairs what it finds. As `granite_vsr::replica` implements it:
   - The replica owns the grid. The state machine writes its blocks through it, and the replica executes no further op until the block an op wrote is written. Its caller reads blocks with `Replica::read_block`; at most 4 reads are outstanding (`READS_MAX`), and one more is refused as busy.
   - A read that fails the grid's checks queues the block for repair and waits; once a peer's copy is written back, the read is submitted again. At most 16 blocks are queued, and the scrubber leaves room for one per read.

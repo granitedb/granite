@@ -39,6 +39,9 @@ const GRID: storage::Faults = storage::Faults {
 pub const FAULTS: Faults = Faults {
     storage: GRID,
     grid: true,
+    // shortcut: a crashed replica stays down, as a restarted one has no grid
+    // until checkpoints (T2.2.7) let it open the one on its disk.
+    restart: false,
     ..Faults::NETWORK_CRASHES
 };
 

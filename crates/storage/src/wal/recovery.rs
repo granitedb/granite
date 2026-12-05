@@ -311,9 +311,6 @@ impl Recovery {
     }
 }
 
-/// How much of a slot recovery reads: as far as the prepare the header ring
-/// names reaches, or one sector. A prepare other than the named one is
-/// classified by its header alone.
 impl Recovery {
     /// Whether an op up to the head maps to `slot` but the header ring's
     /// entry does not name it (rows 3 to 5). Not the slot of the op after
@@ -337,6 +334,9 @@ impl Recovery {
     }
 }
 
+/// How much of a slot recovery reads: as far as the prepare the header ring
+/// names reaches, or one sector. A prepare other than the named one is
+/// classified by its header alone.
 fn read_len(named: &Named) -> u32 {
     match named {
         Named::Prepare(header) => header.size.get(),

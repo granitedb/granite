@@ -976,6 +976,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         self.is_faulty(op)
     }
 
+    /// Whether the WAL keeps op `op`, past the log, with checksum
+    /// `checksum`: a copy from before a restart with an uncertain head,
+    /// which the replica serves to its peers.
+    pub fn keeps(&self, op: u64, checksum: u128) -> bool {
+        self.kept(op, checksum)
+    }
+
     /// The head of the log: its last op, prepare held or not.
     pub fn log_head(&self) -> u64 {
         self.log_op()
@@ -3901,10 +3908,11 @@ mod tests {
     }
 
     /// A replica in recovering_head takes no part in a view change and
-    /// acknowledges nothing: it never votes, drops votes, do_view_change
+    /// acknowledges nothing: it runs no timeout, drops votes, do_view_change
     /// and prepares by status, and answers no request_prepare with a nack,
-    /// so it sends no start_view_change, do_view_change, prepare_ok or
-    /// nack_prepare.
+    /// so here it sends no start_view_change, do_view_change, prepare_ok or
+    /// nack_prepare. It votes only to bring the group up to its own view
+    /// (`recovering_head_ahead_of_the_group_votes_it_forward`).
     #[test]
     fn a_replica_in_recovering_head_sends_no_do_view_change_and_no_prepare_ok() {
         let (hub, pool) = (Hub::new(), MessagePool::new(16));

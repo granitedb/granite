@@ -524,9 +524,9 @@ pub struct Outcome {
     pub unrepairable: Option<u64>,
     /// Of an unrepairable op, when too few live replicas may nack it for a
     /// nack quorum, as those in recovering_head and those whose slot of it
-    /// is damaged never do: it may have committed, so by design it blocks
-    /// the view change (document 02 section 4) and the recovery check does
-    /// not apply.
+    /// is damaged never do, and no replica kept a copy of it past its log:
+    /// it may have committed, so by design it blocks the view change
+    /// (document 02 section 4) and the recovery check does not apply.
     pub stuck: Option<u64>,
     /// Prepares taken from repair, nack_prepare messages sent, and answers
     /// that an op was outside a peer's WAL, summed over the replicas.
@@ -1425,11 +1425,19 @@ pub fn run_plan(
         outcome.unrepairable = unrepairable(&group_replicas, faults);
     }
     outcome.stuck = outcome.unrepairable.filter(|&op| {
-        let nackers = live()
-            .filter_map(|i| group_replicas[i].as_ref())
+        let live: Vec<_> = live().filter_map(|i| group_replicas[i].as_ref()).collect();
+        // A copy a replica kept past its log, after a restart with an
+        // uncertain head, repairs the op after all.
+        let kept = live.iter().any(|r| {
+            live.iter()
+                .filter_map(|s| s.prepare_header(op))
+                .any(|h| r.keeps(op, h.checksum.get()))
+        });
+        let nackers = live
+            .iter()
             .filter(|r| r.status() != Status::RecoveringHead && !r.damaged(op))
             .count();
-        nackers < n - n.div_ceil(2) + 1
+        !kept && nackers < n - n.div_ceil(2) + 1
     });
     for (i, replica) in group_replicas.iter().enumerate() {
         if let Some(replica) = replica {

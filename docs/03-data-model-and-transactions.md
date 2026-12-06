@@ -39,7 +39,7 @@ The catalog (`crates/schema`) holds the schema version and the table groups; a g
 | 12 | `KeyColumnNotAllowed` | No primary key or partition key column is a float or Nullable, also under LowCardinality (section 2.1). |
 | 13 | `PartitionKeyNotPrefix` | Every primary key in a group starts with the group's partition key columns: same names, same types, same order. |
 | 14 | `KeyTooLarge` | The longest encoding of the primary key, and of the partition key, is within the key limit of section 8: the sum over its columns of the fixed width, or 2 x max + 2 for String and Bytes, whose every byte may be escaped. A key that passes can never fail with `KeyTooLarge` at run time. |
-| 15 | `RowTooLarge` | The static row bound (section 2.4) is within the row limit of section 8 and, with a message header, within one message. |
+| 15 | `RowTooLarge` | The static row bound (section 2.4), with what a part adds to a row, is within the row limit of section 8, and the static row bound with a message header is within one message. A part adds the hidden `_ts` (8 bytes), a chunk's version byte, and a codec id per column, `_ts` included, two for a Nullable one (document 01 section 4), so that a chunk of the largest row stays within twice the 32 KiB chunk target. |
 | 16 | `NoLayout` | Every table declares its layout: `row`, `columnar` or `groups(...)`. |
 | 17 | `LayoutGroups` | A `groups(...)` layout puts every column in exactly one group and has no empty group. |
 | 18 | `RetentionUnsupported` | Retention is `forever`, or for a versioned table a time after which old versions are dropped. Archiving, and dropping rows of an immutable table, need time segments and are rejected until phase 7. |
@@ -193,7 +193,7 @@ For example, 1,000 clients each creating 1,000,000 ids per second for a year (N 
 
 One row of a table is its columns in declaration order, then a heap. A fixed-width column is its storage representation (section 2.2). A String or Bytes column is a slot of two u32 little-endian, the offset of its content in the heap and its length, and the content goes to the heap, in column order; Nullable puts its flag byte before the slot, and a null is the flag and the slot all zero with nothing in the heap; LowCardinality(T) is encoded as T. Offsets count from the start of the row's heap. A row batch (T1.4.4) places the slots of many rows over one shared heap.
 
-The static row bound of a table is the sum over its columns of the fixed width, or the slot (8 bytes, plus 1 for Nullable) and `max` for String and Bytes. No encoded row exceeds it, and a row with every String and Bytes at its maximum length reaches it. Hidden columns (`_ts`, `_tombstone`, document 01 section 4) are added by the server and are not part of this encoding.
+The static row bound of a table is the sum over its columns of the fixed width, or the slot (8 bytes, plus 1 for Nullable) and `max` for String and Bytes. No encoded row exceeds it, and a row with every String and Bytes at its maximum length reaches it. Hidden columns (`_ts`, `_tombstone`, document 01 section 4) are added by the server and are not part of this encoding; the row limit of section 8 counts `_ts` and what a part adds to a row on top of this bound (`RowTooLarge`, section 1.1).
 
 ## 3. Table kinds
 
@@ -539,6 +539,8 @@ For workflows that span external systems, the schema library provides a standard
 | Tables per cluster | 4096 |
 | Programs per cluster | 4096 |
 | Open time buckets per segmented table | 64 |
+
+The row encoded size counts, on top of the static row bound (section 2.4), the hidden `_ts` and what a part adds to a row: a chunk's version byte and a codec id per column, `_ts` included, two for a Nullable one (`RowTooLarge`, section 1.1). So every table the schema admits fits a part (document 01 section 4).
 
 ## 9. Semantics fixed during review (2026-11-17)
 

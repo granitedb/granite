@@ -288,7 +288,8 @@ impl Table {
         if key_size > FORMAT.primary_key_size_max {
             return Err((Error::KeyTooLarge, At::Key));
         }
-        if !row_fits(self.row_size_max(), &FORMAT) {
+        let size = self.row_size_max();
+        if !row_fits(size, &FORMAT) || size + self.part_overhead() > FORMAT.row_size_max {
             return Err((Error::RowTooLarge, At::Name));
         }
         match (self.kind, self.retention) {
@@ -320,6 +321,23 @@ impl Table {
     /// column types alone (document 03 section 2.4).
     pub fn row_size_max(&self) -> u64 {
         self.columns.iter().map(|c| column_size_max(&c.ty)).sum()
+    }
+
+    /// Bytes a part adds to the table's largest row (document 01 section 4,
+    /// Format): the hidden `_ts`, a `u64`; a group chunk's version byte; and
+    /// a codec id per column, `_ts` included, two for a Nullable one. The
+    /// row limit counts them, so that a chunk of one row fits a part.
+    fn part_overhead(&self) -> u64 {
+        let nullable = |ty: &Type| match ty {
+            Type::LowCardinality(inner) => matches!(**inner, Type::Nullable(_)),
+            ty => matches!(ty, Type::Nullable(_)),
+        };
+        let ids: u64 = self
+            .columns
+            .iter()
+            .map(|c| 1 + u64::from(nullable(&c.ty)))
+            .sum();
+        8 + 1 + 1 + ids
     }
 
     /// Encodes one row (document 03 section 2.4): each column in declaration

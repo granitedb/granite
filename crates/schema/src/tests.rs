@@ -487,9 +487,24 @@ fn row_limit() {
         };
         (c.validate(), table(&mut c).row_size_max())
     };
-    let max = FORMAT.row_size_max - fixed - SLOT;
-    assert_eq!(row(max), (Ok(()), FORMAT.row_size_max));
+    // A part adds `_ts` (8 bytes), a chunk version byte and a codec id per
+    // column, `_ts` included: 8 + 1 + 5 for these four columns.
+    let overhead = 8 + 1 + 5;
+    let max = FORMAT.row_size_max - fixed - SLOT - overhead;
+    assert_eq!(row(max), (Ok(()), FORMAT.row_size_max - overhead));
     assert_eq!(row(max + 1).0, Err(Error::RowTooLarge));
+
+    // A Nullable column takes a flag byte in the row and a second codec id.
+    let nullable = |max: u64| {
+        let mut c = base();
+        let bytes = Type::Bytes {
+            max: u32::try_from(max).unwrap(),
+        };
+        table(&mut c).columns[3].ty = Type::Nullable(Box::new(bytes));
+        c.validate()
+    };
+    assert_eq!(nullable(max - 2), Ok(()));
+    assert_eq!(nullable(max - 1), Err(Error::RowTooLarge));
 }
 
 #[test]

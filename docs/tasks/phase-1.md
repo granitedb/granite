@@ -487,6 +487,7 @@ Design reference for the whole phase: `docs/01-storage.md`.
 - [ ] A batch of 1,000 lookups submits its reads together: the number of submission calls is bounded by a constant, not by 1,000 (counter).
 - [ ] A report gives point-read latency (median, p99, p99.9) by level depth 0 to 6 for each layout on real hardware, with a cold block cache and a warm one.
 - [ ] No lookup task slice exceeds 1 ms.
+- [ ] `granite inspect part` shows a part of the format of document 01 section 4 as the tree writes it, with its key index and chunk statistics, with a test against a committed sample data file with expected output (from T7.3.2).
 
 ## T1.3.6 Filter cache with its own memory budget
 

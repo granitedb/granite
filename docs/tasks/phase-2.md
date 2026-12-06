@@ -257,6 +257,7 @@ Design reference for the whole phase: `docs/02-replication.md`. "Invariant N" be
 - [ ] A reply of 4 KiB is stored inline and one of 4 KiB plus one byte in a block; both are returned intact (tests).
 - [ ] Removing the duplicate check, as a deliberate defect, violates invariant 4 within 1,000 seeds (injected bug).
 - [ ] No false alarm from the linearizability checker over seed gate 100,000 on the correct implementation with all faults (from T2.3.2).
+- [ ] `granite inspect` shows the session table read-only, with a test against a committed sample data file with expected output (from T7.3.2).
 
 ## T2.2.12 Request coalescing: multi-frame prepares across clients and operations
 

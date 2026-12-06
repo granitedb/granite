@@ -316,12 +316,12 @@ Design references: `docs/02-replication.md` sections 9 and 10, `docs/04-cluster-
 **Goal.** An engineer can look inside a data file when something has gone wrong.
 
 **Work.**
-- `granite inspect` subcommands: superblock copies; WAL slots with their classification; manifest, levels and parts; a part's header, indexes and chunk statistics; a block by address with verification; the free set; session and pending-transaction tables.
+- `granite inspect` subcommands: superblock copies; WAL slots with their classification; manifest, levels and parts; a part's header and blocks, as the tree writes it; a block by address with verification; the free set.
 - Read-only operation on a file that may belong to a running or crashed replica.
 - Machine-readable output as well as text.
 - A verify mode that checks every checksum in a file.
 
-**Not in this card.** Repair by hand; the tool never writes.
+**Not in this card.** Repair by hand; the tool never writes. The session table, which does not exist yet (moved to T2.2.9). The pending-transaction table, which does not exist yet (moved to T5.2.1). A part's key index and chunk statistics, which only a part of the format of document 01 section 4 has, and the tree does not write that format yet (moved to T1.3.5).
 
 **Depends on.** T1.2.6, T1.3.1.
 

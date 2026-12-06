@@ -69,6 +69,7 @@ Design reference: `docs/04-cluster-and-cross-shard.md` sections 4 to 6. "Invaria
 - [ ] The queue releases work in strictly increasing timestamp order (assertion and model test).
 - [ ] A transaction id present in the table is never inserted twice (assertion).
 - [ ] Table lookups on the hot path cost one point read and can be served by the row cache (counter).
+- [ ] `granite inspect` shows the pending-transaction table read-only, with a test against a committed sample data file with expected output (from T7.3.2).
 
 ## T5.2.2 Independent transactions: propose, vote, finalize, execute
 

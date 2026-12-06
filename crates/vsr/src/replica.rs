@@ -2578,7 +2578,14 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         }
         assert!(
             agree >= self.commit_min,
-            "an executed op is in every later view's log"
+            "an executed op is in every later view's log: replica {} executed op {} (log \
+             {}..={}), and its log agrees with the headers of ops {}..={} up to op {agree}",
+            self.config.replica,
+            self.commit_min,
+            self.log_start,
+            self.op,
+            first.op.get(),
+            headers.last().map_or(0, |h| h.op.get()),
         );
         Some(agree)
     }
@@ -2662,6 +2669,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             return;
         }
         self.lags(commit);
+        if op < self.commit_min {
+            // Sent before this replica loaded a later checkpoint by state
+            // sync: the primary's log has gone past it since.
+            return;
+        }
         if self.status == Status::RecoveringHead {
             // A start_view of its view or a later one, from a primary in
             // status normal, fixes an uncertain head: adopted once checked.

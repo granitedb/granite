@@ -199,6 +199,12 @@ impl<S: StateMachine> Replica<'_, S> {
         while self.log_headers.front().is_some_and(|h| h.op.get() <= op) {
             self.log_headers.pop_front();
         }
+        // A start_view taken before ends before the checkpoint: the
+        // primary's log has gone past it, and is asked for again.
+        if self.target.last().is_some_and(|h| h.op.get() < op) {
+            self.target.clear();
+            self.start_view = None;
+        }
         if (self.log_headers.front())
             .is_some_and(|h| h.op.get() == op + 1 && h.parent.get() != checksum)
         {

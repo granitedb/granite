@@ -696,8 +696,11 @@ pub struct Outcome {
     /// checkpoint op of each replica at the end.
     pub converged: u64,
     pub checkpoint_ops: Vec<u64>,
-    /// When the lagging replica of [`Plan::lag`] was let back in.
+    /// When the lagging replica of [`Plan::lag`] was let back in, and
+    /// whether the others had then executed the op it waits for, or the
+    /// faults stopped first.
     pub lag_ended: Option<u64>,
+    pub lagged_past: bool,
     /// Whether each replica was up at the end.
     pub up: Vec<bool>,
 }
@@ -921,8 +924,8 @@ pub struct Plan {
     pub reads: bool,
     pub corrupt: Option<Corrupt>,
     /// A replica partitioned from the others, both ways, from the start
-    /// until one of them has executed the op: one that lags further than
-    /// their WALs reach, and catches up by state sync.
+    /// until one of them has executed the op, or the faults stop: one that
+    /// lags further than their WALs reach, and catches up by state sync.
     pub lag: Option<(usize, u64)>,
     /// Chance per tick, in millionths, that the lagging replica of `lag`
     /// crashes while it syncs, up to [`SYNC_CRASHES`] times; it restarts as
@@ -1434,8 +1437,11 @@ pub fn run_plan(
                         .filter(|&j| j != r)
                         .filter_map(|j| group_replicas[j].as_ref().map(Replica::commit_min))
                         .max();
-                    if executed.is_some_and(|op| op >= until) {
+                    let past = executed.is_some_and(|op| op >= until);
+                    // At the latest when the faults stop, as a partition.
+                    if past || quiet {
                         lagging = None;
+                        outcome.lagged_past = past;
                         fabric.set_faults(if quiet {
                             network::Faults::default()
                         } else {
@@ -1748,7 +1754,8 @@ impl Converge {
                 continue;
             };
             let op = header.op.get();
-            if op <= self.looked[i] || replica.syncing() {
+            // An opening replica has not loaded its checkpoint yet.
+            if op <= self.looked[i] || replica.syncing() || replica.opening() {
                 continue;
             }
             self.looked[i] = op;
@@ -1773,17 +1780,27 @@ impl Converge {
                 self.first.insert(op, (i, snapshot));
                 continue;
             };
-            let same_blocks = first.blocks.len() == snapshot.blocks.len()
-                && first
-                    .blocks
-                    .iter()
-                    .zip(&snapshot.blocks)
-                    .all(|(a, b)| a.0 == b.0 && (a.1.is_none() || b.1.is_none() || a.1 == b.1));
-            if first.header != snapshot.header || first.root != snapshot.root || !same_blocks {
-                outcome.broken.get_or_insert(format!(
-                    "storage convergence: replica {i}'s checkpoint {op} differs from replica {j}'s"
-                ));
-            }
+            let differs = (first.blocks.iter().zip(&snapshot.blocks))
+                .position(|(a, b)| a.0 != b.0 || a.1.is_some() && b.1.is_some() && a.1 != b.1);
+            let what = if first.header != snapshot.header {
+                "the checkpoint op's header".to_string()
+            } else if first.root != snapshot.root {
+                "the root block".to_string()
+            } else if first.blocks.len() != snapshot.blocks.len() {
+                format!(
+                    "{} blocks, not {}",
+                    snapshot.blocks.len(),
+                    first.blocks.len()
+                )
+            } else if let Some(k) = differs {
+                format!("block {} (address {})", k, snapshot.blocks[k].0.address)
+            } else {
+                continue;
+            };
+            outcome.broken.get_or_insert(format!(
+                "storage convergence: replica {i}'s checkpoint {op} differs from replica {j}'s \
+                 in {what}"
+            ));
         }
     }
 }
@@ -2012,7 +2029,10 @@ pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
         }
     }
     let quorum = outcome.executed.len() / 2 + 1;
+    // A peer gives a block only once it has executed as far as the asker,
+    // which no replica stuck before an unrepairable op does.
     if outcome.live >= quorum
+        && outcome.unrepairable.is_none()
         && let Some(grid) = outcome.unread.as_ref().or(outcome.grid_damaged.as_ref())
     {
         return Some(grid.clone());

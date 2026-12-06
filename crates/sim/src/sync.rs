@@ -2,7 +2,7 @@
 //! crate::replica with a replica partitioned from the start until the
 //! others have executed [`LAG_UNTIL`] ops, more than their WALs hold
 //! (document 01, `wal_slot_count`), so that it can catch up only by state
-//! sync. Every replica checkpoints at each multiple of
+//! sync; or until the faults stop, if the others get no further. Every replica checkpoints at each multiple of
 //! `checkpoint_interval_ops`; the state machines write grid blocks, and
 //! each checkpoint writes a root block that holds the whole state.
 //!
@@ -22,9 +22,10 @@
 //! - The ops each replica executed agree, a synced replica's included: its
 //!   state, restored from the checkpoint's root block, holds the digests of
 //!   every op before it.
-//! - Once the logs are complete, the lagging replica synced, and took the
-//!   checkpoint after the one it synced to, or synced to that one: its grid
-//!   then matched the others'.
+//! - When the others passed the WALs before the faults stopped and the logs
+//!   are then complete, the lagging replica synced, and took the checkpoint
+//!   after the one it synced to, or synced to that one: its grid then
+//!   matched the others'.
 
 use crate::replica::{self, FAULT_DURATION, Faults, Outcome, Plan, ids, run_plan, violation};
 use crate::runner::{Event as LogEvent, Failure, Scenario};
@@ -81,8 +82,9 @@ pub fn verdict(outcome: &Outcome, replicas: u8) -> Option<String> {
     }
     let r = usize::from(replicas) - 1;
     let next = 2 * FORMAT.checkpoint_interval_ops;
-    // Checked once the logs were complete with the lagging replica alive.
-    let live = outcome.complete.is_some() && outcome.up[r];
+    // Once the others had executed past the WALs before the faults stopped,
+    // and the logs were then complete with the lagging replica alive.
+    let live = outcome.lagged_past && outcome.complete.is_some() && outcome.up[r];
     if !live {
         return None;
     }

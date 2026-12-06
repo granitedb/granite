@@ -19,7 +19,7 @@ fn behind(release: Option<u64>) -> (Faults, Plan) {
     };
     let plan = Plan {
         requests: REQUESTS,
-        burst_every: 2,
+        burst_every: 8,
         duration: 2_500 * MILLISECOND,
         release,
         ..Plan::of(faults)
@@ -27,13 +27,13 @@ fn behind(release: Option<u64>) -> (Faults, Plan) {
     (faults, plan)
 }
 
-/// Late enough that the others have executed past the WAL, at the load of
-/// [`behind`].
-const RELEASE: u64 = 1_200 * MILLISECOND;
+/// When the others have executed past the WAL, and past the first
+/// checkpoint, but not yet the second, at the load of [`behind`].
+const RELEASE: u64 = 900 * MILLISECOND;
 
 fn run(seed: u64, replicas: u8, faults: Faults, plan: Plan, pool: &MessagePool) -> Outcome {
     let (cluster, group) = ids(seed);
-    run_plan(
+    let o = run_plan(
         seed,
         replicas,
         cluster,
@@ -42,7 +42,21 @@ fn run(seed: u64, replicas: u8, faults: Faults, plan: Plan, pool: &MessagePool) 
         plan,
         pool,
         &mut Log::new(0),
-    )
+    );
+    eprintln!(
+        "DEBUG seed {seed} n {replicas}: adopted {} syncs {} converged {} checkpoints {:?} executed {:?} answers {} requests {} lag_ended {:?} broken {:?} incomplete {:?}",
+        o.adopted,
+        o.syncs,
+        o.converged,
+        o.checkpoint_ops,
+        o.executed.iter().map(Vec::len).collect::<Vec<_>>(),
+        o.sync_answers,
+        o.requests,
+        o.lag_ended,
+        o.broken,
+        o.incomplete
+    );
+    o
 }
 
 /// With no fault, the replica let in syncs to a checkpoint its peers took,
@@ -100,7 +114,10 @@ fn a_single_lying_peer_never_has_its_checkpoint_adopted() {
         assert_eq!(outcome.broken, None, "seed {seed}");
         assert!(outcome.sync_answers > 0, "seed {seed}: it asked");
         assert_eq!(outcome.adopted, 0, "seed {seed}");
-        assert!(outcome.executed[2].is_empty(), "seed {seed}");
+        // It may have taken the first prepares, which reached it before it
+        // ran, but never a checkpoint.
+        assert_eq!(outcome.checkpoint_ops[2], 0, "seed {seed}");
+        assert!(outcome.executed[2].len() < INTERVAL as usize, "seed {seed}");
 
         let faults = Faults {
             cut_off: 0b10000,
@@ -184,5 +201,44 @@ fn commit_latency_while_a_peer_syncs_stays_within_ten_percent() {
     assert!(
         syncing * 10 < out * 11,
         "p99 {syncing} ns while syncing, {out} ns without"
+    );
+}
+
+#[test]
+#[ignore]
+fn debug_seed() {
+    let seed: u64 = std::env::var("SEED").unwrap().parse().unwrap();
+    let replicas: u8 = std::env::var("N").unwrap().parse().unwrap();
+    let pool = MessagePool::new(2 * POOL);
+    let (cluster, group) = ids(seed);
+    let o = run_plan(
+        seed,
+        replicas,
+        cluster,
+        group,
+        sync::FAULTS,
+        sync::plan(replicas, 0),
+        &pool,
+        &mut Log::new(0),
+    );
+    eprintln!(
+        "lagged_past {} incomplete {:?}\nunread {:?}\nunrepairable {:?} complete {:?} recovered {:?} lag_ended {:?} live {} up {:?} crashed {:?} adopted {} syncs {} restarts {} grid_unrepairable {} refused {} repaired {} checkpoints {:?}",
+        o.lagged_past,
+        o.incomplete,
+        o.unread,
+        o.unrepairable,
+        o.complete,
+        o.recovered,
+        o.lag_ended,
+        o.live,
+        o.up,
+        o.crashed,
+        o.adopted,
+        o.syncs,
+        o.restarts,
+        o.grid_unrepairable,
+        o.grid_refused,
+        o.grid_repaired,
+        o.checkpoint_ops
     );
 }

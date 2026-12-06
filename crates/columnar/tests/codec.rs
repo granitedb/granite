@@ -971,7 +971,7 @@ fn reading_one_value_does_not_scan_preceding_values() {
                         _ => (rng.next_u64() % 101) as usize,
                     };
                     let value = vec![b'a' + (rng.next_u64() % 26) as u8; len];
-                    (!ty.nullable || rng.next_u64() % 3 != 0).then_some(value)
+                    (!ty.nullable || !rng.next_u64().is_multiple_of(3)).then_some(value)
                 })
                 .collect();
             let values: Vec<Option<&[u8]>> = data.iter().map(|v| v.as_deref()).collect();

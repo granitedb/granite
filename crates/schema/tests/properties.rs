@@ -63,6 +63,7 @@ fn random_catalog(rng: &mut Rng) -> Option<Catalog> {
                 primary_key,
                 layout: Some(layout),
                 retention,
+                time_bucket: None,
             }],
         }],
     };

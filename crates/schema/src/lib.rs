@@ -10,7 +10,7 @@
 use granite_base::constants::{FORMAT, FormatConstants};
 use granite_types::key::Order;
 use granite_types::storage::encode_fixed;
-use granite_types::{Type, Value};
+use granite_types::{TimePrecision, Type, Value};
 use std::collections::BTreeSet;
 
 mod encoding;
@@ -52,6 +52,21 @@ pub struct Table {
     /// `None` is a table that declared no layout, which is rejected: there is no default.
     pub layout: Option<Layout>,
     pub retention: Retention,
+    /// The time segments of the table, if it declares them (document 01
+    /// section 5): one tree per time bucket.
+    pub time_bucket: Option<TimeBucket>,
+}
+
+/// A time bucket on a `Timestamp` column of the primary key: a row whose
+/// column holds `t`, in units of 10^-p seconds, belongs to bucket
+/// `floor(t / w)`, `w` being the width in those units. The bucket depends on
+/// the value and the schema alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeBucket {
+    /// Index into the table's columns.
+    pub column: u16,
+    /// The width of a bucket, in milliseconds.
+    pub width_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +125,14 @@ pub enum Error {
     NoLayout = 16,
     LayoutGroups = 17,
     RetentionUnsupported = 18,
+    /// The time bucket's column is not a `Timestamp` column of the table.
+    TimeBucketColumn = 19,
+    /// The time bucket's column is not an ascending primary key column in
+    /// the partition key or right after it.
+    TimeBucketKey = 20,
+    /// The time bucket's width is not a whole number, at least 1, of the
+    /// column's units, or does not fit an `i64` of them.
+    TimeBucketWidth = 21,
 }
 
 /// Where in a catalog [`Catalog::check`] found a broken rule.
@@ -135,6 +158,7 @@ pub enum At {
     KeyColumn(usize),
     Layout,
     Retention,
+    TimeBucket,
 }
 
 /// Bytes of a String or Bytes slot in a row: offset and length, both u32.
@@ -208,6 +232,19 @@ impl TableGroup {
             {
                 return Err((Error::PartitionKeyNotPrefix, Some(i), At::Key));
             }
+            // The time column decides the bucket, so a key lives in one
+            // bucket only and a uniqueness check reads that bucket alone;
+            // and a scan within a partition, in key order, meets the
+            // buckets in ascending order (document 01 section 5).
+            if let Some(bucket) = t.time_bucket {
+                let place = t
+                    .primary_key
+                    .iter()
+                    .position(|&k| k == (bucket.column, Order::Asc));
+                if place.is_none_or(|p| p > self.partition_key.len()) {
+                    return Err((Error::TimeBucketKey, Some(i), At::TimeBucket));
+                }
+            }
         }
         Ok(())
     }
@@ -256,9 +293,27 @@ impl Table {
         }
         match (self.kind, self.retention) {
             // Archiving and dropping rows need time segments (phase 7).
-            (_, Retention::Forever) | (Kind::Versioned, Retention::DropAfterMs(_)) => Ok(()),
-            _ => Err((Error::RetentionUnsupported, At::Retention)),
+            (_, Retention::Forever) | (Kind::Versioned, Retention::DropAfterMs(_)) => {}
+            _ => return Err((Error::RetentionUnsupported, At::Retention)),
         }
+        if let Some(bucket) = self.time_bucket {
+            let at = At::TimeBucket;
+            let Some(Type::Timestamp(p)) = column(bucket.column).map(|c| &c.ty) else {
+                return Err((Error::TimeBucketColumn, at));
+            };
+            bucket.width(*p).ok_or((Error::TimeBucketWidth, at))?;
+        }
+        Ok(())
+    }
+
+    /// The time bucket's column and its width in the column's units, if the
+    /// table, which must be valid, declares one.
+    pub fn time_bucket_width(&self) -> Option<(u16, u64)> {
+        let bucket = self.time_bucket?;
+        let Type::Timestamp(p) = self.columns[usize::from(bucket.column)].ty else {
+            panic!("a valid table's time bucket is on a Timestamp column");
+        };
+        Some((bucket.column, bucket.width(p).expect("a valid width")))
     }
 
     /// The static upper bound of [`Table::encode_row`]'s output, from the
@@ -282,6 +337,22 @@ impl Table {
         row.extend(heap);
         assert!(row.len() as u64 <= self.row_size_max());
         Ok(row)
+    }
+}
+
+impl TimeBucket {
+    /// The width in units of 10^-`p` seconds: a whole number from 1 to
+    /// `i64::MAX`, or `None`.
+    fn width(&self, p: TimePrecision) -> Option<u64> {
+        let digits = match p {
+            TimePrecision::Seconds => 0,
+            TimePrecision::Millis => 3,
+            TimePrecision::Micros => 6,
+            TimePrecision::Nanos => 9,
+        };
+        let scaled = u128::from(self.width_ms) * 10u128.pow(digits);
+        let units = u64::try_from(scaled / 1_000).ok()?;
+        (scaled % 1_000 == 0 && (1..=i64::MAX as u64).contains(&units)).then_some(units)
     }
 }
 

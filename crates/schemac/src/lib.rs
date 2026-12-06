@@ -13,6 +13,7 @@
 use granite_base::constants::FORMAT;
 use granite_schema::{
     At, Catalog, Column, Error, Invalid, Kind, Layout, Partitioning, Retention, Table, TableGroup,
+    TimeBucket,
 };
 use granite_types::key::Order;
 use granite_types::{TimePrecision, Type};
@@ -133,6 +134,7 @@ struct TableSpans {
     key_columns: Vec<Pos>,
     layout: Pos,
     retention: Pos,
+    time_bucket: Pos,
 }
 
 fn locate(spans: &[GroupSpans], i: &Invalid) -> Pos {
@@ -152,6 +154,7 @@ fn locate(spans: &[GroupSpans], i: &Invalid) -> Pos {
         At::KeyColumn(k) => t.key_columns[k],
         At::Layout => t.layout,
         At::Retention => t.retention,
+        At::TimeBucket => t.time_bucket,
     }
 }
 
@@ -468,7 +471,8 @@ impl<'a> Parser<'a> {
     }
 
     /// `NAME KIND [layout LAYOUT] in GROUP key ( [key column {, key column}] )
-    /// column {, column} [retention RETENTION]`, after `table`. Returns the
+    /// column {, column} [retention RETENTION] [time bucket NAME every
+    /// NUMBER ms]`, after `table`. Returns the
     /// group's name and place too.
     fn table(&mut self) -> Result<(Table, TableSpans, (String, Pos)), Fail> {
         let (name, name_at) = self.name()?;
@@ -533,6 +537,18 @@ impl<'a> Parser<'a> {
                 };
             }
         }
+        let mut bucket_at = name_at;
+        let mut bucket = None;
+        if self.is("time") {
+            self.advance()?;
+            self.keyword("bucket", "expected `bucket`")?;
+            let column = self.name()?;
+            bucket_at = column.1;
+            self.keyword("every", "expected `every`")?;
+            let width_ms = self.u64()?;
+            self.keyword("ms", "expected `ms`")?;
+            bucket = Some((column, width_ms));
+        }
         let (columns, column_spans): (Vec<Column>, Vec<Pos>) = columns.into_iter().unzip();
 
         // Names to column indexes. Too many columns for a u16 index is the column limit.
@@ -556,6 +572,14 @@ impl<'a> Parser<'a> {
         let primary_key = (key.iter())
             .map(|(name, order)| Ok((resolve(name)?, *order)))
             .collect::<Result<_, Fail>>()?;
+        let time_bucket = match bucket {
+            None => None,
+            Some(((name, at), width_ms)) => Some(TimeBucket {
+                column: (index.get(name.as_str()).copied())
+                    .ok_or((at, Problem::Rule(Error::TimeBucketColumn)))?,
+                width_ms,
+            }),
+        };
         let table = Table {
             name,
             kind,
@@ -563,6 +587,7 @@ impl<'a> Parser<'a> {
             primary_key,
             layout,
             retention,
+            time_bucket,
         };
         let spans = TableSpans {
             name: name_at,
@@ -571,6 +596,7 @@ impl<'a> Parser<'a> {
             key_columns: key.iter().map(|((_, at), _)| *at).collect(),
             layout: layout_at,
             retention: retention_at,
+            time_bucket: bucket_at,
         };
         Ok((table, spans, group))
     }
@@ -756,6 +782,13 @@ pub fn print(catalog: &Catalog) -> String {
                 Retention::DropAfterMs(ms) => {
                     let _ = writeln!(s, "  retention drop after {ms} ms");
                 }
+            }
+            if let Some(TimeBucket {
+                column: c,
+                width_ms,
+            }) = t.time_bucket
+            {
+                let _ = writeln!(s, "  time bucket {} every {width_ms} ms", column(&c));
             }
         }
     }

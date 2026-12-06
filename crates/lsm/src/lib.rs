@@ -6,4 +6,5 @@ pub mod manifest;
 pub mod memtable;
 pub mod part;
 pub mod scan;
+pub mod segment;
 pub mod tree;

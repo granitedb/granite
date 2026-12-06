@@ -57,6 +57,7 @@ fn catalog() -> Catalog {
                 primary_key: vec![(0, Order::Asc), (1, Order::Desc)],
                 layout: Some(Layout::Columnar),
                 retention: Retention::Forever,
+                time_bucket: None,
             }],
         }],
     }

@@ -100,6 +100,7 @@ pub fn catalog() -> Catalog {
                 primary_key: vec![(0, Order::Asc), (1, Order::Asc), (2, Order::Asc)],
                 layout: Some(Layout::Row),
                 retention: Retention::Forever,
+                time_bucket: None,
             }],
         }],
     }

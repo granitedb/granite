@@ -2,13 +2,15 @@
 //! little-endian; only valid catalogs are encoded or decoded, and the
 //! encoding is canonical: decoding then encoding gives the same bytes.
 
-use crate::{Catalog, Column, Error, Kind, Layout, Partitioning, Retention, Table, TableGroup};
+use crate::{
+    Catalog, Column, Error, Kind, Layout, Partitioning, Retention, Table, TableGroup, TimeBucket,
+};
 use granite_base::constants::FORMAT;
 use granite_types::key::Order;
 use granite_types::{TimePrecision, Type};
 
 /// The version of this encoding, its first two bytes.
-pub const ENCODING_VERSION: u16 = 1;
+pub const ENCODING_VERSION: u16 = 2;
 
 // Every count of a valid catalog fits the u16 it is encoded in.
 const _: () = assert!(FORMAT.tables_max <= u16::MAX as u64);
@@ -121,6 +123,14 @@ fn table(w: &mut Vec<u8>, t: &Table) {
     };
     w.push(tag);
     w.extend(ms.map(u64::to_le_bytes).into_iter().flatten());
+    match t.time_bucket {
+        None => w.push(0),
+        Some(TimeBucket { column, width_ms }) => {
+            w.push(1);
+            w.extend(column.to_le_bytes());
+            w.extend(width_ms.to_le_bytes());
+        }
+    }
 }
 
 /// Appends the encoding of a type (document 03 section 1.2). The type is not validated.
@@ -271,6 +281,14 @@ impl Reader<'_> {
                 0 => Retention::Forever,
                 1 => Retention::ArchiveAfterMs(self.u64()?),
                 2 => Retention::DropAfterMs(self.u64()?),
+                _ => return Err(Error::Malformed),
+            },
+            time_bucket: match self.u8()? {
+                0 => None,
+                1 => Some(TimeBucket {
+                    column: self.u16()?,
+                    width_ms: self.u64()?,
+                }),
                 _ => return Err(Error::Malformed),
             },
         })

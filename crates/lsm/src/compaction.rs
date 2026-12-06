@@ -249,7 +249,7 @@ enum Pending {
 /// A compaction out of one level of a tree. Built once with its buffers
 /// and started again for each compaction.
 pub struct Compaction {
-    tree: u32,
+    pub(crate) tree: u32,
     rows_max: u64,
     /// The op the compaction started at, which names its output parts.
     op: u64,

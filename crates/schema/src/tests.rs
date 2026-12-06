@@ -1,7 +1,7 @@
 use super::*;
 use granite_types::TimePrecision;
 
-const ALL: [Error; 18] = [
+const ALL: [Error; 21] = [
     Error::Malformed,
     Error::UnknownVersion,
     Error::TooManyGroups,
@@ -20,6 +20,9 @@ const ALL: [Error; 18] = [
     Error::NoLayout,
     Error::LayoutGroups,
     Error::RetentionUnsupported,
+    Error::TimeBucketColumn,
+    Error::TimeBucketKey,
+    Error::TimeBucketWidth,
 ];
 
 fn col(name: &str, ty: Type) -> Column {
@@ -56,6 +59,7 @@ fn base() -> Catalog {
                 primary_key: vec![(0, Order::Asc), (1, Order::Asc)],
                 layout: Some(Layout::Row),
                 retention: Retention::Forever,
+                time_bucket: None,
             }],
         }],
     }
@@ -264,6 +268,65 @@ fn each_rule_rejects_with_its_code() {
                 table(c).retention = Retention::ArchiveAfterMs(1);
             }),
         ),
+        (
+            Error::TimeBucketColumn,
+            Box::new(|c| table(c).time_bucket = Some(bucket(4, 1_000))),
+        ),
+        (
+            Error::TimeBucketColumn,
+            Box::new(|c| table(c).time_bucket = Some(bucket(1, 1_000))),
+        ),
+        (
+            Error::TimeBucketColumn,
+            Box::new(|c| {
+                timed(c, TimePrecision::Millis);
+                table(c).columns[4].ty = Type::Date;
+            }),
+        ),
+        // The time column outside the key, after another key column than
+        // the partition key, or descending.
+        (
+            Error::TimeBucketKey,
+            Box::new(|c| {
+                timed(c, TimePrecision::Millis);
+                table(c).primary_key.remove(1);
+            }),
+        ),
+        (
+            Error::TimeBucketKey,
+            Box::new(|c| {
+                timed(c, TimePrecision::Millis);
+                table(c).primary_key.swap(1, 2);
+            }),
+        ),
+        (
+            Error::TimeBucketKey,
+            Box::new(|c| {
+                timed(c, TimePrecision::Millis);
+                table(c).primary_key[1].1 = Order::Desc;
+            }),
+        ),
+        (
+            Error::TimeBucketWidth,
+            Box::new(|c| {
+                timed(c, TimePrecision::Millis);
+                table(c).time_bucket = Some(bucket(4, 0));
+            }),
+        ),
+        (
+            Error::TimeBucketWidth,
+            Box::new(|c| {
+                timed(c, TimePrecision::Seconds);
+                table(c).time_bucket = Some(bucket(4, 1_500));
+            }),
+        ),
+        (
+            Error::TimeBucketWidth,
+            Box::new(|c| {
+                timed(c, TimePrecision::Nanos);
+                table(c).time_bucket = Some(bucket(4, i64::MAX as u64 / 1_000_000 + 1));
+            }),
+        ),
     ];
     for (code, change) in &cases {
         assert_eq!(with(change), Err(*code), "{code:?}");
@@ -283,6 +346,61 @@ fn each_rule_rejects_with_its_code() {
         Ok(())
     );
     assert_eq!(with(|c| table(c).layout = Some(Layout::Columnar)), Ok(()));
+    // A time bucket on a column right after the partition key, or in it, of
+    // any precision and the widest width that fits.
+    for p in [
+        TimePrecision::Seconds,
+        TimePrecision::Millis,
+        TimePrecision::Micros,
+        TimePrecision::Nanos,
+    ] {
+        assert_eq!(with(|c| timed(c, p)), Ok(()), "{p:?}");
+    }
+    assert_eq!(
+        with(|c| {
+            timed(c, TimePrecision::Nanos);
+            table(c).time_bucket = Some(bucket(4, i64::MAX as u64 / 1_000_000));
+        }),
+        Ok(())
+    );
+    assert_eq!(
+        with(|c| {
+            timed(c, TimePrecision::Millis);
+            let at = table(c).columns[4].clone();
+            c.groups[0].partition_key.push(at);
+            table(c).primary_key.truncate(2);
+            table(c).primary_key.push((1, Order::Asc));
+        }),
+        Ok(())
+    );
+}
+
+fn bucket(column: u16, width_ms: u64) -> TimeBucket {
+    TimeBucket { column, width_ms }
+}
+
+/// Gives the base table a `Timestamp` column `at` of precision `p`, keyed
+/// right after the partition key, and a time bucket of a minute on it.
+fn timed(c: &mut Catalog, p: TimePrecision) {
+    let t = table(c);
+    t.columns.push(col("at", Type::Timestamp(p)));
+    t.primary_key.insert(1, (4, Order::Asc));
+    t.time_bucket = Some(bucket(4, 60_000));
+}
+
+#[test]
+fn a_time_bucket_width_is_counted_in_the_column_units() {
+    let width = |p, ms| {
+        let mut c = base();
+        timed(&mut c, p);
+        table(&mut c).time_bucket = Some(bucket(4, ms));
+        table(&mut c).time_bucket_width()
+    };
+    assert_eq!(width(TimePrecision::Seconds, 86_400_000), Some((4, 86_400)));
+    assert_eq!(width(TimePrecision::Millis, 7), Some((4, 7)));
+    assert_eq!(width(TimePrecision::Micros, 7), Some((4, 7_000)));
+    assert_eq!(width(TimePrecision::Nanos, 7), Some((4, 7_000_000)));
+    assert_eq!(table(&mut base()).time_bucket_width(), None);
 }
 
 #[test]
@@ -484,7 +602,12 @@ fn varied() -> Catalog {
     ledger.partitioning = Partitioning::Range;
     ledger.tables[0].name = "columnar".into();
     ledger.tables[0].layout = Some(Layout::Columnar);
-    c.groups.push(ledger);
+    let mut timed_ledger = Catalog {
+        version: 1,
+        groups: vec![ledger],
+    };
+    timed(&mut timed_ledger, TimePrecision::Micros);
+    c.groups.extend(timed_ledger.groups);
     c
 }
 
@@ -511,7 +634,7 @@ fn golden_encoding() {
         .map(|b| format!("{b:02x}"))
         .collect();
     let want = concat!(
-        "0100",             // encoding version 1
+        "0200",             // encoding version 2
         "0100000000000000", // schema version 1
         "0100",             // 1 group
         "07",
@@ -543,6 +666,7 @@ fn golden_encoding() {
         "010000", // key (user_id asc, id asc)
         "01",     // layout row
         "00",     // keep forever
+        "00",     // no time bucket
     );
     assert_eq!(hex, want);
 }
@@ -560,9 +684,18 @@ fn decode_rejects_bad_bytes() {
     let mut trailing = good.clone();
     trailing.push(0);
     assert_eq!(Catalog::decode(&trailing), Err(Error::Malformed));
-    let mut version = good.clone();
-    version[0] = 2;
-    assert_eq!(Catalog::decode(&version), Err(Error::UnknownVersion));
+    for old in [1, 3] {
+        let mut version = good.clone();
+        version[0] = old;
+        assert_eq!(Catalog::decode(&version), Err(Error::UnknownVersion));
+    }
+    let mut tag = base().encode().unwrap();
+    *tag.last_mut().unwrap() = 2;
+    assert_eq!(
+        Catalog::decode(&tag),
+        Err(Error::Malformed),
+        "time bucket tag"
+    );
     // The partition key column's type tag of the base catalog, at byte 31.
     let mut bytes = base().encode().unwrap();
     assert_eq!(bytes[31], 3);
@@ -580,7 +713,7 @@ fn decode_rejects_bad_bytes() {
     let mut invalid = base();
     table(&mut invalid).layout = Some(Layout::Columnar);
     let mut bytes = invalid.encode().unwrap();
-    let last = bytes.len() - 2;
+    let last = bytes.len() - 3;
     assert_eq!(bytes[last], 2);
     bytes[last] = 0;
     assert_eq!(Catalog::decode(&bytes), Err(Error::NoLayout));

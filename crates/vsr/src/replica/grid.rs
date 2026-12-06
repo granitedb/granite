@@ -23,6 +23,12 @@
 //! different scrub positions hold the same blocks. Each replica starts its
 //! tour at an origin derived from its group and index, and keeps it, so a
 //! block is read once per cycle whatever its place.
+//!
+//! A replica that loads a checkpoint, by state sync or after a restart,
+//! reads its root block for itself, repaired like any other, and restores
+//! the state from it; then the scrubber makes one tour of every block the
+//! state names without waiting between reads, and the sync ends once each
+//! was read whole or written back from a peer's copy.
 
 use std::collections::VecDeque;
 
@@ -30,7 +36,7 @@ use granite_base::checksum::checksum;
 use granite_base::header::{Command, Header};
 use granite_io::message_pool::Message;
 use granite_io::{Full, Io, Zone};
-use granite_storage::grid::{self, BLOCK_SIZE, BlockType, Event, Grid, Reference};
+use granite_storage::grid::{self, BLOCK_SIZE, BlockType, Event, Grid, HEADER_SIZE, Reference};
 
 use super::{Busy, CHECKSUM, MILLISECOND, Replica};
 use crate::state_machine::StateMachine;
@@ -66,11 +72,13 @@ struct Damaged {
     installing: bool,
 }
 
-/// A read of the caller's: in flight, or waiting for repair.
+/// A read of the caller's, or the replica's own of a checkpoint's root
+/// block: in flight, or waiting for repair.
 struct Read {
     reference: Reference,
     kind: BlockType,
     submitted: bool,
+    own: bool,
 }
 
 /// The grid and what repairs it.
@@ -80,10 +88,14 @@ pub(super) struct GridRepair {
     reads: Vec<Read>,
     /// Reads finished, for the caller to take, oldest first.
     done: VecDeque<(Reference, Result<Message, GridError>)>,
-    /// The block the state machine asked to write: its buffer, address and
-    /// type until it is submitted, then `None` with `writing` set.
-    pending: Option<(Message, u64, BlockType)>,
-    writing: bool,
+    /// The block the state machine asked to write: its buffer, address,
+    /// type and whether it is a checkpoint's root, until it is submitted;
+    /// then `None`, with `writing` naming whether it is a root.
+    pending: Option<(Message, u64, BlockType, bool)>,
+    writing: Option<bool>,
+    /// While the scrubber tours a checkpoint the replica loads: whether no
+    /// block of this tour turned out unrepairable.
+    tour: Option<bool>,
     /// Per replica: the block being read to answer its request_block.
     serving: Vec<Option<Reference>>,
     /// The request_block in flight: the block and the peer asked.
@@ -115,9 +127,9 @@ impl GridRepair {
         heartbeat: u64,
         now: u64,
     ) -> Self {
-        // The caller's reads, the scrubber's, one per peer served, the state
-        // machine's write and the blocks written back.
-        let ops = READS_MAX + 1 + count + 4;
+        // The caller's reads and the replica's own, the scrubber's, one per
+        // peer served, the state machine's write and the blocks written back.
+        let ops = READS_MAX + 2 + count + 4;
         let salt = [group.to_le_bytes().as_slice(), &[replica]].concat();
         let mut scrub = Timeout::new(SCRUB_INTERVAL, 0, group, replica, 4);
         scrub.start(now);
@@ -127,7 +139,8 @@ impl GridRepair {
             reads: Vec::with_capacity(READS_MAX),
             done: VecDeque::with_capacity(READS_MAX),
             pending: None,
-            writing: false,
+            writing: None,
+            tour: None,
             serving: vec![None; count],
             asked: None,
             resend: Timeout::new(heartbeat, 0, group, replica, 5),
@@ -151,7 +164,14 @@ impl GridRepair {
 
     /// Whether the state machine's last block is not yet written.
     pub(super) fn writing(&self) -> bool {
-        self.pending.is_some() || self.writing
+        self.pending.is_some() || self.writing.is_some()
+    }
+
+    /// Whether no block of the state machine's is being written and no read
+    /// of the caller's or the replica's own is outstanding: a sync may then
+    /// replace the state.
+    pub(super) fn idle(&self) -> bool {
+        !self.writing() && self.reads.is_empty()
     }
 
     fn queued(&self, reference: Reference) -> Option<usize> {
@@ -178,6 +198,10 @@ impl<S: StateMachine> Replica<'_, S> {
         reference: Reference,
         kind: BlockType,
     ) -> Result<(), Busy> {
+        // A syncing replica serves no reads.
+        if self.sync.is_some() {
+            return Err(Busy);
+        }
         let g = &mut self.grid;
         if g.reads.len() + g.done.len() >= READS_MAX {
             return Err(Busy);
@@ -186,6 +210,7 @@ impl<S: StateMachine> Replica<'_, S> {
             reference,
             kind,
             submitted: false,
+            own: false,
         });
         let last = g.reads.len() - 1;
         if g.queued(reference).is_none() && !self.submit_read(io, last) {
@@ -274,28 +299,92 @@ impl<S: StateMachine> Replica<'_, S> {
         // leaves unwritten must be the same on every replica.
         bytes[..BLOCK_SIZE].fill(0);
         if let Some((address, kind)) = self.state_machine.write(&mut bytes[..BLOCK_SIZE]) {
-            self.grid.pending = Some((buffer, address, kind));
+            self.grid.pending = Some((buffer, address, kind, false));
             self.grid_pump(io);
         }
+    }
+
+    /// At a checkpoint: the state's root block, if it has one, in `buffer`.
+    /// Returns whether it is being written.
+    pub(super) fn grid_root<I: Io>(&mut self, io: &mut I, mut buffer: Message) -> bool {
+        assert!(!self.grid.writing(), "one block at a time");
+        let bytes = buffer.bytes_mut().expect("only handle");
+        bytes[..BLOCK_SIZE].fill(0);
+        let Some((address, kind)) = self.state_machine.checkpoint(&mut bytes[..BLOCK_SIZE]) else {
+            return false;
+        };
+        self.grid.pending = Some((buffer, address, kind, true));
+        self.grid_pump(io);
+        true
+    }
+
+    /// Loads the checkpoint whose root block is `root`, at the replica's
+    /// commit_min: reads the root for itself, then tours every block the
+    /// state names (the module's comment).
+    pub(super) fn fetch<I: Io>(&mut self, io: &mut I, root: Reference) {
+        assert!(self.grid.idle() && self.grid.tour.is_none());
+        if root.address == 0 {
+            return self.tour_start(io); // A state with nothing to restore.
+        }
+        self.grid.reads.push(Read {
+            reference: root,
+            kind: BlockType::Manifest,
+            submitted: false,
+            own: true,
+        });
+        self.grid_pump(io);
+    }
+
+    /// Starts the scrubber's tour of the loaded state's blocks, at once.
+    fn tour_start<I: Io>(&mut self, io: &mut I) {
+        let g = &mut self.grid;
+        g.tour = Some(true);
+        g.position = 0;
+        g.count = self.state_machine.blocks();
+        self.tour(io);
+    }
+
+    /// The tour's next read, as soon as the last is done; once every block
+    /// of it was read whole or written back, the sync ends. A tour that met
+    /// an unrepairable block starts again.
+    fn tour<I: Io>(&mut self, io: &mut I) {
+        let Some(clean) = self.grid.tour else {
+            return;
+        };
+        if self.grid.position < self.grid.count {
+            return self.scrub(io);
+        }
+        let g = &mut self.grid;
+        if g.scrubbing.is_some() || !g.queue.is_empty() {
+            return;
+        }
+        if !clean {
+            g.tour = Some(true);
+            g.position = 0;
+            g.count = self.state_machine.blocks();
+            return;
+        }
+        g.tour = None;
+        self.synced(io);
     }
 
     /// Submits what waited for a free slot, a buffer or its block to be
     /// idle: the state machine's write and the reads repaired.
     pub(super) fn grid_pump<I: Io>(&mut self, io: &mut I) {
         let g = &mut self.grid;
-        if let Some((buffer, address, kind)) = g.pending.take() {
+        if let Some((buffer, address, kind, root)) = g.pending.take() {
             if g.grid.busy(address) {
-                g.pending = Some((buffer, address, kind));
+                g.pending = Some((buffer, address, kind, root));
             } else {
                 match g.grid.write(io, address, kind, buffer) {
                     Ok(_) => {
-                        g.writing = true;
+                        g.writing = Some(root);
                         // A peer's copy of the block this one replaces is no
                         // longer wanted there.
                         g.queue
                             .retain(|d| d.installing || d.reference.address != address);
                     }
-                    Err(Full(buffer)) => g.pending = Some((buffer, address, kind)),
+                    Err(Full(buffer)) => g.pending = Some((buffer, address, kind, root)),
                 }
             }
         }
@@ -305,6 +394,7 @@ impl<S: StateMachine> Replica<'_, S> {
                 self.submit_read(io, i);
             }
         }
+        self.tour(io);
     }
 
     /// A completion of the grid's.
@@ -320,10 +410,16 @@ impl<S: StateMachine> Replica<'_, S> {
                     g.queue.remove(i);
                     g.repaired += 1;
                 } else {
-                    assert!(g.writing, "a block the state machine wrote");
-                    g.writing = false;
+                    let root = g.writing.take().expect("a block the state machine wrote");
                     self.state_machine.written(reference);
-                    self.execute(io);
+                    match root {
+                        true => self.checkpoint_written(io, reference),
+                        false => {
+                            // A checkpoint's root follows its op's block.
+                            self.take_checkpoint(io);
+                            self.execute(io);
+                        }
+                    }
                 }
             }
             Event::Read { reference, result } => self.on_block_read(io, reference, result),
@@ -340,6 +436,7 @@ impl<S: StateMachine> Replica<'_, S> {
         reference: Reference,
         result: Result<Message, grid::ReadError>,
     ) {
+        let fetching = self.fetching();
         let g = &mut self.grid;
         if let Some(i) = g
             .reads
@@ -347,7 +444,14 @@ impl<S: StateMachine> Replica<'_, S> {
             .position(|r| r.submitted && r.reference == reference)
         {
             match result {
+                Ok(block) if g.reads[i].own => {
+                    g.reads.swap_remove(i);
+                    let content = &block.bytes()[HEADER_SIZE..BLOCK_SIZE];
+                    (self.state_machine).restore(self.commit_min, reference, content);
+                    self.tour_start(io);
+                }
                 Ok(block) => {
+                    assert!(!fetching, "a syncing replica serves no reads");
                     g.reads.swap_remove(i);
                     g.done.push_back((reference, Ok(block)));
                 }
@@ -431,8 +535,12 @@ impl<S: StateMachine> Replica<'_, S> {
     /// Reads the next block of the scrubber's tour.
     fn scrub<I: Io>(&mut self, io: &mut I) {
         let g = &mut self.grid;
-        if g.scrubbing.is_some() || g.queue.len() + READS_MAX >= QUEUE_MAX {
+        // Room for every read of the caller's and the replica's own.
+        if g.scrubbing.is_some() || g.queue.len() + READS_MAX + 1 >= QUEUE_MAX {
             return;
+        }
+        if g.position == g.count && g.tour.is_some() {
+            return; // The tour ends in `tour`.
         }
         if g.position == g.count {
             g.cycles += u64::from(g.count > 0);
@@ -507,8 +615,13 @@ impl<S: StateMachine> Replica<'_, S> {
         let g = &mut self.grid;
         let reference = g.queue.remove(i).expect("queued").reference;
         g.unrepairable += 1;
-        while let Some(r) = (g.reads.iter()).position(|r| r.reference == reference && !r.submitted)
-        {
+        // A tour of a checkpoint goes round again; the replica's own read of
+        // its root is submitted again, and repaired again.
+        if g.tour.is_some() {
+            g.tour = Some(false);
+        }
+        let waiting = |r: &Read| r.reference == reference && !r.submitted && !r.own;
+        while let Some(r) = g.reads.iter().position(waiting) {
             g.reads.swap_remove(r);
             g.done.push_back((reference, Err(GridError::Unrepairable)));
         }
@@ -529,8 +642,10 @@ impl<S: StateMachine> Replica<'_, S> {
             checksum: u128::from_le_bytes(request[..CHECKSUM].try_into().expect("16 bytes")),
         };
         // Not yet executed as far as the asker, or the state machine's block
-        // not yet written: this replica may still write the block.
-        let behind = self.commit_min < header.commit.get() || self.grid.writing();
+        // not yet written: this replica may still write the block. A
+        // syncing one may still fetch it.
+        let behind =
+            self.commit_min < header.commit.get() || self.grid.writing() || self.sync.is_some();
         let g = &mut self.grid;
         let idle = g.serving[usize::from(to)].is_none() && !g.grid.writing(address);
         if to == self.config.replica || !(1..=blocks).contains(&address) || !idle || behind {
@@ -608,7 +723,7 @@ mod tests {
     use granite_io::event_loop::{Class, Tasks};
     use granite_io::memory::{Hub, Memory};
     use granite_io::message_pool::MessagePool;
-    use granite_storage::grid::HEADER_SIZE;
+
     use zerocopy::{FromZeros, IntoBytes};
 
     const CLUSTER: u128 = 7;

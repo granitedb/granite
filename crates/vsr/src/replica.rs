@@ -130,7 +130,8 @@ use granite_base::header::{Command, Error, Header, Operation, VERSION};
 use granite_io::event_loop::{Class, Tasks};
 use granite_io::message_pool::{Message, MessagePool};
 use granite_io::{Completion, Connection, Full, Io, Peer, Tag};
-use granite_storage::superblock::{Identity, Superblock};
+use granite_storage::grid::Reference;
+use granite_storage::superblock::{self, Identity, Superblock};
 use granite_storage::wal::recovery::{Recovery, Slot};
 use granite_storage::wal::{Event, ReadError, Wal};
 use zerocopy::{FromZeros, IntoBytes};
@@ -140,6 +141,7 @@ use grid::GridRepair;
 pub use grid::{GridError, READS_MAX, SCRUB_INTERVAL};
 
 mod grid;
+mod sync;
 use crate::state_machine::StateMachine;
 use crate::timeout::Timeout;
 
@@ -174,8 +176,16 @@ const _: () = assert!(VIEW_HEADERS <= 64, "the faulty slots fit a u64");
 /// changes drop.
 const TRUNCATED_KEPT: usize = 4 * VIEW_HEADERS;
 /// Ops a WAL holds. Repair reaches no further back; a replica that lags
-/// more needs state sync (T2.2.7).
+/// more needs state sync.
 const SLOTS: u64 = FORMAT.wal_slot_count;
+/// Ops between two checkpoints: every replica checkpoints at each multiple
+/// of it (document 01 section 7).
+const CHECKPOINT_INTERVAL: u64 = FORMAT.checkpoint_interval_ops;
+const _: () = assert!(CHECKPOINT_INTERVAL + PIPELINE as u64 <= SLOTS);
+/// The body of a sync_checkpoint: the checkpoint op's prepare header, then
+/// the manifest, free set and client session table references, each an
+/// address and a checksum.
+const SYNC_BODY: usize = HEADER + 3 * (8 + CHECKSUM);
 /// Headers a replica holds of a log past its own prepares, or of a log it
 /// repairs toward: as many as a WAL holds.
 const LOG_HEADERS_MAX: usize = SLOTS as usize;
@@ -233,14 +243,17 @@ fn accepted(command: Command) -> Result<&'static [Status], Dropped> {
         C::Reply | C::Eviction => return Err(Dropped::NotForReplica),
         // Only the primary of a normal view takes client and cross-shard
         // work and answers request_start_view; prepare_ok acknowledges a
-        // prepare of a normal view.
+        // prepare of a normal view. A replica in status normal names its
+        // checkpoint to one that syncs.
         C::Request
         | C::PrepareOk
         | C::RequestStartView
         | C::RequestSyncCheckpoint
-        | C::SyncCheckpoint
         | C::Propose
         | C::Vote => &[Normal],
+        // A replica syncs from any status in which it learns that it lags
+        // further than its peers' WALs reach (document 02 section 5).
+        C::SyncCheckpoint => &[Normal, ViewChange, RecoveringHead],
         // A replica in a view change, or restarted as the primary of its
         // view, that sees a prepare or commit of a later view asks for the
         // start_view it missed.
@@ -301,6 +314,8 @@ enum Need {
     Headers { first: u64, last: u64 },
     /// The prepare of op `op` whose header checksum is `checksum`.
     Prepare { op: u64, checksum: u128 },
+    /// Every peer's latest checkpoint: the replica syncs.
+    SyncCheckpoint,
 }
 
 /// Connection to a replica, as the sender of that link.
@@ -389,6 +404,43 @@ impl Dvc {
     }
 }
 
+/// A checkpoint the replica takes at an op it executed, whose header is
+/// `header` (document 01 section 7).
+struct Checkpointing {
+    header: Header,
+    step: CheckpointStep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckpointStep {
+    /// The op's own block is written first, then the state's root block.
+    Root { submitted: bool },
+    /// The root is written: the superblock update that names it.
+    Superblock { root: Reference, submitted: bool },
+}
+
+/// A checkpoint a peer names in sync_checkpoint: its op's prepare header
+/// and where its state lies in the grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Target {
+    header: Header,
+    roots: superblock::Checkpoint,
+}
+
+/// State sync (document 02 section 5).
+#[derive(Clone, Copy)]
+enum Sync {
+    /// Every peer is asked for its latest checkpoint.
+    Asking,
+    /// The checkpoint that a replication quorum of peers named, a bit each
+    /// in the word, is being made durable in the superblock.
+    Adopting(u64),
+    /// The checkpoint is durable: the state is loaded from its root block,
+    /// then every block the state names is read, and repaired from a peer
+    /// where it is missing. A restarted replica loads its checkpoint so too.
+    Fetching,
+}
+
 pub struct Replica<'a, S> {
     config: Config,
     status: Status,
@@ -421,9 +473,8 @@ pub struct Replica<'a, S> {
     /// assigns (and by other groups' with T5.2.5).
     floor: u64,
     /// The first timestamp the next op executed may take (invariant 5). A
-    /// restarted replica executes again from op 1, so it starts at zero.
-    // shortcut: no checkpoint yet, so replay starts at op 1; with
-    // checkpoints (T2.2.7) it starts after the checkpoint's last op.
+    /// replica that loads a checkpoint starts it past the checkpoint op's
+    /// timestamp.
     executed_timestamp: u64,
     /// The peers' wall clocks, sampled by ping and pong.
     clock: Clock,
@@ -536,6 +587,26 @@ pub struct Replica<'a, S> {
     loaded: Option<(u64, Message)>,
     /// Messages sent, by command.
     sent: [u64; COMMANDS],
+    /// The op of the durable checkpoint, the one the superblock names, or
+    /// zero.
+    checkpoint_op: u64,
+    /// The checkpoint being taken at the op executed last.
+    checkpointing: Option<Checkpointing>,
+    /// The first op of the log whose header the replica holds: the
+    /// checkpoint it restarted from or adopted by state sync, whose header
+    /// is `start_header`, or zero. The ops before it are covered by that
+    /// checkpoint.
+    log_start: u64,
+    start_header: Option<Header>,
+    sync: Option<Sync>,
+    /// While syncing: the checkpoint each peer named last, by replica.
+    answers: Vec<Option<Target>>,
+    /// The peers that answered that what repair asked for is outside their
+    /// WAL, a bit each: when every other replica has, the replica syncs.
+    unavailable_peers: u64,
+    /// State syncs finished, and checkpoints adopted by them.
+    syncs: u64,
+    adopted: u64,
 }
 
 impl<'a, S: StateMachine> Replica<'a, S> {
@@ -622,8 +693,6 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             ping: Timeout::new(PING_INTERVAL, 0, group, replica, 3),
             pipeline: VecDeque::with_capacity(PIPELINE),
             requests: VecDeque::with_capacity(REQUESTS_MAX),
-            // shortcut: no checkpoint yet, so the WAL's wrap assertion is off;
-            // checkpoints (T2.2.7) call `Wal::checkpointed`.
             wal: Wal::new(tag(T_WAL, 0), buffer, 0, root),
             state_machine,
             pool,
@@ -697,6 +766,15 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             opening: None,
             loaded: None,
             sent: [0; COMMANDS],
+            checkpoint_op: 0,
+            checkpointing: None,
+            log_start: 0,
+            start_header: None,
+            sync: None,
+            answers: vec![None; config.peers.len()],
+            unavailable_peers: 0,
+            syncs: 0,
+            adopted: 0,
             config,
         }
     }
@@ -750,8 +828,10 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     ///   `recovering`, voting for the next view, if it was the primary of
     ///   its view; and `normal` as a backup otherwise.
     ///
-    /// The log is its ops from op 1 that chain to one another and to the
-    /// installed headers, then those headers still to come. The head is
+    /// The log is its ops from the checkpoint op, or op 1, that chain to one
+    /// another and to the installed headers, then those headers still to
+    /// come. The state is the checkpoint's, loaded from its root block, and
+    /// the replica executes again the ops after it. The head is
     /// uncertain when, after them, an op of log_view may still follow:
     /// - an entry of the header ring up to its head is damaged and the
     ///   slot's prepare does not name the op (a hole);
@@ -766,7 +846,8 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// whose slot is corrupt are faulty, repaired from peers and never
     /// nacked.
     fn recover<I: Io>(&mut self, io: &mut I, recovery: &Recovery) {
-        let vsr = self.superblock.record().expect("opened").vsr.clone();
+        let record = self.superblock.record().expect("opened");
+        let (vsr, roots) = (record.vsr.clone(), record.checkpoint);
         (self.view, self.log_view, self.vote_view) = (vsr.view, vsr.log_view, vsr.view);
         self.sent_view = vsr.view;
         let installed: Vec<Header> = vsr
@@ -790,10 +871,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         let wal = &self.wal;
         let held = |op: u64| (op <= head).then(|| wal.header_of(op).copied()).flatten();
         let log_view = self.log_view;
-        // shortcut: the log is checked from op 1, as it never wraps before
-        // checkpoints (T2.2.7) let the WAL overwrite ops; a wrapped log has a
-        // hole at op 1 and restarts in recovering_head.
-        let (mut op, mut parent) = (0, self.root);
+        // The log goes on from the checkpoint: the WAL may have overwritten
+        // every op before it.
+        let start = (vsr.checkpoint_header.as_ref())
+            .map(|bytes| *Header::decode(bytes).expect("a header the replica wrote"));
+        let checkpoint = vsr.checkpoint_op;
+        assert_eq!(start.map_or(0, |h| h.op.get()), checkpoint);
+        let (mut op, mut parent) = (checkpoint, start.map_or(self.root, |h| h.checksum.get()));
         let uncertain = loop {
             let k = op + 1;
             let at = held(k);
@@ -834,7 +918,20 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if op < head && !uncertain {
             self.wal.truncate(op, parent);
         }
-        for k in 1..=op {
+        if op > head {
+            // Its WAL holds nothing past the checkpoint.
+            self.wal.reset(op, parent);
+        }
+        if checkpoint > 0 {
+            self.wal.checkpointed(checkpoint);
+        }
+        (self.checkpoint_op, self.log_start, self.start_header) = (checkpoint, checkpoint, start);
+        self.commit_min = checkpoint;
+        if let Some(h) = start {
+            // Every event of the checkpoint op comes before the next op's.
+            self.executed_timestamp = h.timestamp.get() + 1;
+        }
+        for k in checkpoint + 1..=op {
             if recovery.slot(k % SLOTS) == Slot::Corrupt {
                 self.set_faulty(k, true);
             }
@@ -865,8 +962,14 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         }
         // The primary that prepared the log's last op had committed every op
         // `PIPELINE` before it.
-        self.commit_max = self.log_op().saturating_sub(PIPELINE as u64);
+        self.commit_max = (self.log_op().saturating_sub(PIPELINE as u64)).max(checkpoint);
         self.begin(io);
+        if checkpoint > 0 {
+            // It cannot tell a checkpoint it took from one it adopted and had
+            // not finished fetching: either way it loads it as a sync does.
+            self.sync = Some(Sync::Fetching);
+            self.fetch(io, roots.manifest);
+        }
         match self.status {
             Status::Recovering => self.on_suspicion(io),
             Status::ViewChange => self.advance(io),
@@ -937,13 +1040,48 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// The header of op `op` of the log, if this replica holds its prepare
     /// and the header is still in memory or in the WAL.
     pub fn prepare_header(&self, op: u64) -> Option<Header> {
-        if op == 0 || op > self.op {
+        if op == 0 || op > self.op || op < self.log_start {
             return None;
+        }
+        if op == self.log_start {
+            return self.start_header;
         }
         if let Some(i) = self.index(op) {
             return Some(*Header::decode(self.pipeline[i].message.bytes()).expect("sealed"));
         }
         self.wal.header_of(op).copied()
+    }
+
+    /// The op of the durable checkpoint, or zero.
+    pub fn checkpoint_op(&self) -> u64 {
+        self.checkpoint_op
+    }
+
+    /// The durable checkpoint as the superblock names it: its op's prepare
+    /// header and where its state lies in the grid.
+    pub fn checkpoint(&self) -> Option<(Header, superblock::Checkpoint)> {
+        let record = self.superblock.record().expect("open");
+        let header = record.vsr.checkpoint_header.as_ref()?;
+        Some((*Header::decode(header).expect("written"), record.checkpoint))
+    }
+
+    /// Whether the replica is syncing: from the moment it finds it lags
+    /// further than its peers' WALs reach, or restarts from a checkpoint,
+    /// until it holds every block of the checkpoint it adopted. It serves no
+    /// reads and executes nothing meanwhile.
+    pub fn syncing(&self) -> bool {
+        self.sync.is_some()
+    }
+
+    /// Whether the replica has adopted a checkpoint by sync, or restarted
+    /// from one, and is fetching its blocks.
+    pub fn fetching(&self) -> bool {
+        matches!(self.sync, Some(Sync::Fetching))
+    }
+
+    /// State syncs finished, and checkpoints adopted from peers.
+    pub fn syncs(&self) -> (u64, u64) {
+        (self.syncs, self.adopted)
     }
 
     /// The last ops this replica dropped from its log, or from the log it
@@ -1111,7 +1249,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// The oldest op the WAL still holds: ops before it are outside the WAL
     /// window, and a request for one is answered "not available".
     fn wal_first(&self) -> u64 {
-        self.op.saturating_sub(SLOTS - 1).max(1)
+        self.op.saturating_sub(SLOTS - 1).max(1).max(self.log_start)
+    }
+
+    /// The ops of the last [`VIEW_HEADERS`] headers of a log whose head is
+    /// `op`, from the start of the log at most.
+    fn window(&self, op: u64) -> RangeInclusive<u64> {
+        (*window(op).start()).max(self.log_start)..=op
     }
 
     /// Whether a read found the slot of op `op`, which this replica holds,
@@ -1250,6 +1394,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                     self.commit_max = self.commit_max.max(header.commit.get());
                     // Committed ops past the log's headers: ask for them.
                     self.stale |= self.commit_max > self.log_op();
+                    self.lags(self.commit_max);
                     self.execute(io);
                 } else {
                     self.behind(io, header);
@@ -1274,7 +1419,8 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             // Grid repair (section 5) and state sync.
             C::RequestBlock => self.on_request_block(io, header, body),
             C::Block => self.on_block(io, header, body),
-            C::RequestSyncCheckpoint | C::SyncCheckpoint => {}
+            C::RequestSyncCheckpoint => self.on_request_sync_checkpoint(io, header),
+            C::SyncCheckpoint => self.on_sync_checkpoint(io, header, body),
             // Clock samples (section 6).
             C::Ping => self.on_ping(io, header),
             C::Pong => {
@@ -1366,7 +1512,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// At the primary: turns queued requests into prepares while the
     /// pipeline has room, and sends each to the WAL and the backups.
     fn prepare<I: Io>(&mut self, io: &mut I) {
-        while self.is_primary() && self.pipeline.len() < PIPELINE && !self.requests.is_empty() {
+        // The WAL overwrites no op after the durable checkpoint: the next op
+        // waits for the next checkpoint (document 01 section 7).
+        while self.is_primary()
+            && self.pipeline.len() < PIPELINE
+            && !self.requests.is_empty()
+            && self.room(self.op + 1)
+        {
             // No timestamp without a clock a replication quorum agrees with.
             let Ok(now) = self.clock.realtime_synchronized(&*io, self.quorum()) else {
                 break;
@@ -1431,6 +1583,12 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         }
     }
 
+    /// Whether the WAL may take op `op`: it overwrites no op after the
+    /// durable checkpoint.
+    fn room(&self, op: u64) -> bool {
+        op <= self.checkpoint_op + SLOTS
+    }
+
     /// Whether this replica is a new primary that selected the log to
     /// install and has not installed it yet.
     fn installing(&self) -> bool {
@@ -1479,6 +1637,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         }
         if current {
             self.commit_max = self.commit_max.max(header.commit.get());
+            self.lags(self.commit_max);
             // Executing first makes room for this prepare.
             self.execute(io);
         }
@@ -1520,7 +1679,8 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// Otherwise it is dropped: the primary sends it again, or repair asks
     /// again.
     fn take<I: Io>(&mut self, io: &mut I, header: &Header, body: &[u8]) {
-        if self.pipeline.len() == PIPELINE {
+        let asking = matches!(self.sync, Some(Sync::Asking | Sync::Adopting(_)));
+        if self.pipeline.len() == PIPELINE || !self.room(header.op.get()) || asking {
             return;
         }
         let Some(mut message) = self.pool.acquire() else {
@@ -1534,6 +1694,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         let op = header.op.get();
         self.push(header, message, None);
         self.append(io);
+        self.unavailable_peers = 0;
         if op == self.asked {
             self.repaired += 1;
             self.progress();
@@ -1613,6 +1774,12 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             Status::RecoveringHead,
             "an uncertain head acknowledges nothing"
         );
+        // Its WAL holds no prepare up to the checkpoint its log starts from,
+        // the one it adopted by state sync or restarted from.
+        assert!(
+            op > self.log_start,
+            "op {op} is acknowledged, at or before the checkpoint the log starts from"
+        );
         self.acknowledged = self.acknowledged.max(op);
         let mut header = self.header(Command::PrepareOk);
         header.op = op.into();
@@ -1637,7 +1804,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// at the primary replies to each; then lets go of the prepares that
     /// are executed and in the WAL.
     fn execute<I: Io>(&mut self, io: &mut I) {
-        while self.commit_min < self.commit_max.min(self.op) && !self.grid.writing() {
+        while self.commit_min < self.commit_max.min(self.op)
+            && !self.grid.writing()
+            && self.checkpointing.is_none()
+            && self.sync.is_none()
+        {
             let op = self.commit_min + 1;
             let held = self.index(op);
             // An op before the prepares held, after a restart, is read from
@@ -1696,6 +1867,15 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                 self.reply(io, &header, reply, len, client);
             }
             self.grid_write(io, block);
+            if op.is_multiple_of(CHECKPOINT_INTERVAL) {
+                // Every replica checkpoints at the same ops, and executes
+                // nothing more until the checkpoint is durable.
+                self.checkpointing = Some(Checkpointing {
+                    header,
+                    step: CheckpointStep::Root { submitted: false },
+                });
+                self.take_checkpoint(io);
+            }
         }
         while let Some(entry) = self.pipeline.front()
             && entry.op <= self.commit_min.min(self.appended)
@@ -1991,7 +2171,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         record.vsr.view = self.view;
         record.vsr.log_view = self.log_view;
         record.vsr.headers.clear();
-        for op in window(self.log_op()) {
+        for op in self.window(self.log_op()) {
             let h = self
                 .log_header(op)
                 .expect("the log's last headers are held");
@@ -2002,6 +2182,100 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         }
         self.superblock.update(io, record);
         self.persisting = true;
+    }
+
+    /// The next step of the checkpoint being taken (document 01 section 7):
+    /// once the op's own block is written, the state's root block; once
+    /// that is written, and no other superblock update is in flight, the
+    /// superblock update that names it with the checkpoint op and its
+    /// header. The update makes every block written before it durable, as
+    /// its first copy is made durable before the second is written.
+    fn take_checkpoint<I: Io>(&mut self, io: &mut I) {
+        let Some(c) = &self.checkpointing else {
+            return;
+        };
+        match c.step {
+            CheckpointStep::Root { submitted: false } if !self.grid.writing() => {
+                let Some(buffer) = self.pool.acquire() else {
+                    return; // Retried on the next tick.
+                };
+                let step = match self.grid_root(io, buffer) {
+                    true => CheckpointStep::Root { submitted: true },
+                    // A state with nothing to restore names no block.
+                    false => CheckpointStep::Superblock {
+                        root: Reference::default(),
+                        submitted: false,
+                    },
+                };
+                self.checkpointing.as_mut().expect("taken").step = step;
+                self.take_checkpoint(io);
+            }
+            CheckpointStep::Superblock {
+                root,
+                submitted: false,
+            } if !self.persisting => {
+                let op = c.header.op.get();
+                assert_eq!(op, self.commit_min, "a checkpoint follows its op");
+                let mut record = self.superblock.record().expect("open").clone();
+                record.sequence += 1;
+                record.vsr.commit_op = op;
+                record.vsr.checkpoint_op = op;
+                let header = c.header.as_bytes().try_into().expect("a header");
+                record.vsr.checkpoint_header = Some(header);
+                record.checkpoint = superblock::Checkpoint {
+                    manifest: root,
+                    // shortcut: the state's root alone; the forest (T2.3.1)
+                    // names its free set and client session table too.
+                    ..superblock::Checkpoint::default()
+                };
+                self.superblock.update(io, record);
+                self.persisting = true;
+                self.checkpointing.as_mut().expect("taken").step = CheckpointStep::Superblock {
+                    root,
+                    submitted: true,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    /// The state's root block of the checkpoint being taken is written.
+    pub(super) fn checkpoint_written<I: Io>(&mut self, io: &mut I, root: Reference) {
+        let c = self.checkpointing.as_mut().expect("a checkpoint is taken");
+        assert_eq!(c.step, CheckpointStep::Root { submitted: true });
+        c.step = CheckpointStep::Superblock {
+            root,
+            submitted: false,
+        };
+        self.take_checkpoint(io);
+    }
+
+    /// A superblock update finished: a checkpoint's, or a sync's adoption of
+    /// one, makes it the durable checkpoint.
+    fn checkpoint_durable<I: Io>(&mut self, io: &mut I) {
+        let durable = self.superblock.record().expect("open").vsr.checkpoint_op;
+        if let Some(c) = &self.checkpointing
+            && let CheckpointStep::Superblock {
+                submitted: true, ..
+            } = c.step
+        {
+            assert_eq!(
+                durable,
+                c.header.op.get(),
+                "the update was the checkpoint's"
+            );
+            self.checkpointing = None;
+            self.checkpoint_op = durable;
+            // The WAL may now overwrite every op up to it.
+            self.wal.checkpointed(durable);
+            self.execute(io);
+            self.prepare(io);
+        } else if let Some(Sync::Adopting(named)) = self.sync
+            && let Some(target) = self.answers[named.trailing_zeros() as usize]
+            && durable == target.header.op.get()
+        {
+            self.adopted(io, target);
+        }
     }
 
     /// Pings every other replica with the monotonic clock, for a pong with
@@ -2054,12 +2328,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         header.commit = self.commit_max.into();
         // The slots a read or recovery found damaged, and the ops it may
         // have written before a restart and not since: neither is nacked.
-        let first = *window(self.log_op()).start();
-        let faulty = window(self.log_op())
+        let first = *self.window(self.log_op()).start();
+        let faulty = self
+            .window(self.log_op())
             .filter(|&op| self.is_faulty(op) || self.durable < op && op <= self.written)
             .fold(0, |bits, op| bits | 1 << (op - first));
         let prefix = [u64::from(self.log_view), self.durable, faulty];
-        let ops = window(self.log_op());
+        let ops = self.window(self.log_op());
         let Some(message) = self.headers_message(&mut header, &prefix, ops) else {
             return; // Sent again on the next heartbeat.
         };
@@ -2123,7 +2398,8 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         let dvc = &mut self.dvcs[usize::from(header.replica)];
         let valid = log_view < u64::from(view)
             && durable <= op
-            && parse_headers(&body[DVC_PREFIX..], window(op), &mut dvc.headers);
+            && sent(op, &body[DVC_PREFIX..])
+                .is_some_and(|ops| parse_headers(&body[DVC_PREFIX..], ops, &mut dvc.headers));
         if !valid {
             dvc.present = false;
             self.dropped[Dropped::Invalid as usize] += 1;
@@ -2205,7 +2481,10 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             })
             .count();
         self.log_headers.truncate(kept);
-        if window(self.log_op()).any(|op| self.log_header(op).is_none()) {
+        if self
+            .window(self.log_op())
+            .any(|op| self.log_header(op).is_none())
+        {
             // The cut left a gap among the log's last headers: the selected
             // log's headers past its prepares take their place. That log
             // holds every committed op and its last headers whole, so a log
@@ -2288,7 +2567,10 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if agree == below {
             for h in headers {
                 let op = h.op.get();
-                if op > self.op || self.checksum_at(op) != Some(h.checksum.get()) {
+                // Before the checkpoint its log starts from, it holds no
+                // header; the checkpoint's ops are in every later log.
+                let covered = op < self.log_start;
+                if op > self.op || !covered && self.checksum_at(op) != Some(h.checksum.get()) {
                     break;
                 }
                 agree = op;
@@ -2374,10 +2656,12 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             return;
         }
         let (op, commit) = (header.op.get(), header.commit.get());
-        if commit > op || !parse_headers(body, window(op), &mut self.scratch) {
+        let valid = sent(op, body).is_some_and(|ops| parse_headers(body, ops, &mut self.scratch));
+        if commit > op || !valid {
             self.dropped[Dropped::Invalid as usize] += 1;
             return;
         }
+        self.lags(commit);
         if self.status == Status::RecoveringHead {
             // A start_view of its view or a later one, from a primary in
             // status normal, fixes an uncertain head: adopted once checked.
@@ -2511,7 +2795,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         let mut header = self.header(Command::StartView);
         header.op = self.op.into();
         header.commit = self.commit_max.into();
-        let Some(message) = self.headers_message(&mut header, &[], window(self.op)) else {
+        let Some(message) = self.headers_message(&mut header, &[], self.window(self.op)) else {
             return; // A backup that misses it asks again.
         };
         match to {
@@ -2568,9 +2852,16 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     fn on_headers(&mut self, header: &Header, body: &[u8]) {
         let last = header.op.get();
         if body.is_empty() {
-            // Not available there: ask another peer.
+            // Not available there: ask another peer. When none has it, the
+            // replica lags further than every WAL reaches.
             self.unavailable += 1;
             self.repair_attempt = self.repair_attempt.wrapping_add(1);
+            self.unavailable_peers |= 1 << header.replica;
+            let all = u64::MAX >> (64 - u32::from(self.replica_count()));
+            let others = all & !(1 << self.config.replica);
+            if self.unavailable_peers & others == others {
+                self.start_sync();
+            }
             return self.progress();
         }
         let count = (body.len() / HEADER) as u64;
@@ -2612,6 +2903,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             }
             self.target.splice(0..0, new.iter().copied());
         }
+        self.unavailable_peers = 0;
         self.progress();
     }
 
@@ -2640,8 +2932,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                 let message = self.pipeline[i].message.clone();
                 return self.send(io, to, &message);
             }
-            if self.serving[usize::from(to)].is_some() {
-                return; // One read per peer; it asks again.
+            // One read per peer, and none while a sync waits for the WAL
+            // to be idle; it asks again.
+            let syncing = matches!(self.sync, Some(Sync::Asking | Sync::Adopting(_)));
+            if self.serving[usize::from(to)].is_some() || syncing {
+                return;
             }
             if let Some(buffer) = self.pool.acquire()
                 && self.wal.read(io, op, buffer).is_ok()
@@ -2772,6 +3067,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// prepare those headers name; or a copy of a prepare whose slot is
     /// damaged.
     fn need(&self) -> Option<Need> {
+        match self.sync {
+            Some(Sync::Asking) => return Some(Need::SyncCheckpoint),
+            Some(Sync::Adopting(_)) => return None,
+            Some(Sync::Fetching) | None => {}
+        }
         let installing = self.installing();
         let head = self.status == Status::RecoveringHead;
         if head && self.start_view.is_none() {
@@ -2808,7 +3108,8 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                     last: first - 1,
                 });
             }
-            if installing && agree == self.op && agree < end && self.pipeline.len() < PIPELINE {
+            let room = self.pipeline.len() < PIPELINE && self.room(agree + 1);
+            if installing && agree == self.op && agree < end && room {
                 let checksum = self.target_header(agree + 1)?.checksum.get();
                 return Some(Need::Prepare {
                     op: agree + 1,
@@ -2827,7 +3128,8 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                     last: front.op.get() - 1,
                 });
             }
-            if self.log_op() > self.op && self.pipeline.len() < PIPELINE {
+            let room = self.pipeline.len() < PIPELINE && self.room(self.op + 1);
+            if self.log_op() > self.op && room {
                 let checksum = self.log_checksum(self.op + 1)?;
                 return Some(Need::Prepare {
                     op: self.op + 1,
@@ -2876,6 +3178,10 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         let to = u8::try_from(to).expect("a replica index");
         let mut header;
         let message = match need {
+            Need::SyncCheckpoint => {
+                header = self.header(Command::RequestSyncCheckpoint);
+                self.message(&mut header)
+            }
             Need::StartView => {
                 header = self.header(Command::RequestStartView);
                 self.message(&mut header)
@@ -2906,7 +3212,12 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if !self.view_durable() {
             return false; // Early in a view change; the next try sends it.
         }
-        self.send(io, to, &message);
+        // A sync asks every peer at once: a quorum of them must name the
+        // same checkpoint.
+        match need {
+            Need::SyncCheckpoint => self.broadcast(io, &message),
+            _ => self.send(io, to, &message),
+        }
         self.repair_sent = true;
         if self.repair.deadline().is_none() {
             self.repair.start(io.monotonic());
@@ -3060,6 +3371,16 @@ fn window(op: u64) -> std::ops::RangeInclusive<u64> {
     op.saturating_sub(VIEW_HEADERS as u64 - 1).max(1)..=op
 }
 
+/// The ops of the headers in `body`, a do_view_change's or start_view's,
+/// whose log's head is `op`: the last [`VIEW_HEADERS`] of the log, or fewer
+/// when the sender's log starts at a checkpoint after the first of them.
+/// `None` when the body cannot be that.
+fn sent(op: u64, body: &[u8]) -> Option<RangeInclusive<u64>> {
+    let count = (body.len() / HEADER) as u64;
+    let whole = window(op).count() as u64;
+    (count <= whole && (count > 0 || whole == 0)).then(|| op + 1 - count..=op)
+}
+
 /// Reads into `into` the headers of a do_view_change, start_view or headers
 /// body: the prepares of `ops`, each chained to the one before. Returns
 /// whether the body is that.
@@ -3159,6 +3480,9 @@ impl<I: Io, S: StateMachine> Tasks<I> for Replica<'_, S> {
             {
                 if self.superblock.complete(io, completion).is_some() {
                     self.persisting = false;
+                    self.checkpoint_durable(io);
+                    self.take_checkpoint(io);
+                    self.adopt_checkpoint(io);
                     self.advance(io);
                 }
                 self.wal.pump(io);
@@ -3207,6 +3531,8 @@ impl<I: Io, S: StateMachine> Tasks<I> for Replica<'_, S> {
         self.wal.pump(io);
         self.superblock.resume(io);
         self.append(io);
+        self.take_checkpoint(io);
+        self.adopt_checkpoint(io);
         self.execute(io);
         self.advance(io);
         let now = io.monotonic();
@@ -4335,6 +4661,138 @@ mod tests {
         let prepares = peer.of(Command::Prepare);
         assert_eq!(prepares.len(), 1);
         assert_eq!((prepares[0].0, &prepares[0].1[..]), (150, &b"x"[..]));
+    }
+
+    /// Replica 2 of 3, a backup of view 0 with an empty log, once a commit
+    /// from its primary showed that it lags more than a WAL holds: it asks
+    /// every peer for its latest checkpoint.
+    fn lagging<'a>(io: &mut Memory, pool: &'a MessagePool) -> Replica<'a, Noop> {
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 2,
+            peers: (0..3).map(Peer).collect(),
+        };
+        let mut r = Replica::new(io, config, Noop, pool);
+        drain(io, &mut r);
+        r.receive(io, &sent(0, Command::Commit, 0, 0, SLOTS + 10, &[]));
+        drain(io, &mut r);
+        assert!(matches!(r.sync, Some(Sync::Asking)));
+        assert_eq!(r.need(), Some(Need::SyncCheckpoint));
+        r
+    }
+
+    /// A sync_checkpoint from `from` naming the checkpoint whose op's
+    /// prepare is `checkpoint`.
+    fn sync_checkpoint(from: u8, checkpoint: &[u8]) -> Vec<u8> {
+        let mut body = checkpoint[..HEADER].to_vec();
+        body.resize(SYNC_BODY, 0);
+        let op = Header::decode(checkpoint).unwrap().op.get();
+        sent(from, Command::SyncCheckpoint, 0, op, 0, &body)
+    }
+
+    /// A lagging backup of 3 takes a checkpoint only once both other
+    /// replicas name it: one peer naming another one, and one peer naming
+    /// it twice, are not enough. It then goes on from the checkpoint op.
+    #[test]
+    fn a_lagging_backup_adopts_only_a_checkpoint_a_replication_quorum_names() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(32));
+        let mut io = Memory::new(&hub, Peer(2), zones(), 64, 2);
+        let mut r = lagging(&mut io, &pool);
+        let checkpoint = prepare(CHECKPOINT_INTERVAL, 5, b"c");
+        let lie = prepare(2 * CHECKPOINT_INTERVAL, 5, b"l");
+        for message in [
+            sync_checkpoint(0, &checkpoint),
+            sync_checkpoint(1, &lie),
+            sync_checkpoint(0, &checkpoint),
+        ] {
+            r.receive(&mut io, &message);
+            drain(&mut io, &mut r);
+            assert!(matches!(r.sync, Some(Sync::Asking)));
+        }
+        assert_eq!(r.checkpoint_op(), 0);
+        r.receive(&mut io, &sync_checkpoint(1, &checkpoint));
+        drain(&mut io, &mut r);
+        let c = *Header::decode(&checkpoint).unwrap();
+        assert!(!r.syncing(), "a state with no blocks is loaded at once");
+        assert_eq!(r.syncs(), (1, 1));
+        let op = CHECKPOINT_INTERVAL;
+        assert_eq!((r.checkpoint_op(), r.op(), r.commit_min()), (op, op, op));
+        assert_eq!(
+            (r.prepare_header(op), r.prepare_header(op - 1)),
+            (Some(c), None)
+        );
+        let vsr = &r.superblock.record().unwrap().vsr;
+        assert_eq!(
+            vsr.checkpoint_header.as_ref(),
+            Some(&checkpoint[..HEADER].try_into().unwrap())
+        );
+        r.receive(&mut io, &prepare(op + 1, c.checksum.get(), b"n"));
+        drain(&mut io, &mut r);
+        assert_eq!((r.op(), r.durable), (op + 1, op + 1));
+    }
+
+    /// The assertion behind the test above.
+    #[test]
+    #[should_panic(
+        expected = "a checkpoint that a replication quorum of peers did not name is never adopted"
+    )]
+    fn a_checkpoint_one_peer_names_is_never_adopted() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(32));
+        let mut io = Memory::new(&hub, Peer(2), zones(), 64, 2);
+        let mut r = lagging(&mut io, &pool);
+        let target = Target {
+            header: *Header::decode(&prepare(CHECKPOINT_INTERVAL, 5, b"c")).unwrap(),
+            roots: superblock::Checkpoint::default(),
+        };
+        r.answers[0] = Some(target);
+        r.sync = Some(Sync::Adopting(0b01));
+        r.adopt_checkpoint(&mut io);
+    }
+
+    /// A syncing replica serves no read, and acknowledges no prepare up to
+    /// the checkpoint it adopted (an assertion).
+    #[test]
+    fn a_syncing_replica_refuses_reads() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(32));
+        let mut io = Memory::new(&hub, Peer(2), zones(), 64, 2);
+        let mut r = lagging(&mut io, &pool);
+        let reference = Reference {
+            address: 1,
+            checksum: 2,
+        };
+        let kind = granite_storage::grid::BlockType::PartData;
+        assert_eq!(r.read_block(&mut io, reference, kind), Err(Busy));
+    }
+
+    #[test]
+    #[should_panic(expected = "at or before the checkpoint the log starts from")]
+    fn a_synced_replica_that_acknowledges_the_checkpoint_op_stops() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(32));
+        let mut io = Memory::new(&hub, Peer(2), zones(), 64, 2);
+        let mut r = lagging(&mut io, &pool);
+        let checkpoint = prepare(CHECKPOINT_INTERVAL, 5, b"c");
+        for from in [0, 1] {
+            r.receive(&mut io, &sync_checkpoint(from, &checkpoint));
+            drain(&mut io, &mut r);
+        }
+        assert_eq!(r.checkpoint_op(), CHECKPOINT_INTERVAL);
+        r.acknowledge(&mut io, CHECKPOINT_INTERVAL);
+    }
+
+    /// The headers a do_view_change or start_view carries end at its op and
+    /// number at most the last 64 of the log, fewer when the sender's log
+    /// starts at a checkpoint, none only for an empty log.
+    #[test]
+    fn a_view_change_body_holds_the_last_headers_of_the_log() {
+        let body = |count: usize| vec![0; count * HEADER];
+        assert_eq!(super::sent(100, &body(64)), Some(37..=100));
+        assert_eq!(super::sent(100, &body(10)), Some(91..=100));
+        assert_eq!(super::sent(3, &body(3)), Some(1..=3));
+        assert!(super::sent(0, &body(0)).is_some_and(|ops| ops.is_empty()));
+        assert_eq!(super::sent(100, &body(65)), None);
+        assert_eq!(super::sent(3, &body(4)), None);
+        assert_eq!(super::sent(5, &body(0)), None);
     }
 
     fn replica<'a>(io: &mut Memory, pool: &'a MessagePool) -> Replica<'a, Noop> {

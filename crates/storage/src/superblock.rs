@@ -41,14 +41,17 @@ const VSR: usize = SEQUENCE + 8;
 const REFERENCES: usize = VSR + 24;
 const HEADER_COUNT: usize = REFERENCES + 3 * 24;
 const HEADERS: usize = HEADER_COUNT + 8;
+/// The header of the checkpoint op's prepare fills the last bytes of a copy.
+const CHECKPOINT_HEADER: usize = COPY - HEADER;
 
 /// Reads of all four copies in one open or update that may find copies to
 /// rewrite; the next such read stops the replica, since a device that keeps
 /// losing or misdirecting writes cannot hold the superblock.
 pub const READ_BACKS_MAX: u32 = 4;
 
-/// Most headers a record holds: as many as fit in a copy.
-pub const HEADERS_MAX: usize = (COPY - HEADERS) / HEADER;
+/// Most headers a record holds: as many as fit in a copy before the
+/// checkpoint header.
+pub const HEADERS_MAX: usize = (CHECKPOINT_HEADER - HEADERS) / HEADER;
 
 // The buffer holds a staging copy and every copy as read; a copy index fits a byte.
 const _: () = assert!((COPIES + 1) * COPY <= MESSAGE_SIZE && COPIES <= u8::MAX as usize + 1);
@@ -79,6 +82,11 @@ pub struct VsrState {
     /// The headers of the log installed with `log_view`, at most
     /// [`HEADERS_MAX`].
     pub headers: Vec<[u8; HEADER]>,
+    /// The header of the prepare of `checkpoint_op`, which a replica's log
+    /// goes on from after a restart or a state sync (document 02 section
+    /// 5); `None` when no checkpoint of the replicated state names one. It
+    /// is never all zeros, which stand for `None` on disk.
+    pub checkpoint_header: Option<[u8; HEADER]>,
 }
 
 /// Where the state of the last checkpoint lies in the grid (document 01
@@ -208,7 +216,7 @@ pub fn open(zone: &[u8], expected: Identity) -> Result<Opened, OpenError> {
     if copy[COPY_INDEX + 1..CONSTANTS]
         .iter()
         .chain(&copy[HEADER_COUNT + 4..HEADERS])
-        .chain(&copy[headers_end..])
+        .chain(&copy[headers_end..CHECKPOINT_HEADER])
         .any(|&b| b != 0)
     {
         return Err(OpenError::Reserved);
@@ -278,6 +286,10 @@ fn encode(record: &Record, copy: &mut [u8]) {
     for (i, header) in vsr.headers.iter().enumerate() {
         put(HEADERS + i * HEADER, header);
     }
+    if let Some(header) = &vsr.checkpoint_header {
+        assert!(header.iter().any(|&b| b != 0), "zeros stand for none");
+        put(CHECKPOINT_HEADER, header);
+    }
 }
 
 /// Sets the copy index of `copy` and its checksum.
@@ -312,6 +324,8 @@ fn decode(copy: &[u8]) -> Record {
                 .chunks_exact(HEADER)
                 .map(|header| header.try_into().expect("one header"))
                 .collect(),
+            checkpoint_header: Some(at(copy, CHECKPOINT_HEADER))
+                .filter(|header: &[u8; HEADER]| header.iter().any(|&b| b != 0)),
         },
         checkpoint: Checkpoint {
             manifest: reference(0),
@@ -569,6 +583,7 @@ mod tests {
         record.sequence = 1;
         record.vsr.view = 3;
         record.vsr.headers = (0..HEADERS_MAX).map(|i| [i as u8; HEADER]).collect();
+        record.vsr.checkpoint_header = Some([0xc4; HEADER]);
         record.checkpoint.free_set = Reference {
             address: 9,
             checksum: 10,
@@ -641,7 +656,7 @@ mod tests {
             CONSTANTS - 1,
             HEADER_COUNT + 4,
             HEADERS,
-            COPY - 1,
+            CHECKPOINT_HEADER - 1,
         ] {
             let zone = edited(format(A), |c| c[at] = 1);
             assert_eq!(open(&zone, A), Err(OpenError::Reserved), "byte {at}");

@@ -355,6 +355,32 @@ impl Wal {
         self.checkpoint = Some(op);
     }
 
+    /// Whether nothing is in flight: no append, header write, rewrite or
+    /// read.
+    pub fn idle(&self) -> bool {
+        self.oldest > self.head
+            && self.header_step == HeaderStep::Idle
+            && self.rewrite.is_none()
+            && self.reads.iter().all(|&r| r == 0)
+    }
+
+    /// Moves the head forward to `head`, whose header checksum is
+    /// `head_checksum`, so that the next append is op `head + 1`: the
+    /// replica's log goes on from a checkpoint past every op the log holds,
+    /// one it adopted by state sync or recovered (document 02 section 5).
+    /// Nothing may be in flight. The ring keeps the headers of the ops
+    /// before, which the replica no longer reads, until appends overwrite
+    /// them.
+    pub fn reset(&mut self, head: u64, head_checksum: u128) {
+        assert!(self.idle(), "nothing is in flight");
+        assert!(head >= self.head, "a reset moves the head forward");
+        assert!(head < u64::MAX, "there is a next op");
+        self.head = head;
+        self.head_checksum = head_checksum;
+        self.oldest = head + 1;
+        self.ringed = head;
+    }
+
     /// Whether a rewrite of `slot` is in flight.
     fn rewriting(&self, slot: u64) -> bool {
         self.rewrite.is_some_and(|r| r.op() % SLOTS == slot)

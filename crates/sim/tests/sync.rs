@@ -126,22 +126,49 @@ fn a_single_lying_peer_never_has_its_checkpoint_adopted() {
     }
 }
 
-/// A few seeds of each scenario hold, and the crash scenario crashes the
-/// syncing replica.
+/// A few seeds of each scenario hold, and they test what they are for: in
+/// most runs the lagging replica passes the WALs and syncs, storage
+/// converges, and in the crash scenario it crashes while it syncs.
 #[test]
-fn a_few_seeds_of_each_scenario_hold() {
-    for scenario in [sync::SCENARIO, sync::CRASH] {
-        let pool = MessagePool::new(scenario.pool);
-        for seed in 0..3 {
-            let mut log = Log::new(0);
-            let run = scenario.run;
-            assert_eq!(
-                run(seed, &mut log, &pool).err().map(|f| f.message),
-                None,
-                "{} seed {seed}",
-                scenario.name
-            );
+fn a_few_seeds_of_each_scenario_hold_and_sync() {
+    const SEEDS: u64 = 4;
+    let pool = MessagePool::new(2 * POOL);
+    for (name, sync_crash) in [("sync", 0), ("sync-crash", 1)] {
+        let (mut runs, mut lagged, mut synced, mut crashes, mut converged) = (0, 0, 0, 0, 0);
+        for seed in 0..SEEDS {
+            let (cluster, group) = ids(seed);
+            for replicas in [3, 5] {
+                let plan = sync::plan(replicas, sync_crash * sync::SYNC_CRASH);
+                let mut log = Log::new(0);
+                let outcome = run_plan(
+                    seed,
+                    replicas,
+                    cluster,
+                    group,
+                    sync::FAULTS,
+                    plan,
+                    &pool,
+                    &mut log,
+                );
+                assert_eq!(
+                    sync::verdict(&outcome, replicas),
+                    None,
+                    "{name} seed {seed}"
+                );
+                runs += 1;
+                lagged += u64::from(outcome.lagged_past);
+                synced += u64::from(outcome.adopted > 0);
+                crashes += outcome.sync_crashes;
+                converged += outcome.converged;
+            }
         }
+        eprintln!(
+            "{name}: {runs} runs, {lagged} lagged past the WALs, {synced} synced, {crashes} \
+             crashes while syncing, {converged} checkpoints converged"
+        );
+        assert!(2 * lagged >= runs && synced >= lagged, "{name}");
+        assert!(converged > 0, "{name}");
+        assert_eq!(crashes > 0, sync_crash > 0, "{name}");
     }
     let _: Scenario = sync::CRASH;
 }

@@ -60,7 +60,7 @@ pub const FAULTS: Faults = Faults {
 
 /// Chance per tick, in millionths, that the syncing replica crashes in
 /// [`CRASH`].
-const SYNC_CRASH: u32 = 50_000;
+pub const SYNC_CRASH: u32 = 50_000;
 
 /// The plan of a run of `replicas` replicas: the last one lags.
 pub fn plan(replicas: u8, sync_crash: u32) -> Plan {

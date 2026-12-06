@@ -2,7 +2,7 @@
 //! decoder only the chunk's bytes as written, never others, and returns
 //! them whenever the device can still give them.
 //!
-//! The first 8 input bytes seed a small random part, as `part_read` does,
+//! The first 8 input bytes seed a small random part (`part_common.rs`),
 //! written through the grid to an in-memory device. The next byte gives
 //! what the first two device reads of each chunk read suffer (bits 0-1 and
 //! 2-3: none, an error, or a read `n` sectors away), the next `n`. The rest
@@ -17,11 +17,13 @@
 
 #![no_main]
 
+#[path = "part_common.rs"]
+mod common;
 #[path = "../../crates/columnar/tests/common/device.rs"]
 mod device;
 
 use device::{Fault, entries, install, read};
-use granite_columnar::part::{Error, Layout, Schema, write};
+use granite_columnar::part::{Error, write};
 use granite_io::memory::SplitMix64;
 use granite_io::message_pool::MessagePool;
 use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, sectors};
@@ -40,38 +42,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     let mut rng = SplitMix64(u64::from_le_bytes(data[..8].try_into().unwrap()));
-    let columns = 1 + rng.next_u64() % 8;
-    let widths: Vec<u16> = (0..columns)
-        .map(|_| match rng.next_u64() % 16 {
-            0 => 1 + (rng.next_u64() % 2_000) as u16,
-            n => n as u16,
-        })
-        .collect();
-    let layout = match rng.next_u64() % 3 {
-        0 => Layout::Row,
-        1 => Layout::Columnar,
-        _ => Layout::Groups(
-            vec![
-                (0..columns as u16).step_by(2).collect(),
-                (1..columns as u16).step_by(2).collect(),
-            ]
-            .into_iter()
-            .filter(|g: &Vec<u16>| !g.is_empty())
-            .collect(),
-        ),
-    };
-    let schema = Schema::new(rng.next_u64(), &widths, layout);
-    let key_max = [8, 64, 527][rng.next_u64() as usize % 3];
-    let rows: Vec<(Vec<u8>, Vec<u8>)> = (0..1 + rng.next_u64() % 300)
-        .map(|i| {
-            let mut key = (i as u16).to_be_bytes().to_vec();
-            key.extend((0..rng.next_u64() % key_max).map(|_| rng.next_u64() as u8));
-            (
-                key,
-                (0..schema.width()).map(|_| rng.next_u64() as u8).collect(),
-            )
-        })
-        .collect();
+    let (schema, rows) = common::random_part(&mut rng);
     let borrowed: Vec<(&[u8], &[u8])> = rows.iter().map(|(k, v)| (&k[..], &v[..])).collect();
     let mut part = write(&schema, (rng.next_u64() % 7) as u8, &borrowed).unwrap();
     let pool = MessagePool::new(2);
@@ -112,12 +83,19 @@ fuzz_target!(|data: &[u8]| {
                 let bytes = &buffer.bytes()[at];
                 // The assertion of the gate: what reaches a decoder is the
                 // chunk as written, byte for byte.
-                assert_eq!(bytes, &written[chunk.clone()], "a chunk read returned other bytes");
+                assert_eq!(
+                    bytes,
+                    &written[chunk.clone()],
+                    "a chunk read returned other bytes"
+                );
                 if let Some(g) = group {
                     for &c in &header.schema.groups[g] {
-                        let mut values = Vec::new();
-                        header.column(g, c, e.rows, bytes).unwrap().decode(&mut values).unwrap();
-                        assert_eq!(values.len(), usize::from(header.schema.widths[usize::from(c)]) * e.rows as usize);
+                        let values = header.column(g, c, e.rows, bytes).unwrap();
+                        let mut value = Vec::new();
+                        for r in 0..e.rows as usize {
+                            value.clear();
+                            values.get(r, &mut value).unwrap();
+                        }
                     }
                 }
             }
@@ -126,8 +104,14 @@ fuzz_target!(|data: &[u8]| {
         }
         let reads = device.reads.len();
         if faults[0].is_none() && device.zone[chunk.clone()] == written[chunk.clone()] {
-            assert!(returned && reads == 1, "an intact chunk read cleanly is read once");
-            assert_eq!(device.reads[0].0 as usize, range.start, "from its first sector");
+            assert!(
+                returned && reads == 1,
+                "an intact chunk read cleanly is read once"
+            );
+            assert_eq!(
+                device.reads[0].0 as usize, range.start,
+                "from its first sector"
+            );
             assert_eq!(device.reads[0].1 as usize, range.len(), "to its last");
         } else if faults[1].is_none() && device.zone[blocks.clone()] == written[blocks.clone()] {
             // A misdirected first read may land on the same bytes and pass.

@@ -1,9 +1,12 @@
 //! The lightweight codecs of T1.3.2: round trips for every codec and every
 //! fixed-width type, reads at one row against the full decode, the bytes a
-//! read touches, refused corruptions, and golden encodings.
+//! read touches, refused corruptions, and golden encodings; and the
+//! nullable and variable-length column chunks of T1.3.3, at the end.
 
-use granite_columnar::codec::{CODECS, Codec, Column, encode, encode_as};
-use granite_columnar::part::{CHUNK_ROWS_MAX, Error};
+use granite_columnar::codec::{
+    CODECS, Codec, Column, Kind, Type, Values, encode, encode_as, encode_values,
+};
+use granite_columnar::part::{CHUNK_ROWS_MAX, Error, Refused};
 use granite_io::memory::SplitMix64;
 
 /// Bytes `x` as a little-endian integer, negated.
@@ -601,5 +604,399 @@ fn the_frame_reference_at_the_edges() {
             check(&out, &values, w);
         }
         round_trip(&values, w);
+    }
+}
+
+// Nullable and variable-length column chunks (T1.3.3).
+
+/// Encodes `values` of `ty`, checks that the chunk is as long as it says,
+/// reads every value back one at a time, and checks that the same values
+/// encode to the same bytes. Returns the chunk.
+fn check_values(ty: Type, values: &[Option<&[u8]>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_values(ty, values, &mut out).unwrap();
+    let (v, len) = Values::parse(&out, values.len(), ty).unwrap();
+    assert_eq!(len, out.len());
+    let mut value = Vec::new();
+    for (i, expected) in values.iter().enumerate() {
+        value.clear();
+        let present = v.get(i, &mut value).unwrap();
+        assert_eq!(present.then_some(&value[..]), *expected, "row {i}");
+    }
+    let mut again = Vec::new();
+    encode_values(ty, values, &mut again).unwrap();
+    assert_eq!(again, out);
+    out
+}
+
+/// Which rows are null: none, all, every other one, or at random.
+fn nulls(rng: &mut SplitMix64, rows: usize) -> Vec<bool> {
+    let shape = rng.next_u64() % 4;
+    (0..rows)
+        .map(|i| match shape {
+            0 => false,
+            1 => true,
+            2 => i % 2 == 0,
+            _ => rng.next_u64().is_multiple_of(2),
+        })
+        .collect()
+}
+
+/// Nullable chunks of every fixed-width type round trip: empty, one row,
+/// a full chunk, and 100 random chunks of up to 8,192 rows per type, of
+/// every value shape and with no, all, alternate or random nulls.
+#[test]
+fn nullable_chunks_of_every_fixed_width_type_round_trip() {
+    let seed = std::env::var("GRANITE_SEED").map_or(3, |s| s.parse().unwrap());
+    println!("seed {seed}");
+    let mut rng = SplitMix64(seed);
+    let types = types()
+        .into_iter()
+        .filter(|(n, _)| !n.starts_with("nullable"));
+    for (name, extremes) in types {
+        let w = extremes[0].len();
+        let ty = Type {
+            kind: Kind::Fixed(w as u16),
+            nullable: true,
+        };
+        for case in 0..103 {
+            let rows = match case {
+                0 => 0,
+                1 => 1,
+                2 => CHUNK_ROWS_MAX,
+                _ => match rng.next_u64() % 8 {
+                    0 => CHUNK_ROWS_MAX,
+                    1 => (rng.next_u64() % 8) as usize,
+                    _ => (rng.next_u64() % 2_000) as usize,
+                },
+            };
+            let data = column(&mut rng, &extremes, rows);
+            let nulls = nulls(&mut rng, rows);
+            let values: Vec<Option<&[u8]>> = data
+                .chunks(w)
+                .zip(&nulls)
+                .map(|(v, &null)| (!null).then_some(v))
+                .collect();
+            check_values(ty, &values);
+        }
+        println!("nullable({name}): {w} bytes");
+    }
+}
+
+/// A String value of at most `len` bytes, of characters of 1 to 4 bytes.
+fn text(rng: &mut SplitMix64, len: usize) -> Vec<u8> {
+    let mut s = String::new();
+    loop {
+        let c = ["a", "z", "é", "€", "😀"][(rng.next_u64() % 5) as usize];
+        if s.len() + c.len() > len {
+            return s.into_bytes();
+        }
+        s.push_str(c);
+    }
+}
+
+/// String and Bytes chunks, nullable or not, round trip: values of every
+/// length from empty to the maximum, all of the longest, all empty, in
+/// chunks of 0 to 8,192 rows.
+#[test]
+fn variable_length_chunks_round_trip() {
+    let seed = std::env::var("GRANITE_SEED").map_or(4, |s| s.parse().unwrap());
+    println!("seed {seed}");
+    let mut rng = SplitMix64(seed);
+    for case in 0..400 {
+        let max = [0, 1, 7, 255, 1_000, 65_535][(rng.next_u64() % 6) as usize];
+        let kind = [Kind::Bytes(max), Kind::String(max)][case % 2];
+        let ty = Type {
+            kind,
+            nullable: case % 4 >= 2,
+        };
+        let rows = match rng.next_u64() % 8 {
+            0 => CHUNK_ROWS_MAX,
+            1 => (rng.next_u64() % 8) as usize,
+            _ => (rng.next_u64() % 1_000) as usize,
+        };
+        // Keep a case to a few megabytes.
+        let longest = (max as usize).min(4_000_000 / rows.max(1));
+        let shape = rng.next_u64() % 4;
+        let nulls = nulls(&mut rng, rows);
+        let data: Vec<Option<Vec<u8>>> = (0..rows)
+            .map(|i| {
+                if ty.nullable && nulls[i] {
+                    return None;
+                }
+                let len = match shape {
+                    0 => 0,
+                    1 => longest,
+                    _ => (rng.next_u64() % (longest as u64 + 1)) as usize,
+                };
+                Some(match kind {
+                    Kind::String(_) => text(&mut rng, len),
+                    _ => random(&mut rng, len),
+                })
+            })
+            .collect();
+        let values: Vec<Option<&[u8]>> = data.iter().map(|v| v.as_deref()).collect();
+        check_values(ty, &values);
+    }
+}
+
+/// The edge cases of T1.3.3, each its own check: an empty string, a chunk
+/// of nulls only, one with no null, a value of exactly the maximum length,
+/// and one a byte longer, refused with nothing appended.
+#[test]
+fn edge_cases_of_nullable_and_variable_length_chunks() {
+    let string = |nullable| Type {
+        kind: Kind::String(5),
+        nullable,
+    };
+    let fixed = Type {
+        kind: Kind::Fixed(8),
+        nullable: true,
+    };
+
+    // An empty string is present, and not a null.
+    for nullable in [false, true] {
+        check_values(string(nullable), &[Some(b"")]);
+        check_values(string(nullable), &[Some(b""), Some(b"ab"), Some(b"")]);
+    }
+    check_values(string(true), &[None, Some(b""), None]);
+
+    // All nulls: the validity and the values take no data bytes.
+    let all = vec![None; CHUNK_ROWS_MAX];
+    let out = check_values(fixed, &all);
+    assert!(out.len() <= 2 * (2 + 8), "{} bytes", out.len());
+    let out = check_values(string(true), &all);
+    assert!(out.len() <= 3 + 6, "{} bytes", out.len());
+
+    // No nulls in a nullable column: every value reads present.
+    let some: Vec<Vec<u8>> = (0..100u64).map(|i| i.to_le_bytes().to_vec()).collect();
+    let values: Vec<Option<&[u8]>> = some.iter().map(|v| Some(&v[..])).collect();
+    check_values(fixed, &values);
+    check_values(string(true), &vec![Some(&b"abc"[..]); 100]);
+
+    // Exactly the maximum; one byte over is refused, and nothing appended.
+    for kind in [Kind::Bytes(5), Kind::String(5)] {
+        let ty = Type {
+            kind,
+            nullable: false,
+        };
+        check_values(ty, &[Some(b"abcde")]);
+        let mut out = vec![7];
+        assert_eq!(
+            encode_values(ty, &[Some(b"ab"), Some(b"abcdef")], &mut out),
+            Err(Refused::TooLong)
+        );
+        assert_eq!(out, [7]);
+    }
+    // The maximum counts bytes, not characters.
+    check_values(string(false), &[Some("é€".as_bytes())]);
+    let over = "é€a".as_bytes();
+    assert_eq!(over.len(), 6);
+    let mut out = Vec::new();
+    assert_eq!(
+        encode_values(string(false), &[Some(over)], &mut out),
+        Err(Refused::TooLong)
+    );
+    assert!(out.is_empty());
+}
+
+/// UTF-8 is checked before a String chunk is encoded: invalid input is
+/// refused and nothing of it is appended, while Bytes take the same bytes.
+/// A String chunk whose contents are not UTF-8 is refused on read.
+#[test]
+fn string_values_must_be_utf8() {
+    let invalid: [&[u8]; 6] = [
+        b"\xff",
+        b"a\xc3",            // a truncated sequence
+        b"\xc0\x80",         // an overlong encoding of NUL
+        b"\xed\xa0\x80",     // a surrogate
+        b"\xf4\x90\x80\x80", // past U+10FFFF
+        b"ok\x80",           // a lone continuation byte
+    ];
+    let string = Type {
+        kind: Kind::String(10),
+        nullable: true,
+    };
+    let bytes = Type {
+        kind: Kind::Bytes(10),
+        nullable: true,
+    };
+    for bad in invalid {
+        let mut out = vec![1, 2];
+        let values = [Some(&b"fine"[..]), None, Some(bad)];
+        assert_eq!(
+            encode_values(string, &values, &mut out),
+            Err(Refused::NotUtf8)
+        );
+        assert_eq!(out, [1, 2], "{bad:x?}");
+        // The same bytes as Bytes, read as a String chunk, are refused.
+        let chunk = check_values(bytes, &values);
+        let (v, _) = Values::parse(&chunk, 3, string).unwrap();
+        assert_eq!(v.contents(0), Ok(Some(&b"fine"[..])));
+        assert_eq!(
+            v.contents(2),
+            Err(Error::Corrupt("a String value is UTF-8")),
+            "{bad:x?}"
+        );
+    }
+    check_values(string, &[Some("aé€😀".as_bytes())]);
+}
+
+/// A chunk of the end offsets `ends` with the rule's codec, then
+/// `contents`: offsets a writer would never make.
+fn offsets_chunk(ends: &[u32], contents: &[u8]) -> Vec<u8> {
+    let ends: Vec<u8> = ends.iter().flat_map(|e| e.to_le_bytes()).collect();
+    let mut out = Vec::new();
+    encode(&ends, 4, &mut out);
+    out.extend_from_slice(contents);
+    out
+}
+
+/// Offsets that are not monotonic, that point outside the contents, or
+/// that wrap around 2^32 are refused with a typed error, as are flags other
+/// than 0 or 1, a null with a value, and a value over the maximum.
+#[test]
+fn corrupt_variable_length_and_nullable_chunks_are_refused() {
+    let bytes = |max| Type {
+        kind: Kind::Bytes(max),
+        nullable: false,
+    };
+    let ascend = Err(Error::Corrupt("offsets ascend inside the contents"));
+    let inside = Error::Corrupt("offsets inside the chunk's contents");
+
+    // Not monotonic: the second value ends before it starts.
+    let chunk = offsets_chunk(&[3, 1, 4], b"abcd");
+    let (v, len) = Values::parse(&chunk, 3, bytes(10)).unwrap();
+    assert_eq!(len, chunk.len());
+    assert_eq!(v.contents(0), Ok(Some(&b"abc"[..])));
+    assert_eq!(v.contents(1), ascend);
+
+    // Outside the contents, which the last offset sizes.
+    let chunk = offsets_chunk(&[2, 9, 4], b"abcd");
+    let (v, _) = Values::parse(&chunk, 3, bytes(10)).unwrap();
+    assert_eq!(v.contents(1), ascend);
+    assert_eq!(v.contents(2), ascend);
+
+    // A last offset past the chunk's end, up to the largest `u32`.
+    for last in [5, 1 << 19, u32::MAX] {
+        let chunk = offsets_chunk(&[2, last], b"abcd");
+        assert_eq!(Values::parse(&chunk, 2, bytes(10)).err(), Some(inside));
+    }
+
+    // Offsets that wrap around 2^32: the integer codecs store 0xffff_fff0
+    // and 5 as one arc through zero, 0x15 apart, so the first value would
+    // run past the contents and the second end before it starts.
+    let chunk = offsets_chunk(&[0xffff_fff0, 5], b"abcde");
+    assert_eq!(chunk[..2], [Codec::FixedWidth as u8, 1]);
+    let (v, _) = Values::parse(&chunk, 2, bytes(10)).unwrap();
+    assert_eq!(v.contents(0), ascend);
+    assert_eq!(v.contents(1), ascend);
+
+    // A value over the column's maximum.
+    let chunk = offsets_chunk(&[3], b"abc");
+    let (v, _) = Values::parse(&chunk, 1, bytes(2)).unwrap();
+    let over = Err(Error::Corrupt(
+        "a value within its maximum, empty for a null",
+    ));
+    assert_eq!(v.contents(0), over);
+
+    // A validity flag of 2, and a null whose value is not zero or whose
+    // contents are not empty.
+    let flagged = |flags: &[u8], rest: &[u8]| {
+        let mut out = Vec::new();
+        encode(flags, 1, &mut out);
+        out.extend_from_slice(rest);
+        out
+    };
+    let mut values = Vec::new();
+    encode(&[5, 6], 1, &mut values);
+    let fixed = Type {
+        kind: Kind::Fixed(1),
+        nullable: true,
+    };
+    let chunk = flagged(&[2, 1], &values);
+    let (v, _) = Values::parse(&chunk, 2, fixed).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(
+        v.get(0, &mut out),
+        Err(Error::Corrupt("a validity flag is 0 or 1"))
+    );
+    assert_eq!(v.get(1, &mut out), Ok(true));
+    assert_eq!(out, [6]);
+    let chunk = flagged(&[0, 1], &values);
+    let (v, _) = Values::parse(&chunk, 2, fixed).unwrap();
+    out.clear();
+    assert_eq!(
+        v.get(0, &mut out),
+        Err(Error::Corrupt("a null's value is zero"))
+    );
+    assert!(out.is_empty());
+    let chunk = flagged(&[0, 1], &offsets_chunk(&[2, 3], b"abc"));
+    let nullable = Type {
+        kind: Kind::Bytes(5),
+        nullable: true,
+    };
+    let (v, _) = Values::parse(&chunk, 2, nullable).unwrap();
+    assert_eq!(v.contents(0), over);
+    assert_eq!(v.contents(1), Ok(Some(&b"c"[..])));
+}
+
+/// Reading one value by index never scans the values before it: a read
+/// touches the chunk's parameters, the last offset, the value's flag, its
+/// two offsets and its contents, a bound that is the same for the first
+/// row and the last, and for chunks of 1 row and of 8,192.
+#[test]
+fn reading_one_value_does_not_scan_preceding_values() {
+    let mut rng = SplitMix64(5);
+    let types = [
+        Type {
+            kind: Kind::Bytes(100),
+            nullable: false,
+        },
+        Type {
+            kind: Kind::String(100),
+            nullable: true,
+        },
+        Type {
+            kind: Kind::Fixed(8),
+            nullable: true,
+        },
+    ];
+    for ty in types {
+        for rows in [1, 50, CHUNK_ROWS_MAX] {
+            let data: Vec<Option<Vec<u8>>> = (0..rows)
+                .map(|_| {
+                    let len = match ty.kind {
+                        Kind::Fixed(w) => usize::from(w),
+                        _ => (rng.next_u64() % 101) as usize,
+                    };
+                    let value = vec![b'a' + (rng.next_u64() % 26) as u8; len];
+                    (!ty.nullable || !rng.next_u64().is_multiple_of(3)).then_some(value)
+                })
+                .collect();
+            let values: Vec<Option<&[u8]>> = data.iter().map(|v| v.as_deref()).collect();
+            let chunk = check_values(ty, &values);
+            let mut most = 0;
+            let picks = [0, rows - 1, rows / 2].into_iter();
+            for i in picks.chain((0..50).map(|_| (rng.next_u64() % rows as u64) as usize)) {
+                let (v, _) = Values::parse(&chunk, rows, ty).unwrap();
+                let parsed = v.touched();
+                let mut value = Vec::new();
+                v.get(i, &mut value).unwrap();
+                let read = v.touched() - parsed;
+                // Parameters: at most 3 bytes for the validity and 6 for the
+                // values or offsets, then the last offset, a field of at
+                // most 9 bytes and a dictionary entry of 4. A read: a flag
+                // (9, and an entry of 1), two offsets (9 and 4 each) and the
+                // contents, or a fixed value (9, and an entry of 8).
+                assert!(parsed <= 5 + 6 + 9 + 4, "parameters: {parsed}");
+                assert!(read <= 10 + 2 * 13 + value.len(), "row {i}: {read}");
+                most = most.max(v.touched() - value.len());
+            }
+            println!(
+                "{ty:?}, {rows} rows: at most {most} bytes besides the value, of {}",
+                chunk.len()
+            );
+        }
     }
 }

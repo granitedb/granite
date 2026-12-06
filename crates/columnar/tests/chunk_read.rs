@@ -12,6 +12,7 @@ mod device;
 use device::{Device, Fault, entries, install, read};
 use granite_base::checksum::checksum;
 use granite_base::constants::FORMAT;
+use granite_columnar::codec::Type;
 use granite_columnar::part::{Entry, Error, Layout, Part, Rows, Schema, TARGET, write};
 use granite_io::memory::SplitMix64;
 use granite_io::message_pool::MessagePool;
@@ -132,8 +133,8 @@ impl Fixture {
         assert_eq!(ordinal, row, "the key chunk gives the row's ordinal");
 
         let s = self.part.header.schema.clone();
-        let offsets: Vec<usize> = (0..s.widths.len())
-            .map(|c| s.widths[..c].iter().map(|&w| usize::from(w)).sum())
+        let offsets: Vec<usize> = (0..s.columns.len())
+            .map(|c| s.columns[..c].iter().map(|t| t.width()).sum())
             .collect();
         for &g in groups {
             let k = self.find(1 + g, row);
@@ -142,10 +143,10 @@ impl Fixture {
             let e = self.entries[k];
             let r = (row - e.first) as usize;
             for &c in &s.groups[g] {
-                let w = usize::from(s.widths[usize::from(c)]);
+                let w = s.columns[usize::from(c)].width();
                 let column = self.part.header.column(g, c, e.rows, &chunk).unwrap();
-                let mut value = vec![0; w];
-                column.get(r, &mut value).unwrap();
+                let mut value = Vec::new();
+                assert!(column.get(r, &mut value).unwrap());
                 let at = offsets[usize::from(c)];
                 assert_eq!(value, self.rows[row as usize].1[at..at + w]);
             }
@@ -204,7 +205,7 @@ impl Fixture {
 /// Twelve columns of 1 to 64 bytes in one group, 3,000 rows: several data
 /// blocks of chunks at every alignment.
 fn row_fixture() -> Fixture {
-    let widths: Vec<u16> = (0..12).map(|c| 1 + (c * 23 % 64)).collect();
+    let widths: Vec<Type> = (0..12).map(|c| Type::fixed(1 + (c * 23 % 64))).collect();
     Fixture::new(Schema::new(1, &widths, Layout::Row), 3_000)
 }
 
@@ -372,7 +373,7 @@ fn bytes_per_point_lookup() {
     println!("|---|---|---|---|---|---|---|---|");
     for columns in [20u16, 50, 100] {
         // About 1 KiB a row, `_ts` included, as in T1.3.7.
-        let widths = vec![1_016 / columns; usize::from(columns)];
+        let widths = vec![Type::fixed(1_016 / columns); usize::from(columns)];
         let layouts = [
             ("row", Layout::Row),
             ("columnar", Layout::Columnar),

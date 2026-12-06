@@ -294,7 +294,7 @@ impl Packer {
 }
 
 /// The value of the column of type `ty` at `at` in `row`, a row's values
-/// as [`write`] takes them, its columns `width` bytes: `None` for a null,
+/// as [`write()`] takes them, its columns `width` bytes: `None` for a null,
 /// else a fixed-width value without its flag byte, or a String or Bytes
 /// value's contents from the row's heap. The bytes of a null's slot are
 /// not read.
@@ -728,7 +728,7 @@ impl Header {
     }
 
     /// Every row of the part, each its key and its values, from the content
-    /// of its blocks in order. The values are as [`write`] takes them, with
+    /// of its blocks in order. The values are as [`write()`] takes them, with
     /// the heap in column order, each slot's offset the heap's length before
     /// its value, and a null's flag and slot zero. `added` goes after every
     /// row's columns, before its heap: the defaults of the columns the table

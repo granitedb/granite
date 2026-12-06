@@ -781,7 +781,7 @@ impl Watch {
     }
 
     /// Compares the ops replica `i` truncated since the last look with those
-    /// committed in its view or an earlier one.
+    /// committed in the view it truncated them in or an earlier one.
     fn truncated(&mut self, i: usize, replica: &Replica<'_, Recorder>) -> Option<String> {
         let new = replica.truncations() - self.truncations[i];
         self.truncations[i] = replica.truncations();
@@ -793,12 +793,12 @@ impl Watch {
         let skip = kept.len() - new as usize;
         kept.iter()
             .skip(skip)
-            .find(|t| {
+            .find(|&&(op, checksum, view)| {
                 self.committed
-                    .get(t)
-                    .is_some_and(|&at| at <= replica.view())
+                    .get(&(op, checksum))
+                    .is_some_and(|&at| at <= view)
             })
-            .map(|(op, _)| format!("replica {i} truncated op {op}, which was committed"))
+            .map(|(op, ..)| format!("replica {i} truncated op {op}, which was committed"))
     }
 }
 

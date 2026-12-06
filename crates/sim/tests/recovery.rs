@@ -293,11 +293,34 @@ fn seeds_that_once_stalled_recover() {
     assert_eq!(stuck, [true, false, false, false]);
 }
 
-/// Seed 291 of the replica scenario once stopped on a do_view_change whose
-/// window of headers reached into a gap that repair had yet to fill.
+/// Seed 291 of the replica scenario once stopped at a new primary that,
+/// installing, cut its headers learned in an earlier view where the
+/// selected log differs (433 to 496 down to 433 to 492, its last prepare
+/// 343), so that its last 64 headers reached into a gap, and then sent its
+/// own do_view_change again on a heartbeat.
 #[test]
-fn a_do_view_change_stands_on_headers_held() {
+fn a_new_primary_keeps_its_last_headers_held() {
     let pool = MessagePool::new(replica::SCENARIO.pool);
     let result = (replica::SCENARIO.run)(291, &mut Log::new(0), &pool);
     assert!(result.is_ok(), "{:?}", result.err().map(|f| f.message));
+}
+
+/// Seeds of the recovery scenario that once failed now pass: 24564, where a
+/// replica restarted with an uncertain head nacked an op it had acknowledged
+/// before the crash; 32747, where the checker took a truncation in a later
+/// view for one of an op committed after it; 24959, where a restart whose
+/// WAL lost a header write in the middle of the log, its slot corrupt,
+/// found the head certain and cut every op after it, committed ones too;
+/// 89659, which failed with a truncation of a committed op.
+#[test]
+fn seeds_that_once_failed_pass() {
+    let pool = MessagePool::new(recovery::SCENARIO.pool);
+    for seed in [24564, 24959, 32747, 89659] {
+        let result = (recovery::SCENARIO.run)(seed, &mut Log::new(0), &pool);
+        assert!(
+            result.is_ok(),
+            "seed {seed}: {:?}",
+            result.err().map(|f| f.message)
+        );
+    }
 }

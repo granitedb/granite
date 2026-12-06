@@ -407,6 +407,11 @@ pub struct Replica<'a, S> {
     durable: u64,
     /// Highest op acknowledged with prepare_ok.
     acknowledged: u64,
+    /// After a restart with an uncertain head: the highest op it may have
+    /// written, and acknowledged, before the crash. An op of its log up to
+    /// it whose prepare it has not written again may be one of those, so
+    /// it never nacks it; a truncation lowers it.
+    written: u64,
     /// The header checksum of op `op`: the next prepare's parent.
     parent: u128,
     /// The first timestamp the next prepare may take: op `op`'s timestamp
@@ -512,7 +517,7 @@ pub struct Replica<'a, S> {
     unavailable: u64,
     /// The last ops dropped from the log, or from the log being installed,
     /// as (op, checksum), and how many were dropped in all.
-    truncated: VecDeque<(u64, u128)>,
+    truncated: VecDeque<(u64, u128, u32)>,
     truncations: u64,
     /// Views whose change waits for a prepare only repair can bring.
     repairs: u64,
@@ -608,6 +613,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             appended: 0,
             durable: 0,
             acknowledged: 0,
+            written: 0,
             parent: root,
             timestamp: 0,
             floor: 0,
@@ -802,19 +808,23 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                 parent = w.checksum.get();
                 continue;
             }
+            // A hole: no entry, or a corrupt slot, whose entry may be older
+            // than its last prepare, as a lost header write keeps the one
+            // before.
+            let hole = at.is_none() || recovery.slot(k % SLOTS) == Slot::Corrupt;
             // An op after the head may have been appended (document 01).
             break recovery.uncertain()
                 || if k <= last {
                     // Its ops must lead into the installed headers.
                     k < first
                         || named(k).expect("named").parent.get() != parent
-                        || k <= head && at.is_none()
+                        || k <= head && hole
                 } else if k > head {
                     false
                 } else {
                     // A hole, an op of log_view that does not chain, or a later
                     // op of log_view.
-                    at.is_none_or(|w| w.view.get() == log_view)
+                    hole || at.is_some_and(|w| w.view.get() == log_view)
                         || (k + 1..=head).any(|q| held(q).is_some_and(|w| w.view.get() == log_view))
                 };
         };
@@ -830,6 +840,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             }
         }
         (self.op, self.parent, self.appended, self.durable) = (op, parent, op, op);
+        if uncertain {
+            // The op after the WAL's head may be the one whose entry is
+            // damaged.
+            self.written = head + 1;
+        }
         if let Some(h) = self.prepare_header(op) {
             // Its events are not known without the body: no more than its
             // size (`Replica::events`).
@@ -932,9 +947,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     }
 
     /// The last ops this replica dropped from its log, or from the log it
-    /// installed as a new primary, as (op, checksum), oldest first: the
-    /// last `TRUNCATED_KEPT` of [`Replica::truncations`].
-    pub fn truncated(&self) -> &VecDeque<(u64, u128)> {
+    /// installed as a new primary, as (op, checksum, the view it was in),
+    /// oldest first: the last `TRUNCATED_KEPT` of [`Replica::truncations`].
+    pub fn truncated(&self) -> &VecDeque<(u64, u128, u32)> {
         &self.truncated
     }
 
@@ -1076,20 +1091,6 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         self.log_headers
             .get(usize::try_from(op.checked_sub(first)?).ok()?)
             .copied()
-    }
-
-    /// The head of the log whose last [`VIEW_HEADERS`] headers are held, as
-    /// do_view_change and the superblock carry them: the log's head, or its
-    /// last prepare when the headers repair has yet to bring reach into
-    /// that window. Past its last prepare it acknowledged nothing, so the
-    /// shorter log is one it may stand on.
-    fn held_op(&self) -> u64 {
-        let head = self.log_op();
-        if window(head).all(|op| self.log_header(op).is_some()) {
-            head
-        } else {
-            self.op
-        }
     }
 
     /// The checksum of op `op` of the log, op 0 being the root.
@@ -1990,7 +1991,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         record.vsr.view = self.view;
         record.vsr.log_view = self.log_view;
         record.vsr.headers.clear();
-        for op in window(self.held_op()) {
+        for op in window(self.log_op()) {
             let h = self
                 .log_header(op)
                 .expect("the log's last headers are held");
@@ -2043,17 +2044,22 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             "do_view_change stands on a durable view and log_view"
         );
         self.sent_log_view = self.sent_log_view.max(self.log_view);
+        let me = usize::from(self.config.replica);
+        if self.primary() == self.config.replica && self.dvcs[me].present {
+            // Its own is recorded once: installing changes its log.
+            return;
+        }
         let mut header = self.header(Command::DoViewChange);
-        let head = self.held_op();
-        header.op = head.into();
+        header.op = self.log_op().into();
         header.commit = self.commit_max.into();
-        // The slots a read or recovery found damaged.
-        let first = *window(head).start();
-        let faulty = window(head)
-            .filter(|&op| self.is_faulty(op))
+        // The slots a read or recovery found damaged, and the ops it may
+        // have written before a restart and not since: neither is nacked.
+        let first = *window(self.log_op()).start();
+        let faulty = window(self.log_op())
+            .filter(|&op| self.is_faulty(op) || self.durable < op && op <= self.written)
             .fold(0, |bits, op| bits | 1 << (op - first));
         let prefix = [u64::from(self.log_view), self.durable, faulty];
-        let ops = window(head);
+        let ops = window(self.log_op());
         let Some(message) = self.headers_message(&mut header, &prefix, ops) else {
             return; // Sent again on the next heartbeat.
         };
@@ -2199,6 +2205,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             })
             .count();
         self.log_headers.truncate(kept);
+        if window(self.log_op()).any(|op| self.log_header(op).is_none()) {
+            // The cut left a gap among the log's last headers: the rest go
+            // too, as the selected log names those ops.
+            self.log_headers.clear();
+        }
         // This log is now a prefix of the selected one, which holds every
         // committed op: execute those it holds.
         self.commit_max = self.commit_max.max(commit);
@@ -2323,6 +2334,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         self.parent = parent;
         self.durable = self.durable.min(op);
         self.acknowledged = self.acknowledged.min(op);
+        self.written = self.written.min(op);
         self.loaded = None;
     }
 
@@ -2330,7 +2342,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if self.truncated.len() == TRUNCATED_KEPT {
             self.truncated.pop_front();
         }
-        self.truncated.push_back((op, checksum));
+        self.truncated.push_back((op, checksum, self.view));
         self.truncations += 1;
     }
 
@@ -2637,7 +2649,10 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             && header.view.get() == self.view
             && to == self.primary()
             && self.log_view < self.view;
-        if asking {
+        // Unless it holds another prepare there, an op it may have written
+        // before a restart is never nacked.
+        let written = op <= self.written && self.checksum_at(op).is_none();
+        if asking && !written {
             self.send_nack(io, to, op, checksum);
         }
     }
@@ -3782,7 +3797,10 @@ mod tests {
             (Status::Normal, 1, 1, 0)
         );
         let c = Header::decode(&log[0]).unwrap().checksum.get();
-        assert_eq!(r.truncated().iter().copied().collect::<Vec<_>>(), [(1, c)]);
+        assert_eq!(
+            r.truncated().iter().copied().collect::<Vec<_>>(),
+            [(1, c, 1)]
+        );
         let vsr = &r.superblock.record().unwrap().vsr;
         assert_eq!((vsr.view, vsr.log_view), (1, 1));
     }
@@ -3892,7 +3910,10 @@ mod tests {
             (r.status(), r.view(), r.log_view(), r.op()),
             (Status::Normal, 1, 1, 0)
         );
-        assert_eq!(r.truncated().iter().copied().collect::<Vec<_>>(), [(1, c)]);
+        assert_eq!(
+            r.truncated().iter().copied().collect::<Vec<_>>(),
+            [(1, c, 1)]
+        );
     }
 
     /// Replica 2 of 3, a backup of view 0 holding ops 1 to 3 executed, so in

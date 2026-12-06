@@ -4,10 +4,11 @@
 
 use granite_base::constants::FORMAT;
 use granite_schema::{
-    Catalog, Column, Error, Kind, Layout, Partitioning, Retention, Table, TableGroup,
+    Catalog, Column, Error, Kind, Layout, Partitioning, Retention, Table, TableGroup, TimeBucket,
 };
 use granite_schemac::{CompileError, Pos, Problem, compile, print};
 use granite_types::key::Order;
+use granite_types::{TimePrecision, Type};
 use std::path::Path;
 
 #[allow(
@@ -126,6 +127,13 @@ fn every_rule_is_reported_with_its_place() {
         (E::LayoutGroups, with_table("@layout groups((k, id), ()) in g key (k) k u64, id Id128")),
         (E::RetentionUnsupported, with_table("layout row in g key (k) k u64 @retention archive after 1 ms")),
         (E::RetentionUnsupported, with_table("layout row in g key (k) k u64 @retention drop after 1 ms")),
+        (E::TimeBucketColumn, with_table("layout row in g key (k, at) k u64, at Timestamp(3) time bucket @nope every 1 ms")),
+        (E::TimeBucketColumn, with_table("layout row in g key (k, at) k u64, at Date time bucket @at every 1 ms")),
+        (E::TimeBucketKey, with_table("layout row in g key (k) k u64, at Timestamp(3) time bucket @at every 1 ms")),
+        (E::TimeBucketKey, with_table("layout row in g key (k, id, at) k u64, id u8, at Timestamp(3) time bucket @at every 1 ms")),
+        (E::TimeBucketKey, with_table("layout row in g key (k, at desc) k u64, at Timestamp(3) time bucket @at every 1 ms")),
+        (E::TimeBucketWidth, with_table("layout row in g key (k, at) k u64, at Timestamp(0) time bucket @at every 1500 ms")),
+        (E::TimeBucketWidth, with_table("layout row in g key (k, at) k u64, at Timestamp(3) retention forever time bucket @at every 0 ms")),
     ];
     for (rule, text) in &cases {
         fails(Problem::Rule(*rule), text);
@@ -147,7 +155,7 @@ fn every_rule_is_reported_with_its_place() {
     );
 
     // Every rule but 2, the version of the binary encoding, which text does not carry.
-    for code in (1..=18).filter(|&c| c != 2) {
+    for code in (1..=21).filter(|&c| c != 2) {
         let covered = code == E::Malformed as u8 || cases.iter().any(|(e, _)| *e as u8 == code);
         assert!(covered, "rule {code} has no case");
     }
@@ -221,6 +229,10 @@ fn text_errors_are_placed() {
     fails(
         text("expected `after`"),
         &with_table("layout row in g key (k) k u64 retention drop @1 ms"),
+    );
+    fails(
+        text("expected `every`"),
+        &with_table("layout row in g key (k, at) k u64, at Timestamp(3) time bucket at @1 ms"),
     );
 }
 
@@ -298,7 +310,7 @@ fn random_catalog(rng: &mut Rng) -> Option<Catalog> {
                             primary_key.push((i, order(rng)));
                         }
                     }
-                    let layout = match rng.below(3) {
+                    let mut layout = match rng.below(3) {
                         0 => Layout::Row,
                         1 => Layout::Columnar,
                         _ => {
@@ -320,6 +332,29 @@ fn random_catalog(rng: &mut Rng) -> Option<Catalog> {
                         1 => (Kind::Versioned, Retention::Forever),
                         _ => (Kind::Versioned, Retention::DropAfterMs(rng.next())),
                     };
+                    // One table in three is segmented by a Timestamp column
+                    // keyed right after the partition key.
+                    let mut time_bucket = None;
+                    if rng.below(3) == 0 {
+                        let precision = [
+                            TimePrecision::Seconds,
+                            TimePrecision::Millis,
+                            TimePrecision::Micros,
+                            TimePrecision::Nanos,
+                        ][rng.below(4) as usize];
+                        columns.push(Column {
+                            name: random_name(rng, &mut names),
+                            ty: Type::Timestamp(precision),
+                        });
+                        primary_key.insert(partition_key.len(), (n, Order::Asc));
+                        if let Layout::Groups(groups) = &mut layout {
+                            groups[0].push(n);
+                        }
+                        time_bucket = Some(TimeBucket {
+                            column: n,
+                            width_ms: 1_000 * (1 + rng.below(1_000_000)),
+                        });
+                    }
                     Table {
                         name: random_name(rng, &mut table_names),
                         kind,
@@ -327,6 +362,7 @@ fn random_catalog(rng: &mut Rng) -> Option<Catalog> {
                         primary_key,
                         layout: Some(layout),
                         retention,
+                        time_bucket,
                     }
                 })
                 .collect();

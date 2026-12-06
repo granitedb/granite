@@ -63,6 +63,7 @@ fn table(name: &str, kind: Kind, columns: Vec<Column>, key: &[(u16, Order)]) -> 
         primary_key: key.to_vec(),
         layout: Some(Layout::Row),
         retention: Retention::Forever,
+        time_bucket: None,
     }
 }
 

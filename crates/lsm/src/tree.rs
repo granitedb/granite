@@ -203,6 +203,32 @@ impl Tree {
         self.flush.is_some()
     }
 
+    /// Whether the tree has nothing in flight: no row in its memtables, no
+    /// flush, no compaction started, and no level over its target, so no
+    /// compaction would start at the next half either. A time bucket's tree
+    /// is released then (`crate::segment`).
+    pub fn idle(&self, manifest: &Manifest) -> bool {
+        self.memtables.mutable().is_empty()
+            && self.flush.is_none()
+            && !self.compacting()
+            && (0..LEVELS - 1)
+                .all(|level| manifest.level(self.id, level).count() <= compaction::target(level))
+    }
+
+    /// Gives this tree, which must have nothing in flight, the id `id`, so
+    /// that it takes the writes of that tree: a time bucket's, which
+    /// reuses the memtables and buffers of a released one.
+    pub(crate) fn rename(&mut self, id: u32) {
+        assert!(
+            self.memtables.mutable().is_empty() && self.flush.is_none() && !self.compacting(),
+            "a tree in flight keeps its id"
+        );
+        self.id = id;
+        for compaction in &mut self.compactions {
+            compaction.tree = id;
+        }
+    }
+
     /// The beat at `op`, after its writes: at the end of each half
     /// interval, installs the half's compactions, whose steps must all have
     /// run and whose writes must have completed; on every `interval`-th op, then finishes the last flush, whose

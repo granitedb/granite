@@ -313,6 +313,13 @@ fn table_cells() -> Vec<Cell> {
             F.programs_max.to_string(),
         ),
         (
+            &["time_buckets_open_max"],
+            D03,
+            "Open time buckets per segmented table",
+            1,
+            F.time_buckets_open_max.to_string(),
+        ),
+        (
             &["participants_max"],
             D04,
             "Participants per transaction",

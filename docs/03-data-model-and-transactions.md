@@ -21,7 +21,7 @@ Supported changes in the first release: create/drop table, add nullable or defau
 
 ### 1.1 Catalog validation
 
-The catalog (`crates/schema`) holds the schema version and the table groups; a group holds its partitioning (hash or range), its partition key columns (name and type) and its tables; a table holds its kind, columns, primary key (column indexes, each ascending or descending), layout and retention. A catalog is validated as a whole, when it is built and when it is decoded, and the first broken rule rejects it with that rule's code and its place: the group, the table and the column, key entry, layout or retention that breaks it. The codes are part of the protocol.
+The catalog (`crates/schema`) holds the schema version and the table groups; a group holds its partitioning (hash or range), its partition key columns (name and type) and its tables; a table holds its kind, columns, primary key (column indexes, each ascending or descending), layout, retention and, optionally, a time bucket. A catalog is validated as a whole, when it is built and when it is decoded, and the first broken rule rejects it with that rule's code and its place: the group, the table and the column, key entry, layout, retention or time bucket that breaks it. The codes are part of the protocol.
 
 | Code | Name | Rule |
 |---|---|---|
@@ -43,23 +43,27 @@ The catalog (`crates/schema`) holds the schema version and the table groups; a g
 | 16 | `NoLayout` | Every table declares its layout: `row`, `columnar` or `groups(...)`. |
 | 17 | `LayoutGroups` | A `groups(...)` layout puts every column in exactly one group and has no empty group. |
 | 18 | `RetentionUnsupported` | Retention is `forever`, or for a versioned table a time after which old versions are dropped. Archiving, and dropping rows of an immutable table, need time segments and are rejected until phase 7. |
+| 19 | `TimeBucketColumn` | A time bucket names a column of the table whose type is `Timestamp(p)`, unwrapped. |
+| 20 | `TimeBucketKey` | The time bucket's column is an ascending primary key column, either in the partition key or the key column right after it. |
+| 21 | `TimeBucketWidth` | The time bucket's width in milliseconds is a whole number, at least 1, of the column's units of 10^-p seconds, and at most `i64::MAX` of them: a multiple of 1,000 ms for `Timestamp(0)`. |
 
 ### 1.2 Catalog encoding (part of the format)
 
 The persisted and transmitted form of a catalog. Integers are little-endian. Only a valid catalog is encoded, a decoded catalog is validated, and the encoding is canonical: decoding then encoding gives the same bytes. A change needs a new encoding version.
 
 ```
-catalog    u16 encoding version (1), u64 schema version, u16 group count, groups
+catalog    u16 encoding version (2), u64 schema version, u16 group count, groups
 group      name, u8 partitioning (0 hash, 1 range), columns (the partition key),
            u16 table count, tables
 table      name, u8 kind (0 immutable, 1 versioned), columns,
            u16 key column count, per key column: u16 column index, u8 order (0 asc, 1 desc),
-           layout, retention
+           layout, retention, time bucket
 columns    u16 count, per column: name, type
 name       u8 length, UTF-8 bytes
 layout     u8: 0 not declared (rejected), 1 row, 2 columnar,
            3 groups: u16 group count, per group: u16 count, u16 column indexes
 retention  u8: 0 forever, 1 archive after u64 ms, 2 drop after u64 ms
+time bucket u8: 0 none, 1 on a column: u16 column index, u64 width in ms
 type       u8 tag, then its parameters:
            0 u8, 1 u16, 2 u32, 3 u64, 4 u128, 5 u256, 6 i8, 7 i16, 8 i32, 9 i64,
            10 i128, 11 i256, 12 Decimal (u8 P, u8 S), 13 f32, 14 f64, 15 bool,
@@ -81,6 +85,7 @@ table       = "table" name ( "immutable" | "versioned" ) [ "layout" layout ] "in
               "key" "(" [ key-column { "," key-column } ] ")"
               column { "," column }
               [ "retention" ( "forever" | ( "archive" | "drop" ) "after" number "ms" ) ]
+              [ "time" "bucket" name "every" number "ms" ]
 layout      = "row" | "columnar" | "groups" "(" [ names { "," names } ] ")"
 names       = "(" [ name { "," name } ] ")"
 key-column  = name [ "asc" | "desc" ]
@@ -99,7 +104,7 @@ number      = digit { digit }                                  decimal, at most 
 
 - Whitespace separates tokens and is otherwise free; `--` starts a comment that runs to the end of the line. Keywords are words that the grammar expects at that place, so a column may be called `key`; only a table called `group` must be quoted.
 - The file is the catalog: its schema version, its groups in file order, and each group's tables in file order. A group is declared before its tables. Columns are stored in declaration order, and keys and layout groups name columns of their own table.
-- Retention is `forever` when it is not written. A table without `layout` is rejected with `NoLayout`: there is no default.
+- Retention is `forever` when it is not written. A table without `time bucket` has no time segments. A table without `layout` is rejected with `NoLayout`: there is no default.
 - `Timestamp(p)` and `Duration(p)` take the number of decimal digits of the second: 0, 3, 6 or 9.
 - An enum declares its values by name, which the client uses, or by their number. The catalog keeps only the number, as the highest index (section 1.2), so a printed catalog shows the number.
 - Errors name the file, the line and the column (both from 1, the column in characters) and either a rule of section 1.1 with its code or what the grammar expected. A file that is not UTF-8 breaks rule 1, `Malformed`, at its first invalid byte. A type nested more than three wrappers deep, which the encoding cannot hold, always repeats a wrapper and is reported as `InvalidType`. Rule 2, `UnknownVersion`, is about the version of the binary encoding, which text does not carry; the compiler always writes the current one.
@@ -533,6 +538,7 @@ For workflows that span external systems, the schema library provides a standard
 | Statements and expressions per program | 8,000 |
 | Tables per cluster | 4096 |
 | Programs per cluster | 4096 |
+| Open time buckets per segmented table | 64 |
 
 ## 9. Semantics fixed during review (2026-11-17)
 

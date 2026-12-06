@@ -133,6 +133,10 @@ limits! {
     /// Commit time for which finished transaction ids are kept, in ms.
     /// Document 04 section 4.
     finished_retention_ms: 60 * 60 * 1000,
+    /// Time buckets of a segmented table whose trees are open at once: a
+    /// write to a new bucket when every open one is busy is refused.
+    /// Document 03 section 8.
+    time_buckets_open_max: 64,
 }
 
 limits! {

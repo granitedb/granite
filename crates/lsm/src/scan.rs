@@ -69,6 +69,8 @@ pub struct Expired;
 /// for each range.
 pub struct Scan {
     tree: u32,
+    /// The rows of a part and the bytes of a memtable the buffers hold.
+    shape: (u64, u32),
     /// The memtables' rows, then the parts of level 0, then levels 1 to 6;
     /// the first `used` are this scan's.
     sources: Vec<Source>,
@@ -100,6 +102,7 @@ impl Scan {
             .reserve_exact(2 * memtable.capacity() as usize);
         Scan {
             tree: tree.id,
+            shape: (tree.rows_max, memtable.capacity()),
             sources,
             used: 0,
             low: Vec::with_capacity(KEY_SIZE_MAX),
@@ -116,7 +119,9 @@ impl Scan {
     /// within `keys` and that were written within `timestamps`, and seeks
     /// to the first. Until rows carry their timestamps (part format,
     /// document 01 section 4) a time range selects whole memtables and
-    /// parts: those written at some time within it.
+    /// parts: those written at some time within it. `tree` may be any tree
+    /// of the memtable capacity and part rows of the one the scan was built
+    /// for.
     pub fn start(
         &mut self,
         tree: &Tree,
@@ -124,7 +129,41 @@ impl Scan {
         keys: (Bound<&[u8]>, Bound<&[u8]>),
         timestamps: RangeInclusive<u64>,
     ) {
-        assert_eq!(tree.id, self.tree, "the scan's tree");
+        assert_eq!(
+            (tree.rows_max, tree.memtables().0.capacity()),
+            self.shape,
+            "the scan's buffers hold the tree's"
+        );
+        self.pin(
+            tree.id,
+            tree.memtables_written(),
+            manifest,
+            keys,
+            timestamps,
+        );
+    }
+
+    /// [`Scan::start`] on tree `tree`, which has no memtables: the tree of a
+    /// time bucket that is not open (`crate::segment`).
+    pub fn start_closed(
+        &mut self,
+        tree: u32,
+        manifest: &Manifest,
+        keys: (Bound<&[u8]>, Bound<&[u8]>),
+        timestamps: RangeInclusive<u64>,
+    ) {
+        self.pin(tree, std::iter::empty(), manifest, keys, timestamps);
+    }
+
+    fn pin<'t>(
+        &mut self,
+        tree: u32,
+        memtables: impl Iterator<Item = (&'t Memtable, u64, u64)>,
+        manifest: &Manifest,
+        keys: (Bound<&[u8]>, Bound<&[u8]>),
+        timestamps: RangeInclusive<u64>,
+    ) {
+        self.tree = tree;
         let bound = |bound: Bound<&[u8]>, unbounded: &[u8], out: &mut Vec<u8>| {
             let (key, open) = match bound {
                 Bound::Included(key) => (key, false),
@@ -144,8 +183,7 @@ impl Scan {
             || timestamps.is_empty();
 
         let within = |min: u64, max: u64| min <= *timestamps.end() && *timestamps.start() <= max;
-        let mut memtables = tree
-            .memtables_written()
+        let mut memtables = memtables
             .filter(|&(_, min, max)| !empty && within(min, max))
             .map(|(memtable, _, _)| memtable);
         let [newer, older] = [memtables.next(), memtables.next()];
@@ -257,6 +295,23 @@ impl Scan {
         self.sources[best].advance();
         let (key, value) = self.sources[best].row(at);
         Step::Row(key, value)
+    }
+
+    /// Whether the next step would return [`Step::End`]: no block to read
+    /// and no row left in the range. It changes nothing the next step would
+    /// not.
+    pub(crate) fn finished(&mut self) -> bool {
+        assert!(self.pending.is_none() && self.used > 0);
+        if self.sources[..self.used]
+            .iter_mut()
+            .any(|source| source.wants().is_some())
+        {
+            return false;
+        }
+        let smallest = (self.sources[..self.used].iter())
+            .filter_map(|source| source.peek().map(|(key, _)| key))
+            .min();
+        smallest.is_none_or(|key| above(key, &self.high, self.high_open))
     }
 
     /// The content of the block the last step asked to read, after its grid

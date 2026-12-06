@@ -26,9 +26,17 @@
 //! Everything is kept in ordered maps and encoded in their order, with every
 //! unused byte zero, so two instances given the same changes write the same
 //! blocks.
+//!
+//! It also holds the time buckets of segmented tables (document 01 section
+//! 5): for each (table, bucket), the tree that holds the bucket's rows,
+//! numbered from [`BUCKET_TREES`] up in order of creation. A bucket counts
+//! towards the manifest's limit as a part does, and its log entries come
+//! before the parts' in every checkpoint. The buckets are a sorted array of
+//! 16 bytes each, so a lookup is a binary search.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::ops::RangeInclusive;
 
 use granite_base::constants::FORMAT;
 use granite_storage::free_set::{FreeSet, Reservation};
@@ -59,6 +67,33 @@ const ENTRY: usize = 58;
 const ENTRY_SIZE_MAX: usize = ENTRY + 2 * KEY_SIZE_MAX;
 /// Entries a block holds at least, but the last of a checkpoint's.
 pub const ENTRIES_MIN: usize = SPACE / ENTRY_SIZE_MAX;
+/// Bytes of a bucket's entry: change `u8` (3), table `u32`, bucket `u64`,
+/// tree `u32`.
+const BUCKET_ENTRY: usize = 17;
+/// The first tree id of a time bucket; every other tree, a table's own
+/// included, is below it.
+pub const BUCKET_TREES: u32 = 1 << 31;
+
+/// A time bucket of a segmented table and the tree that holds its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bucket {
+    pub table: u32,
+    /// The bucket's number, ordered as its time range (`segment::bucket`).
+    pub bucket: u64,
+    pub tree: u32,
+}
+
+impl Bucket {
+    fn valid(&self) -> Result<(), String> {
+        if self.table >= BUCKET_TREES || !(BUCKET_TREES..u32::MAX).contains(&self.tree) {
+            return Err(format!(
+                "bucket {} of table {} in tree {}",
+                self.bucket, self.table, self.tree
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// A part as the manifest knows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +168,8 @@ impl Part {
 enum Change {
     Insert = 1,
     Remove = 2,
+    /// A time bucket created; buckets are not removed yet (T7.2.5).
+    Bucket = 3,
 }
 
 /// The manifest holds as many parts as it was built for.
@@ -144,9 +181,14 @@ pub struct Manifest {
     /// By (tree, level), the parts by [`Part::slot`].
     levels: BTreeMap<(u32, u8), BTreeMap<Vec<u8>, Part>>,
     len: usize,
+    /// The most parts and buckets, together.
     parts_max: usize,
+    /// The time buckets, by (table, bucket), and the tree the next one gets.
+    buckets: Vec<Bucket>,
+    next_tree: u32,
     /// Changes the log does not hold yet.
     pending: BTreeMap<Id, (Change, Part)>,
+    pending_buckets: BTreeMap<(u32, u64), u32>,
     /// The log's blocks, oldest first, and the newest's reference.
     blocks: Vec<u64>,
     root: Reference,
@@ -164,22 +206,29 @@ pub struct Manifest {
     written: usize,
     log_max: usize,
     writing: BTreeMap<Id, (Change, Part)>,
+    writing_buckets: BTreeMap<(u32, u64), u32>,
     rewriting: bool,
     cursor: Option<((u32, u8), Vec<u8>)>,
+    /// The buckets a rewrite has encoded.
+    bucket_cursor: usize,
     retired: Vec<u64>,
     dropped: BTreeMap<Id, (Change, Part)>,
+    dropped_buckets: BTreeMap<(u32, u64), u32>,
     /// Checkpoints started since the manifest was built.
     checkpoints: u64,
 }
 
 impl Manifest {
-    /// An empty manifest of at most `parts_max` parts.
+    /// An empty manifest of at most `parts_max` parts and buckets together.
     pub fn new(parts_max: usize) -> Manifest {
         Manifest {
             levels: BTreeMap::new(),
             len: 0,
             parts_max,
+            buckets: Vec::new(),
+            next_tree: BUCKET_TREES,
             pending: BTreeMap::new(),
+            pending_buckets: BTreeMap::new(),
             blocks: Vec::new(),
             root: Reference::default(),
             live_bytes: 0,
@@ -189,16 +238,97 @@ impl Manifest {
             written: 0,
             log_max: 0,
             writing: BTreeMap::new(),
+            writing_buckets: BTreeMap::new(),
             rewriting: false,
             cursor: None,
+            bucket_cursor: 0,
             retired: Vec::new(),
             dropped: BTreeMap::new(),
+            dropped_buckets: BTreeMap::new(),
             checkpoints: 0,
         }
     }
 
+    /// The parts.
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// Whether the manifest holds as many parts and buckets as it may.
+    fn full(&self) -> bool {
+        self.len + self.buckets.len() == self.parts_max
+    }
+
+    /// The tree of `bucket` of `table`, if the bucket exists.
+    pub fn bucket(&self, table: u32, bucket: u64) -> Option<u32> {
+        let at = (self.buckets).binary_search_by_key(&(table, bucket), |b| (b.table, b.bucket));
+        at.ok().map(|i| self.buckets[i].tree)
+    }
+
+    /// Creates `bucket` of `table`, which must not exist, and returns its
+    /// tree, the next id from [`BUCKET_TREES`] on; or returns [`Full`] and
+    /// changes nothing when the manifest holds as many entries as it may.
+    pub fn add_bucket(&mut self, table: u32, bucket: u64) -> Result<u32, Full> {
+        self.unchanging();
+        if self.full() || self.next_tree == u32::MAX {
+            return Err(Full);
+        }
+        let tree = self.next_tree;
+        if let Err(problem) = self.try_insert_bucket(Bucket {
+            table,
+            bucket,
+            tree,
+        }) {
+            panic!("{problem}");
+        }
+        assert!(self.pending_buckets.insert((table, bucket), tree).is_none());
+        self.pending_bytes += BUCKET_ENTRY;
+        Ok(tree)
+    }
+
+    /// Inserts `b` in its place; an `Err` for one that exists, an invalid
+    /// one, or one more than the manifest may hold.
+    fn try_insert_bucket(&mut self, b: Bucket) -> Result<(), String> {
+        b.valid()?;
+        let found =
+            (self.buckets).binary_search_by_key(&(b.table, b.bucket), |x| (x.table, x.bucket));
+        let Err(at) = found else {
+            return Err(format!("bucket {} of table {} twice", b.bucket, b.table));
+        };
+        if self.full() {
+            return Err(format!("at most {} parts and buckets", self.parts_max));
+        }
+        // shortcut: an insertion moves the buckets after it, 16 bytes each,
+        // 160 KiB at 10,000 buckets, once per bucket created; use a B-tree
+        // if tables get hundreds of thousands of buckets.
+        self.buckets.insert(at, b);
+        self.live_bytes += BUCKET_ENTRY;
+        // Ids increase with creation. A removal (T7.2.5) must keep the next
+        // one a function of the live buckets, as a load computes it.
+        self.next_tree = self.next_tree.max(b.tree + 1);
+        Ok(())
+    }
+
+    /// The buckets of `table` within `range`, in order, and how many
+    /// buckets the lookup compared: two binary searches, at most
+    /// `2 * (ceil(log2(n + 1)) + 1)` for n buckets, whatever the range holds.
+    pub fn buckets(&self, table: u32, range: RangeInclusive<u64>) -> (&[Bucket], u32) {
+        let mut probes = 0;
+        let mut until = |key: (u32, u64), inclusive: bool| {
+            self.buckets.partition_point(|b| {
+                probes += 1;
+                (b.table, b.bucket) < key || (inclusive && (b.table, b.bucket) == key)
+            })
+        };
+        let start = until((table, *range.start()), false);
+        let end = until((table, *range.end()), true).max(start);
+        (&self.buckets[start..end], probes)
+    }
+
+    /// Bytes the buckets take in memory: 16 each, and the array's spare
+    /// room, at most as much again.
+    pub fn buckets_memory(&self) -> usize {
+        self.buckets.capacity() * size_of::<Bucket>()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -253,7 +383,7 @@ impl Manifest {
     /// level 0, or returns [`Full`] and changes nothing.
     pub fn add(&mut self, part: Part) -> Result<(), Full> {
         self.unchanging();
-        if self.len == self.parts_max {
+        if self.full() {
             return Err(Full);
         }
         let id = part.id();
@@ -265,7 +395,7 @@ impl Manifest {
                 self.pending.insert(id, (Change::Insert, part));
                 self.pending_bytes += size;
             }
-            Some((Change::Insert, _)) => unreachable!("a part is added once"),
+            Some((Change::Insert | Change::Bucket, _)) => unreachable!("a part is added once"),
         }
         Ok(())
     }
@@ -292,7 +422,7 @@ impl Manifest {
                 self.pending.insert(part.id(), (Change::Remove, old));
                 self.pending_bytes += size;
             }
-            Some((Change::Remove, _)) => unreachable!("a part is removed once"),
+            Some((Change::Remove | Change::Bucket, _)) => unreachable!("a part is removed once"),
         }
     }
 
@@ -333,8 +463,8 @@ impl Manifest {
         if level.contains_key(&part.slot()) {
             return Err("a part is added once".to_string());
         }
-        if self.len == self.parts_max {
-            return Err(format!("at most {} parts", self.parts_max));
+        if self.len + self.buckets.len() == self.parts_max {
+            return Err(format!("at most {} parts and buckets", self.parts_max));
         }
         self.live_bytes += part.encoded_size();
         level.insert(part.slot(), part);
@@ -431,11 +561,15 @@ impl Manifest {
             !self.encoding
                 && self.written == self.encoded
                 && self.retired.is_empty()
-                && self.dropped.is_empty(),
+                && self.dropped.is_empty()
+                && self.dropped_buckets.is_empty(),
             "the last checkpoint is finished"
         );
-        let changes = blocks_max(self.pending.len(), self.pending_bytes);
-        let live = blocks_max(self.len, self.live_bytes);
+        let changes = blocks_max(
+            self.pending.len() + self.pending_buckets.len(),
+            self.pending_bytes,
+        );
+        let live = blocks_max(self.len + self.buckets.len(), self.live_bytes);
         let rewrite = self.blocks.len() + changes > 2 * live;
         let count = if rewrite { live } else { changes };
         assert!(
@@ -451,13 +585,19 @@ impl Manifest {
         self.log_max = 2 * live;
         self.rewriting = rewrite;
         self.cursor = None;
+        self.bucket_cursor = 0;
         if rewrite {
             std::mem::swap(&mut self.blocks, &mut self.retired);
             self.root = Reference::default();
             std::mem::swap(&mut self.pending, &mut self.dropped);
+            std::mem::swap(&mut self.pending_buckets, &mut self.dropped_buckets);
         } else {
-            assert!(self.writing.is_empty(), "the last changes are encoded");
+            assert!(
+                self.writing.is_empty() && self.writing_buckets.is_empty(),
+                "the last changes are encoded"
+            );
             std::mem::swap(&mut self.writing, &mut self.pending);
+            std::mem::swap(&mut self.writing_buckets, &mut self.pending_buckets);
         }
         self.pending_bytes = 0;
         self.checkpoints += 1;
@@ -472,7 +612,9 @@ impl Manifest {
         for _ in 0..TIDY {
             if let Some(address) = self.retired.pop() {
                 set.release(address);
-            } else if self.dropped.pop_first().is_none() {
+            } else if self.dropped.pop_first().is_none()
+                && self.dropped_buckets.pop_first().is_none()
+            {
                 return false;
             }
         }
@@ -510,9 +652,10 @@ impl Manifest {
         assert!(self.encoding && content.len() == CONTENT_SIZE);
         assert_eq!(self.encoded, self.written, "the last block is written");
         let more = if self.rewriting {
-            self.live_after(self.cursor.as_ref()).next().is_some()
+            self.bucket_cursor < self.buckets.len()
+                || self.live_after(self.cursor.as_ref()).next().is_some()
         } else {
-            !self.writing.is_empty()
+            !self.writing_buckets.is_empty() || !self.writing.is_empty()
         };
         if !more {
             self.encoding = false;
@@ -525,6 +668,13 @@ impl Manifest {
         let entries = &mut content[ENTRIES..];
         let (mut used, mut count) = (0, 0u32);
         if self.rewriting {
+            while let Some(&b) = self.buckets.get(self.bucket_cursor)
+                && used + BUCKET_ENTRY <= SPACE
+            {
+                used = put_bucket(entries, used, b);
+                count += 1;
+                self.bucket_cursor += 1;
+            }
             let mut last = None;
             for part in self.live_after(self.cursor.as_ref()) {
                 if used + part.encoded_size() > SPACE {
@@ -534,8 +684,26 @@ impl Manifest {
                 count += 1;
                 last = Some(part);
             }
-            self.cursor = last.map(|p| ((p.tree, p.level), p.slot()));
+            if let Some(p) = last {
+                self.cursor = Some(((p.tree, p.level), p.slot()));
+            }
         } else {
+            while let Some(entry) = self.writing_buckets.first_entry()
+                && used + BUCKET_ENTRY <= SPACE
+            {
+                let (&(table, bucket), &tree) = (entry.key(), entry.get());
+                used = put_bucket(
+                    entries,
+                    used,
+                    Bucket {
+                        table,
+                        bucket,
+                        tree,
+                    },
+                );
+                count += 1;
+                entry.remove();
+            }
             while let Some(entry) = self.writing.first_entry() {
                 let (change, part) = entry.get();
                 if used + part.encoded_size() > SPACE {
@@ -612,6 +780,30 @@ fn put(entries: &mut [u8], at: usize, change: Change, part: &Part) -> usize {
     end
 }
 
+/// Writes the entry of bucket `b` at `at` of `entries`, and returns its end.
+fn put_bucket(entries: &mut [u8], at: usize, b: Bucket) -> usize {
+    let e = &mut entries[at..at + BUCKET_ENTRY];
+    e[0] = Change::Bucket as u8;
+    e[1..5].copy_from_slice(&b.table.to_le_bytes());
+    e[5..13].copy_from_slice(&b.bucket.to_le_bytes());
+    e[13..].copy_from_slice(&b.tree.to_le_bytes());
+    at + BUCKET_ENTRY
+}
+
+/// Decodes the bucket entry at `at` of `entries`, and returns it with its end.
+fn bucket_entry(entries: &[u8], at: usize) -> Result<(Bucket, usize), String> {
+    let e = (entries.get(at..at + BUCKET_ENTRY))
+        .ok_or_else(|| format!("the entry at byte {at} runs past the block"))?;
+    let u32_at = |i: usize| u32::from_le_bytes(e[i..i + 4].try_into().expect("4 bytes"));
+    let b = Bucket {
+        table: u32_at(1),
+        bucket: u64_at(e, 5),
+        tree: u32_at(13),
+    };
+    b.valid()?;
+    Ok((b, at + BUCKET_ENTRY))
+}
+
 fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
 }
@@ -669,6 +861,8 @@ pub struct Loader {
     blocks: Vec<u64>,
     /// Every part the blocks read name, live or removed by its newest entry.
     seen: BTreeMap<Id, Option<Part>>,
+    /// Every bucket they name, and its tree.
+    buckets: BTreeMap<(u32, u64), u32>,
 }
 
 impl Loader {
@@ -679,6 +873,7 @@ impl Loader {
             root,
             blocks: Vec::new(),
             seen: BTreeMap::new(),
+            buckets: BTreeMap::new(),
         }
     }
 
@@ -707,6 +902,16 @@ impl Loader {
         let entries = &content[ENTRIES..];
         let mut at = 0;
         for _ in 0..count {
+            if entries.get(at) == Some(&(Change::Bucket as u8)) {
+                let (b, end) = bucket_entry(entries, at)?;
+                at = end;
+                let tree = *self.buckets.entry((b.table, b.bucket)).or_insert(b.tree);
+                if tree != b.tree {
+                    let (n, table) = (b.bucket, b.table);
+                    return Err(format!("bucket {n} of table {table} in two trees"));
+                }
+                continue;
+            }
             let (change, part, end) = entry(entries, at)?;
             at = end;
             // The newest entry of a part decides; the blocks come newest first.
@@ -737,6 +942,17 @@ impl Loader {
     pub fn try_finish(self, parts_max: usize) -> Result<Manifest, String> {
         assert!(self.next().is_none(), "the whole log is read");
         let mut manifest = Manifest::new(parts_max);
+        let mut trees = BTreeSet::new();
+        for ((table, bucket), tree) in self.buckets {
+            if !trees.insert(tree) {
+                return Err(format!("tree {tree} holds two buckets"));
+            }
+            manifest.try_insert_bucket(Bucket {
+                table,
+                bucket,
+                tree,
+            })?;
+        }
         for part in self.seen.into_values().flatten() {
             manifest.try_insert(part)?;
         }
@@ -1108,6 +1324,200 @@ mod tests {
         println!(
             "{changes} changes, {ENTRIES_MIN} entries per block at least; log at most \
              {most:.2} of its bound and {longest} blocks, compacted {rewrites} times"
+        );
+    }
+
+    /// Loads the manifest whose log ends at `root` from `blocks`.
+    fn load(blocks: &BTreeMap<u64, Vec<u8>>, root: Reference, parts_max: usize) -> Manifest {
+        let mut loader = Loader::new(root);
+        while let Some(reference) = loader.next() {
+            loader.decode(&blocks[&reference.address]);
+        }
+        loader.finish(parts_max)
+    }
+
+    fn all_buckets(manifest: &Manifest) -> Vec<Bucket> {
+        manifest.buckets.clone()
+    }
+
+    /// Buckets created between checkpoints, among parts that come and go,
+    /// read back from the log after every checkpoint, appended or
+    /// rewritten, with their trees; the next bucket of a loaded manifest
+    /// gets the tree it would have got.
+    #[test]
+    fn buckets_survive_the_log_and_its_rewrites() {
+        let rounds = if cfg!(miri) { 6 } else { 60 };
+        let mut churn = Churn {
+            random: SplitMix64(0xb0c),
+            live: Vec::new(),
+            header: 0,
+            high: 50,
+        };
+        let (mut manifest, mut set) = (Manifest::new(1_000), free_set());
+        let mut blocks = BTreeMap::new();
+        let (mut created, mut rewrites, mut previous) = (0, 0, 0);
+        for round in 0..rounds {
+            for _ in 0..churn.random.next_u64() % 20 {
+                apply(&mut manifest, &churn.next());
+                if churn.random.next_u64().is_multiple_of(3) {
+                    let (table, bucket) = (round % 3, churn.random.next_u64() % 1_000);
+                    if manifest.bucket(table, bucket).is_none() {
+                        let tree = manifest.add_bucket(table, bucket).unwrap();
+                        assert_eq!(tree, BUCKET_TREES + created);
+                        created += 1;
+                    }
+                }
+            }
+            blocks.extend(checkpoint(&mut manifest, &mut set));
+            rewrites += usize::from(manifest.blocks().len() < previous);
+            previous = manifest.blocks().len();
+            let mut loaded = load(&blocks, manifest.root(), 1_000);
+            assert!(loaded.parts().eq(manifest.parts()), "round {round}");
+            assert_eq!(
+                all_buckets(&loaded),
+                all_buckets(&manifest),
+                "round {round}"
+            );
+            for table in 0..3 {
+                let range = 0..=u64::MAX;
+                assert_eq!(
+                    loaded.buckets(table, range.clone()).0,
+                    manifest.buckets(table, range).0
+                );
+            }
+            let next = (
+                manifest.add_bucket(9, round.into()),
+                loaded.add_bucket(9, round.into()),
+            );
+            assert_eq!(next.0, next.1);
+            created += 1;
+        }
+        assert!(
+            created > 10 && rewrites > 0,
+            "{created} buckets, {rewrites} rewrites"
+        );
+    }
+
+    /// Gate 5 of T6.1.5: 10,000 buckets of one table, created in random
+    /// order, each with a part in its tree. Memory: the buckets take 16
+    /// bytes each, at most twice that with the array's spare room. Lookups:
+    /// a bucket's tree, and the buckets of any range, compare at most
+    /// `2 * (ceil(log2(n + 1)) + 1)` buckets, 30 here, whatever the range holds,
+    /// and a key lookup in a bucket's tree inspects that tree's parts alone.
+    /// The log holds them in at most `2 * ceil(entries / 117)` blocks and
+    /// reads back whole. Under Miri 100 buckets.
+    #[test]
+    fn the_manifest_handles_10_000_buckets_of_one_table() {
+        let count: u64 = if cfg!(miri) { 100 } else { 10_000 };
+        let mut random = SplitMix64(0xb0c7);
+        let mut order: Vec<u64> = (0..count).map(|b| b * 3).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, (random.next_u64() % (i as u64 + 1)) as usize);
+        }
+        let mut manifest = Manifest::new(3 * count as usize);
+        // Another table's buckets, before and after it.
+        for (table, bucket) in [(0, 5), (2, 0)] {
+            manifest.add_bucket(table, bucket).unwrap();
+        }
+        let mut trees = BTreeMap::new();
+        for (header, &bucket) in (1..).zip(&order) {
+            let tree = manifest.add_bucket(1, bucket).unwrap();
+            manifest.add(part(tree, 1, 0, 100, header)).unwrap();
+            trees.insert(bucket, tree);
+        }
+        let n = count as usize + 2;
+        assert_eq!(size_of::<Bucket>(), 16);
+        let memory = manifest.buckets_memory();
+        assert!(memory <= 2 * 16 * n, "{memory} bytes for {n} buckets");
+        let bound = 2 * ((n + 1).next_power_of_two().trailing_zeros() + 1);
+        let mut most = 0;
+        for _ in 0..if cfg!(miri) { 100 } else { 10_000 } {
+            let bucket = random.next_u64() % (3 * count + 3);
+            assert_eq!(manifest.bucket(1, bucket), trees.get(&bucket).copied());
+            let [a, b] = [0, 1].map(|_| random.next_u64() % (3 * count + 3));
+            let range = a.min(b)..=a.max(b);
+            let (found, probes) = manifest.buckets(1, range.clone());
+            let want: Vec<(u64, u32)> = trees.range(range).map(|(&b, &t)| (b, t)).collect();
+            let got: Vec<(u64, u32)> = found.iter().map(|b| (b.bucket, b.tree)).collect();
+            assert_eq!(got, want);
+            assert!(probes <= bound, "{probes} buckets compared, bound {bound}");
+            most = most.max(probes);
+            if let Some(&tree) = trees.get(&bucket) {
+                let mut found = 0;
+                let inspected = manifest.for_key(tree, &50u64.to_be_bytes(), |_| found += 1);
+                assert_eq!((inspected, found), (1, 1));
+            }
+        }
+        let (mut set, mut blocks) = (free_set(), BTreeMap::new());
+        blocks.extend(checkpoint(&mut manifest, &mut set));
+        let entries = 2 * count as usize + 2;
+        assert!(manifest.blocks().len() <= 2 * entries.div_ceil(ENTRIES_MIN));
+        let loaded = load(&blocks, manifest.root(), 3 * count as usize);
+        assert_eq!(all_buckets(&loaded), all_buckets(&manifest));
+        assert!(loaded.parts().eq(manifest.parts()));
+        println!(
+            "{n} buckets in {memory} bytes, at most {most} compared per range lookup \
+             (bound {bound}), the log {} blocks",
+            manifest.blocks().len()
+        );
+    }
+
+    /// A bucket counts towards the manifest's limit as a part does.
+    #[test]
+    fn a_full_manifest_refuses_a_bucket() {
+        let mut manifest = Manifest::new(2);
+        manifest.add(part(0, 0, 1, 2, 1)).unwrap();
+        assert_eq!(manifest.add_bucket(0, 1), Ok(BUCKET_TREES));
+        assert_eq!(manifest.add_bucket(0, 2), Err(Full));
+        assert_eq!(manifest.add(part(0, 0, 1, 2, 2)), Err(Full));
+        assert_eq!(manifest.bucket(0, 2), None);
+    }
+
+    /// A bucket entry that is not one, two trees for one bucket, or one
+    /// tree for two, is an `Err` from the loader.
+    #[test]
+    fn a_malformed_bucket_entry_is_an_error() {
+        let (mut manifest, mut set) = (Manifest::new(8), free_set());
+        manifest.add_bucket(1, 7).unwrap();
+        manifest.add_bucket(1, 8).unwrap();
+        let blocks = checkpoint(&mut manifest, &mut set);
+        let [(address, content)] = &blocks[..] else {
+            panic!("one block")
+        };
+        let root = Reference {
+            address: *address,
+            checksum: 0,
+        };
+        let decode = |change: &dyn Fn(&mut Vec<u8>)| {
+            let mut bad = content.clone();
+            change(&mut bad);
+            let mut loader = Loader::new(root);
+            loader.try_decode(&bad)?;
+            loader.try_finish(8).map(|_| ())
+        };
+        assert_eq!(decode(&|_| {}), Ok(()));
+        // The first entry's tree, then the second's.
+        let tree = |i: usize| ENTRIES + i * BUCKET_ENTRY + 13;
+        let below = |b: &mut Vec<u8>| b[tree(0)..tree(0) + 4].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(
+            decode(&below),
+            Err("bucket 7 of table 1 in tree 5".to_string())
+        );
+        let same = |b: &mut Vec<u8>| {
+            let first = b[tree(0)..tree(0) + 4].to_vec();
+            b[tree(1)..tree(1) + 4].copy_from_slice(&first);
+        };
+        assert_eq!(
+            decode(&same),
+            Err(format!("tree {BUCKET_TREES} holds two buckets"))
+        );
+        let twice = |b: &mut Vec<u8>| {
+            b[ENTRIES + BUCKET_ENTRY + 5] = 7;
+            b[tree(1)] += 1;
+        };
+        assert_eq!(
+            decode(&twice),
+            Err("bucket 7 of table 1 in two trees".to_string())
         );
     }
 }

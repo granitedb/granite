@@ -967,6 +967,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if checkpoint > 0 {
             // It cannot tell a checkpoint it took from one it adopted and had
             // not finished fetching: either way it loads it as a sync does.
+            // shortcut: every restart reads every block of the state before
+            // it executes again; once the forest makes the state large
+            // (T2.3.1), record in the superblock that the blocks are held.
             self.sync = Some(Sync::Fetching);
             self.fetch(io, roots.manifest);
         }

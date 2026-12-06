@@ -728,7 +728,6 @@ mod tests {
     use granite_io::event_loop::{Class, Tasks};
     use granite_io::memory::{Hub, Memory};
     use granite_io::message_pool::MessagePool;
-
     use zerocopy::{FromZeros, IntoBytes};
 
     const CLUSTER: u128 = 7;

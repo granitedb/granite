@@ -2206,9 +2206,14 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             .count();
         self.log_headers.truncate(kept);
         if window(self.log_op()).any(|op| self.log_header(op).is_none()) {
-            // The cut left a gap among the log's last headers: the rest go
-            // too, as the selected log names those ops.
+            // The cut left a gap among the log's last headers: the selected
+            // log's headers past its prepares take their place. That log
+            // holds every committed op and its last headers whole, so a log
+            // reported or persisted with them loses no committed op.
+            let op = self.op;
             self.log_headers.clear();
+            self.log_headers
+                .extend(self.target.iter().filter(|h| h.op.get() > op));
         }
         // This log is now a prefix of the selected one, which holds every
         // committed op: execute those it holds.
@@ -4216,6 +4221,73 @@ mod tests {
         r.join(&mut io, 2);
         drain(&mut io, &mut r);
         assert_eq!((r.view(), r.log_head()), (2, 1));
+    }
+
+    /// Seed 291's shape: a new primary that holds headers past a gap in its
+    /// log, from a start_view of an earlier view, cuts the last of them that
+    /// the selected log (of a later log_view, the same head) names
+    /// otherwise. Blocked on repair, it moves on to a later view: the log it
+    /// persists and reports there still reaches the selected log's head.
+    #[test]
+    fn a_new_primary_that_cuts_its_headers_keeps_the_selected_logs() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(16));
+        let mut io = Memory::new(&hub, Peer(1), zones(), 64, 1);
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 1,
+            peers: (0..3).map(Peer).collect(),
+        };
+        let mut r = Replica::new(&mut io, config, Noop, &pool);
+        drain(&mut io, &mut r);
+        let p1 = prepare(1, checksum(&CLUSTER.to_le_bytes()), b"a");
+        let c1 = Header::decode(&p1).unwrap().checksum.get();
+        r.receive(&mut io, &p1);
+        r.receive(&mut io, &prepare(2, c1, b"b"));
+        drain(&mut io, &mut r);
+        r.receive(&mut io, &sent(0, Command::Commit, 0, 0, 2, &[]));
+        drain(&mut io, &mut r);
+        assert_eq!((r.op(), r.commit_min()), (2, 2));
+        // Headers 70 to 133 past a gap; the selected log names 130 on
+        // otherwise.
+        let chain = |from: u64, parent: u128, body: &[u8]| {
+            let mut headers: Vec<Header> = Vec::new();
+            for op in from..=133 {
+                let parent = headers.last().map_or(parent, |h| h.checksum.get());
+                headers.push(*Header::decode(&prepare(op, parent, body)).unwrap());
+            }
+            headers
+        };
+        let own = chain(70, 7, b"a");
+        let mut selected = own[..60].to_vec();
+        selected.extend(chain(130, own[59].checksum.get(), b"x"));
+        r.log_headers.extend(own.iter().copied());
+        assert_eq!(r.log_head(), 133);
+        r.join(&mut io, 4);
+        drain(&mut io, &mut r);
+        let mut body = [1u64, 133, 0].map(u64::to_le_bytes).concat();
+        for header in &selected {
+            body.extend_from_slice(header.as_bytes());
+        }
+        r.receive(&mut io, &sent(0, Command::DoViewChange, 4, 133, 0, &body));
+        drain(&mut io, &mut r);
+        assert_eq!(
+            (r.status(), r.log_view(), r.op()),
+            (Status::ViewChange, 0, 2)
+        );
+        assert_eq!(r.log_head(), 133, "blocked on repair, the window held");
+        // The next view whose primary it is: its own do_view_change there,
+        // and the headers persisted with it, reach op 133 of the selected log.
+        r.join(&mut io, 7);
+        drain(&mut io, &mut r);
+        let dvc = &r.dvcs[1];
+        assert!(dvc.present);
+        assert_eq!((dvc.log_view, dvc.op), (0, 133));
+        assert_eq!(dvc.headers.last(), selected.last());
+        let vsr = &r.superblock.record().unwrap().vsr;
+        assert_eq!((vsr.view, vsr.log_view), (7, 0));
+        let last = Header::decode(vsr.headers.last().unwrap()).unwrap();
+        assert_eq!(Some(last), selected.last());
     }
 
     /// A request for an op outside the WAL window is answered "not

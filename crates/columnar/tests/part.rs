@@ -623,7 +623,7 @@ fn unknown_column_kinds_are_refused() {
     for (byte, size, rule) in [
         (3u8, 4u32, "a column of a known kind"),
         (0x83, 4, "a column of a known kind"),
-        (0, 65_536, "a column's width"),
+        (0, WIDTH_MAX as u32, "a column's width"),
     ] {
         let mut h = header.clone();
         h[at] = byte;

@@ -878,7 +878,7 @@ fn corrupt_variable_length_and_nullable_chunks_are_refused() {
     assert_eq!(v.contents(2), ascend);
 
     // A last offset past the chunk's end, up to the largest `u32`.
-    for last in [5, 1 << 20, u32::MAX] {
+    for last in [5, 1 << 19, u32::MAX] {
         let chunk = offsets_chunk(&[2, last], b"abcd");
         assert_eq!(Values::parse(&chunk, 2, bytes(10)).err(), Some(inside));
     }

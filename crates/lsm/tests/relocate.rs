@@ -28,7 +28,9 @@ use granite_storage::growth::GridSize;
 type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 type Found = Vec<(Vec<u8>, Vec<u8>)>;
 
-const CAPACITY: u32 = 1_000_000;
+/// Bytes of a memtable; under Miri, which zeroes each arena byte by byte,
+/// room for the 20 short rows a part has there.
+const CAPACITY: u32 = if cfg!(miri) { 60_000 } else { 1_000_000 };
 /// Blocks taken before a part is written, so that its addresses are at
 /// least this: above any row count of a data block, and, with every value
 /// byte at least 0x20 and every key's first byte at least 0x80, no eight
@@ -277,14 +279,18 @@ fn copied_and_clipped_parts_read_as_their_model() {
         written.add(part.clone()).unwrap();
         let mut copied = Manifest::new(1);
         copied.add(copy.clone()).unwrap();
-        if case % 10 == 0 {
+        // Under Miri, where each 128 KiB block scanned costs seconds, the
+        // address check runs natively only.
+        if case % 10 == 0 && !cfg!(miri) {
             check_no_address_outside_the_header(&mut disk, &part, case);
             check_no_address_outside_the_header(&mut disk, &copy, case);
         }
         blocks += data(&mut disk, &part).len() as u64 + 1;
 
-        // One to three disjoint visible ranges, from sorted random keys.
-        let mut bounds: Vec<Vec<u8>> = (0..2 + 2 * (random.next_u64() % 3))
+        // One to three disjoint visible ranges, from sorted random keys; one
+        // under Miri, where each copy seals and verifies two more blocks.
+        let ranges = if cfg!(miri) { 1 } else { 3 };
+        let mut bounds: Vec<Vec<u8>> = (0..2 + 2 * (random.next_u64() % ranges))
             .map(|_| match random.next_u64() % 3 {
                 0 => point(&mut random, &model),
                 _ => (random.next_u64() | 1 << 63).to_be_bytes().to_vec(),

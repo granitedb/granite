@@ -33,7 +33,7 @@ use granite_storage::grid::Reference;
 use granite_storage::superblock;
 use zerocopy::IntoBytes;
 
-use super::{CHECKSUM, Dropped, HEADER, Replica, SLOTS, SYNC_BODY, Status, Sync, Target};
+use super::{CHECKSUM, HEADER, Replica, SLOTS, SYNC_BODY, Status, Sync, Target};
 use crate::state_machine::StateMachine;
 
 /// Bytes of a reference in a sync_checkpoint body.
@@ -100,8 +100,7 @@ impl<S: StateMachine> Replica<'_, S> {
     pub(super) fn on_sync_checkpoint<I: Io>(&mut self, io: &mut I, header: &Header, body: &[u8]) {
         let from = header.replica;
         let Some(target) = target(header, body) else {
-            self.dropped[Dropped::Invalid as usize] += 1;
-            return;
+            return; // Not an answer this replica takes.
         };
         let quorum = self.quorum();
         let me = self.config.replica;

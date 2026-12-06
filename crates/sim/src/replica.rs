@@ -689,6 +689,8 @@ pub struct Outcome {
     pub syncs: u64,
     pub adopted: u64,
     pub sync_crashes: u64,
+    /// sync_checkpoint messages the replicas received.
+    pub sync_answers: u64,
     /// Checkpoints each replica took or synced to, compared with the
     /// others' at the same op (storage convergence); and the highest
     /// checkpoint op of each replica at the end.
@@ -1667,7 +1669,8 @@ fn grid_checkpoint(
     for (i, replica) in replicas.iter().enumerate() {
         let Some(replica) = replica else { continue };
         let blocks = replica.state_machine().blocks.len();
-        if blocks > 0 && !seen[i].contains_key(&blocks) {
+        // A syncing replica's state names blocks it is still fetching.
+        if blocks > 0 && !seen[i].contains_key(&blocks) && !replica.syncing() {
             let grid = nodes[i].disk.zone_hash(Zone::Grid);
             seen[i].insert(blocks, (grid, replica.scrub_position()));
             if let Some(at) = seen
@@ -1922,6 +1925,7 @@ fn take(i: usize, replica: &Replica<'_, Recorder>, outcome: &mut Outcome) {
     let (syncs, adopted) = replica.syncs();
     outcome.syncs += syncs;
     outcome.adopted += adopted;
+    outcome.sync_answers += replica.received(Command::SyncCheckpoint);
     outcome.checkpoint_ops[i] = replica.checkpoint_op();
     let head = replica.prepare_header(replica.op());
     outcome.heads[i] = head.map_or(0, |h| h.checksum.get());

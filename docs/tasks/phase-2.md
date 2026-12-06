@@ -392,6 +392,8 @@ Design reference for the whole phase: `docs/02-replication.md`. "Invariant N" be
 - [ ] Results returned to clients are identical regardless of which replica was primary (checker).
 - [ ] A 3-replica cluster on real machines runs the phase 1 end-to-end test and the data files of the three replicas hash identically at a quiesced checkpoint.
 - [ ] No state-machine code reads anything but (state, op, timestamp, operation, body) (lint from T0.1.2).
+- [ ] Model test, replicated: point reads and scans over a segmented table equal the reference model, for rows in any bucket and scans spanning buckets (from T6.1.5).
+- [ ] Bucket boundaries of segmented tables depend only on the column value and the schema, so replicas agree (convergence checker, seed gate 10,000) (from T6.1.5).
 
 ## T2.3.2 Linearizability checker against the reference model
 

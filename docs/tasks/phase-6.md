@@ -103,14 +103,14 @@ Design references: `docs/05-query-and-protocol.md` section 4 and `docs/01-storag
 - Bucket creation driven by commit timestamps.
 - Limits on the number of open buckets.
 
-**Not in this card.** Dropping and archiving segments (T7.2.5, T7.2.6).
+**Not in this card.** Dropping and archiving segments (T7.2.5, T7.2.6). The replicated model test and the convergence checker over segmented tables, which need the replicated shard (T2.3.1).
 
 **Depends on.** T1.2.2, T1.2.5.
 
 **Gates.**
-- [ ] Model test, replicated: point reads and scans over a segmented table equal the reference model, for rows in any bucket and scans spanning buckets.
+- [ ] Model test: point reads and scans over a segmented table equal the reference model, for rows in any bucket and scans spanning buckets.
 - [ ] A scan with a time range opens only the trees of buckets that intersect it (counter), and this still holds after every tree has been fully compacted.
-- [ ] Bucket boundaries depend only on the column value and the schema, so replicas agree (convergence checker, seed gate 10,000).
+- [ ] Bucket boundaries depend only on the column value and the schema: two instances fed the same ops write the same bytes (test).
 - [ ] A uniqueness check on a segmented table finds a duplicate key in another bucket, or the schema requires the time column in the primary key and the validator enforces it (one of the two, documented and tested).
 - [ ] The manifest handles 10,000 buckets for one table within stated memory and lookup bounds (test).
 - [ ] A late row for an old bucket is accepted into that bucket (test).

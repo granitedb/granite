@@ -27,8 +27,15 @@
 //!
 //! The codec of a column chunk is the one whose encoding is shortest, the
 //! lower id on a tie: a pure function of the values.
+//!
+//! Nullable and variable-length columns ([`Type`]) are made of such column
+//! chunks: a nullable column is a validity chunk, each row's flag (1 byte, 1
+//! present, 0 null), before the chunk of its values, where a null's value
+//! is zero; a String or Bytes column is a chunk of each value's end offset
+//! in its contents (`u32`), then the contents, the values one after
+//! another. [`Values`] reads one value of any of them at a row.
 
-use crate::part::Error;
+use crate::part::{Error, Refused};
 use std::cell::Cell;
 
 /// A codec's id, as stored.
@@ -361,6 +368,276 @@ impl<'a> Column<'a> {
             self.get(i, value)?;
         }
         Ok(())
+    }
+}
+
+/// What a column holds (document 03 section 2): values of a fixed width,
+/// or String or Bytes values of at most a maximum length; any of them may
+/// be Nullable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Type {
+    pub kind: Kind,
+    pub nullable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Each value its storage representation of this many bytes, at least 1
+    /// (document 03 section 2.2).
+    Fixed(u16),
+    /// Bytes(max): at most `max` bytes.
+    Bytes(u32),
+    /// String(max): UTF-8 of at most `max` bytes.
+    String(u32),
+}
+
+impl Type {
+    /// A column of values of `width` bytes, never null.
+    pub const fn fixed(width: u16) -> Type {
+        Type {
+            kind: Kind::Fixed(width),
+            nullable: false,
+        }
+    }
+
+    /// Bytes of the column in a row (document 03 section 2.4): its value,
+    /// or a slot of two `u32` for a String or Bytes value, after a flag
+    /// byte if it is nullable.
+    pub fn width(self) -> usize {
+        usize::from(self.nullable)
+            + match self.kind {
+                Kind::Fixed(w) => usize::from(w),
+                Kind::Bytes(_) | Kind::String(_) => 8,
+            }
+    }
+
+    /// The most bytes a value takes in a row, its contents included.
+    pub fn bound(self) -> u64 {
+        self.width() as u64 + u64::from(self.max().unwrap_or(0))
+    }
+
+    /// The longest String or Bytes value, `None` for a fixed width.
+    pub fn max(self) -> Option<u32> {
+        match self.kind {
+            Kind::Fixed(_) => None,
+            Kind::Bytes(max) | Kind::String(max) => Some(max),
+        }
+    }
+
+    /// Codec ids in its column chunk: the validity's, then the values' or
+    /// the offsets'.
+    pub fn ids(self) -> usize {
+        1 + usize::from(self.nullable)
+    }
+
+    /// The fewest bytes of its column chunk for one row or more: an id and
+    /// one value (plain, a reference or an entry), or 4 bytes of offset,
+    /// after an id and a flag if it is nullable.
+    pub fn least(self) -> usize {
+        2 * usize::from(self.nullable) + 1 + self.value_width()
+    }
+
+    /// Bytes of a value in its values chunk: its own, or an offset.
+    fn value_width(self) -> usize {
+        match self.kind {
+            Kind::Fixed(w) => usize::from(w),
+            Kind::Bytes(_) | Kind::String(_) => 4,
+        }
+    }
+}
+
+/// Appends the column chunk of `values` of type `ty`, one per row: `None`
+/// for a null, else the value, a fixed-width value's storage representation
+/// without a flag byte, or a String or Bytes value's contents. Each chunk in
+/// it takes the codec the rule picks, so the same values always give the
+/// same bytes. Refuses, before it appends anything, a String or Bytes value
+/// longer than its maximum and a String value that is not UTF-8.
+pub fn encode_values(ty: Type, values: &[Option<&[u8]>], out: &mut Vec<u8>) -> Result<(), Refused> {
+    if let Some(max) = ty.max() {
+        for v in values.iter().flatten() {
+            if v.len() as u64 > u64::from(max) {
+                return Err(Refused::TooLong);
+            }
+            if matches!(ty.kind, Kind::String(_)) && std::str::from_utf8(v).is_err() {
+                return Err(Refused::NotUtf8);
+            }
+        }
+    }
+    assert!(
+        ty.nullable || values.iter().all(Option::is_some),
+        "a null in a column that is not nullable"
+    );
+    if ty.nullable {
+        let flags: Vec<u8> = values.iter().map(|v| u8::from(v.is_some())).collect();
+        encode(&flags, 1, out);
+    }
+    match ty.kind {
+        Kind::Fixed(w) => {
+            let w = usize::from(w);
+            let mut data = Vec::with_capacity(values.len() * w);
+            for v in values {
+                match v {
+                    Some(v) => {
+                        assert_eq!(v.len(), w, "a value of the column's width");
+                        data.extend_from_slice(v);
+                    }
+                    // A null's value is zero, so equal values give equal bytes.
+                    None => data.resize(data.len() + w, 0),
+                }
+            }
+            encode(&data, w, out);
+        }
+        Kind::Bytes(_) | Kind::String(_) => {
+            let (mut ends, mut end) = (Vec::with_capacity(4 * values.len()), 0u32);
+            for v in values {
+                let len = u32::try_from(v.map_or(0, <[u8]>::len)).ok();
+                end = len
+                    .and_then(|len| end.checked_add(len))
+                    .expect("contents of less than 4 GiB");
+                ends.extend_from_slice(&end.to_le_bytes());
+            }
+            encode(&ends, 4, out);
+            values
+                .iter()
+                .flatten()
+                .for_each(|v| out.extend_from_slice(v));
+        }
+    }
+    Ok(())
+}
+
+/// A column chunk of any [`Type`], its parameters checked, ready to read
+/// the value at any row. It counts the bytes of the chunk it reads.
+pub struct Values<'a> {
+    ty: Type,
+    rows: usize,
+    /// The validity chunk of a nullable column.
+    flags: Option<Column<'a>>,
+    /// The values, or the end offset of each String or Bytes value.
+    column: Column<'a>,
+    /// The String or Bytes values' contents.
+    contents: &'a [u8],
+}
+
+/// The `u32` at row `i` of a chunk of offsets.
+fn offset(column: &Column, i: usize) -> Result<usize, Error> {
+    let mut b = [0; 4];
+    column.get(i, &mut b)?;
+    Ok(u32::from_le_bytes(b) as usize)
+}
+
+impl<'a> Values<'a> {
+    /// Reads the parameters of a column chunk of `rows` values of `ty` at
+    /// the start of `bytes`, and returns it and its length. The length of a
+    /// String or Bytes chunk takes its last offset, so that one is read too;
+    /// nothing else of the data is, nor any byte after the chunk.
+    pub fn parse(bytes: &'a [u8], rows: usize, ty: Type) -> Result<(Values<'a>, usize), Error> {
+        let mut at = 0;
+        let flags = if ty.nullable {
+            let (flags, len) = Column::parse(bytes, rows, 1)?;
+            at = len;
+            Some(flags)
+        } else {
+            None
+        };
+        let (column, len) = Column::parse(&bytes[at..], rows, ty.value_width())?;
+        at += len;
+        let mut contents = &bytes[at..at];
+        if ty.max().is_some() && rows > 0 {
+            let end = offset(&column, rows - 1)?;
+            contents = bytes[at..]
+                .get(..end)
+                .ok_or(Error::Corrupt("offsets inside the chunk's contents"))?;
+            at += end;
+        }
+        let values = Values {
+            ty,
+            rows,
+            flags,
+            column,
+            contents,
+        };
+        Ok((values, at))
+    }
+
+    /// Bytes of the chunk read so far: the parameters, the last offset of a
+    /// String or Bytes chunk, and what each read of a value took.
+    pub fn touched(&self) -> usize {
+        self.flags.as_ref().map_or(0, Column::touched) + self.column.touched()
+    }
+
+    /// Counts `n` bytes read before this column chunk to reach it.
+    pub(crate) fn count(&self, n: usize) {
+        self.column.count(n);
+    }
+
+    /// Whether the value at row `i` is present: a nullable column's flag,
+    /// which must be 0 or 1.
+    fn present(&self, i: usize) -> Result<bool, Error> {
+        let Some(flags) = &self.flags else {
+            return Ok(true);
+        };
+        let mut flag = [0];
+        flags.get(i, &mut flag)?;
+        match flag[0] {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::Corrupt("a validity flag is 0 or 1")),
+        }
+    }
+
+    /// The contents of the String or Bytes value at row `i`, `None` for a
+    /// null. It reads the value's flag, its offset and the one before it,
+    /// and its contents, never the values before it.
+    pub fn contents(&self, i: usize) -> Result<Option<&'a [u8]>, Error> {
+        let max = self.ty.max().expect("a String or Bytes column");
+        assert!(i < self.rows);
+        let present = self.present(i)?;
+        let start = if i == 0 {
+            0
+        } else {
+            offset(&self.column, i - 1)?
+        };
+        let end = offset(&self.column, i)?;
+        if start > end || end > self.contents.len() {
+            return Err(Error::Corrupt("offsets ascend inside the contents"));
+        }
+        let value = &self.contents[start..end];
+        if value.len() as u64 > u64::from(max) || (!present && !value.is_empty()) {
+            return Err(Error::Corrupt(
+                "a value within its maximum, empty for a null",
+            ));
+        }
+        self.column.count(value.len());
+        if matches!(self.ty.kind, Kind::String(_)) && std::str::from_utf8(value).is_err() {
+            return Err(Error::Corrupt("a String value is UTF-8"));
+        }
+        Ok(present.then_some(value))
+    }
+
+    /// Appends the value at row `i` to `out` and returns true, or returns
+    /// false for a null and appends nothing: a fixed-width value's storage
+    /// representation, without a flag byte, or a String or Bytes value's
+    /// contents.
+    pub fn get(&self, i: usize, out: &mut Vec<u8>) -> Result<bool, Error> {
+        assert!(i < self.rows);
+        let Kind::Fixed(w) = self.ty.kind else {
+            let value = self.contents(i)?;
+            out.extend_from_slice(value.unwrap_or_default());
+            return Ok(value.is_some());
+        };
+        let present = self.present(i)?;
+        let start = out.len();
+        out.resize(start + usize::from(w), 0);
+        self.column.get(i, &mut out[start..])?;
+        if !present {
+            let zero = out[start..].iter().all(|&b| b == 0);
+            out.truncate(start);
+            if !zero {
+                return Err(Error::Corrupt("a null's value is zero"));
+            }
+        }
+        Ok(present)
     }
 }
 

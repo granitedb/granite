@@ -2,19 +2,21 @@
 //! `Header::rows` never panic, and refuse what they cannot read with a typed
 //! `Error`.
 //!
-//! The first 8 input bytes seed a small random part: a layout, 1 to 8
-//! columns of 1 to 15 bytes or now and then up to 2,000, 1 to 300 rows
-//! with keys of up to 9, 65 or 528 bytes, and a level. The rest are edits of six
-//! bytes: a block (`u8`, modulo the part's blocks, 0 the header), an offset
-//! in it (`u32`, little-endian, modulo the content size) and a mask to xor
-//! there. The part is read as edited, and again after every ordinal index
-//! entry that names a chunk inside a data block gets that chunk's checksum,
-//! so that the checks behind the checksums are reached too.
+//! The first 8 input bytes seed a small random part (`part_common.rs`) and
+//! its level. The rest are edits of six bytes: a block (`u8`, modulo the
+//! part's blocks, 0 the header), an offset in it (`u32`, little-endian,
+//! modulo the content size) and a mask to xor there. The part is read as
+//! edited, and again after every ordinal index entry that names a chunk
+//! inside a data block gets that chunk's checksum, so that the checks
+//! behind the checksums are reached too.
 
 #![no_main]
 
+#[path = "part_common.rs"]
+mod common;
+
 use granite_base::checksum::checksum;
-use granite_columnar::part::{CONTENT_SIZE, Header, Layout, Schema, write};
+use granite_columnar::part::{CONTENT_SIZE, Header, write};
 use granite_io::memory::SplitMix64;
 use granite_storage::grid::Reference;
 use libfuzzer_sys::fuzz_target;
@@ -33,41 +35,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     let mut rng = SplitMix64(u64::from_le_bytes(data[..8].try_into().unwrap()));
-    let columns = 1 + rng.next_u64() % 8;
-    // Now and then a wide column, so a single-column group needs several
-    // chunks and the data several blocks.
-    let widths: Vec<u16> = (0..columns)
-        .map(|_| match rng.next_u64() % 16 {
-            0 => 1 + (rng.next_u64() % 2_000) as u16,
-            n => n as u16,
-        })
-        .collect();
-    let layout = match rng.next_u64() % 3 {
-        0 => Layout::Row,
-        1 => Layout::Columnar,
-        _ => Layout::Groups(
-            vec![
-                (0..columns as u16).step_by(2).collect(),
-                (1..columns as u16).step_by(2).collect(),
-            ]
-            .into_iter()
-            .filter(|g: &Vec<u16>| !g.is_empty())
-            .collect(),
-        ),
-    };
-    let schema = Schema::new(rng.next_u64(), &widths, layout);
-    // Long keys make several key chunks.
-    let key_max = [8, 64, 527][rng.next_u64() as usize % 3];
-    let rows: Vec<(Vec<u8>, Vec<u8>)> = (0..1 + rng.next_u64() % 300)
-        .map(|i| {
-            let mut key = (i as u16).to_be_bytes().to_vec();
-            key.extend((0..rng.next_u64() % key_max).map(|_| rng.next_u64() as u8));
-            (
-                key,
-                (0..schema.width()).map(|_| rng.next_u64() as u8).collect(),
-            )
-        })
-        .collect();
+    let (schema, rows) = common::random_part(&mut rng);
     let borrowed: Vec<(&[u8], &[u8])> = rows.iter().map(|(k, v)| (&k[..], &v[..])).collect();
     let mut part = write(&schema, (rng.next_u64() % 7) as u8, &borrowed).unwrap();
     part.header.blocks = (1..=part.blocks.len() as u64)

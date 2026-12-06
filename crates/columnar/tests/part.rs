@@ -1,11 +1,13 @@
 //! The part format of T1.3.1 (document 01 section 4): golden parts, round
 //! trips over random schemas, chunk bounds and independence, determinism,
-//! schema evolution and the version check.
+//! schema evolution and the version check; since T1.3.3 with nullable,
+//! String and Bytes columns among them.
 
 use granite_base::checksum::checksum;
+use granite_columnar::codec::{Kind, Type, encode_values};
 use granite_columnar::part::{
-    BLOCKS_MAX, CHUNK_ROWS_MAX, CONTENT_SIZE, ENTRIES, Entry, Error, Header, Layout, Part, Rows,
-    Schema, TARGET, TooLarge, WIDTH_MAX, write,
+    BLOCKS_MAX, CHUNK_ROWS_MAX, CONTENT_SIZE, ENTRIES, Entry, Error, Header, Layout, Part, Refused,
+    Rows, Schema, TARGET, WIDTH_MAX, write,
 };
 use granite_io::memory::SplitMix64;
 use granite_storage::grid::Reference;
@@ -42,26 +44,102 @@ fn entries(part: &Part) -> Vec<Entry> {
         .collect()
 }
 
+fn fixed(widths: &[u16]) -> Vec<Type> {
+    widths.iter().map(|&w| Type::fixed(w)).collect()
+}
+
+/// Where each column starts in a row.
+fn offsets(schema: &Schema) -> Vec<usize> {
+    let mut at = 0;
+    schema
+        .columns
+        .iter()
+        .map(|t| {
+            at += t.width();
+            at - t.width()
+        })
+        .collect()
+}
+
+/// Column `c`'s value in `row`: `None` for a null, else a fixed-width value
+/// without its flag, or a String or Bytes value's contents.
+fn cell<'r>(schema: &Schema, c: usize, row: &'r [u8]) -> Option<&'r [u8]> {
+    let (ty, at) = (schema.columns[c], offsets(schema)[c]);
+    if ty.nullable && row[at] == 0 {
+        return None;
+    }
+    let value = &row[at + usize::from(ty.nullable)..at + ty.width()];
+    if ty.max().is_none() {
+        return Some(value);
+    }
+    let u32 = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap()) as usize;
+    Some(&row[schema.width() + u32(&value[..4])..][..u32(&value[4..])])
+}
+
+/// A row's values from each column's value, as the reader gives them: the
+/// heap in column order, a null's flag and slot zero.
+fn encode_row(schema: &Schema, cells: &[Option<&[u8]>]) -> Vec<u8> {
+    let (mut row, mut heap) = (Vec::new(), Vec::new());
+    for (ty, v) in schema.columns.iter().zip(cells) {
+        if ty.nullable {
+            row.push(u8::from(v.is_some()));
+        }
+        let rest = ty.width() - usize::from(ty.nullable);
+        match (ty.max(), v) {
+            (None, Some(v)) => row.extend_from_slice(v),
+            (Some(_), Some(v)) => {
+                row.extend((heap.len() as u32).to_le_bytes());
+                row.extend((v.len() as u32).to_le_bytes());
+                heap.extend_from_slice(v);
+            }
+            (_, None) => row.resize(row.len() + rest, 0),
+        }
+    }
+    row.extend(heap);
+    row
+}
+
 // Golden parts: one per layout, compared byte for byte with the committed
 // text (each line a block's content in hex, trailing zeros left out: the
 // header first, then blocks 0 on), and read back from it.
 
+/// A `u32`, a `u8`, a `u64`, a Nullable(String(12)) and a Nullable(u16).
+fn golden_schema(layout: Layout) -> Schema {
+    let mut columns = fixed(&[4, 1, 8]);
+    columns.push(Type {
+        kind: Kind::String(12),
+        nullable: true,
+    });
+    columns.push(Type {
+        kind: Kind::Fixed(2),
+        nullable: true,
+    });
+    Schema::new(3, &columns, layout)
+}
+
 fn golden_rows() -> Rows {
+    let schema = golden_schema(Layout::Row);
     (0..5u64)
         .map(|i| {
-            let mut v = (1_000 + i).to_le_bytes().to_vec(); // _ts
-            v.extend_from_slice(&(i as u32 * 7).to_le_bytes());
-            v.push(i as u8 % 2);
-            v.extend_from_slice(&(u64::MAX - i).to_le_bytes());
-            (format!("key{i}").into_bytes(), v)
+            let text = ["é", "", "ab", "", "x€"][i as usize].as_bytes();
+            let small = (300 * i as u16).to_le_bytes();
+            let cells = [
+                &(1_000 + i).to_le_bytes()[..], // _ts
+                &(i as u32 * 7).to_le_bytes(),
+                &[i as u8 % 2],
+                &(u64::MAX - i).to_le_bytes(),
+            ];
+            let mut cells: Vec<Option<&[u8]>> = cells.into_iter().map(Some).collect();
+            cells.push((i != 3).then_some(text));
+            cells.push(i.is_multiple_of(2).then_some(&small[..]));
+            (format!("key{i}").into_bytes(), encode_row(&schema, &cells))
         })
         .collect()
 }
 
 fn golden(layout: Layout, text: &str, file: &str) {
     let rows = golden_rows();
-    let schema = Schema::new(3, &[4, 1, 8], layout);
-    let mut part = write(&schema, 1, &borrow(&rows)).unwrap();
+    let mut part = write(&golden_schema(layout), 1, &borrow(&rows)).unwrap();
     let header = seal(&mut part);
     let hex = |b: &[u8]| {
         let end = b.iter().rposition(|&x| x != 0).map_or(0, |e| e + 1);
@@ -113,7 +191,7 @@ fn golden_columnar() {
 
 #[test]
 fn golden_groups() {
-    let layout = Layout::Groups(vec![vec![2], vec![1, 0]]);
+    let layout = Layout::Groups(vec![vec![2, 4], vec![1, 0, 3]]);
     golden(layout, include_str!("golden/groups.hex"), "groups.hex");
 }
 
@@ -140,48 +218,87 @@ fn random_layout(rng: &mut SplitMix64, kind: u64, columns: u16) -> Layout {
     }
 }
 
-/// A random schema of 1 to 100 columns and random rows for it.
+/// A String value of at most `len` bytes, of characters of 1 to 4 bytes.
+fn text(rng: &mut SplitMix64, len: usize) -> Vec<u8> {
+    let mut s = String::new();
+    loop {
+        let c = ["a", "z", "é", "€", "😀"][(rng.next_u64() % 5) as usize];
+        if s.len() + c.len() > len {
+            return s.into_bytes();
+        }
+        s.push_str(c);
+    }
+}
+
+/// A random schema of 1 to 100 columns, some nullable, String or Bytes,
+/// and random rows for it.
 fn random_part(rng: &mut SplitMix64, kind: u64) -> (Schema, Rows) {
     let columns = 1 + rng.next_u64() % 100;
-    let widths: Vec<u16> = (0..columns)
-        .map(|_| match rng.next_u64() % 10 {
-            0 => 1 + rng.next_u64() % 600,
-            n => 1 << (n % 6),
-        } as u16)
+    let types: Vec<Type> = (0..columns)
+        .map(|_| {
+            let nullable = rng.next_u64().is_multiple_of(2);
+            let kind = match rng.next_u64() % 13 {
+                0 => Kind::Fixed(1 + (rng.next_u64() % 600) as u16),
+                10 => Kind::Fixed(1 + (rng.next_u64() % 40) as u16),
+                11 => Kind::Bytes((rng.next_u64() % 300) as u32),
+                12 => Kind::String((rng.next_u64() % 300) as u32),
+                n => return Type::fixed(1 << (n % 6)),
+            };
+            Type { kind, nullable }
+        })
         .collect();
     let layout = random_layout(rng, kind, columns as u16);
-    let schema = Schema::new(rng.next_u64(), &widths, layout);
+    let schema = Schema::new(rng.next_u64(), &types, layout);
     let count = match rng.next_u64() % 20 {
         0 => CHUNK_ROWS_MAX as u64 + rng.next_u64() % 10_000,
         _ => 1 + rng.next_u64() % 300,
     };
     // Keep a case to about a megabyte.
-    let count = count.min(1_000_000 / schema.width() as u64).max(1);
+    let bound: u64 = schema.columns.iter().map(|t| t.bound()).sum();
+    let count = count.min(1_000_000 / bound).max(1);
     let long = rng.next_u64().is_multiple_of(4);
     // Each column random, one value, or values close together, so that
-    // every codec is chosen.
-    let shapes: Vec<(u64, u8)> = schema
-        .widths
-        .iter()
-        .flat_map(|&w| {
-            let (shape, base) = (rng.next_u64() % 3, rng.next_u64() as u8);
-            std::iter::repeat_n((shape, base), usize::from(w))
-        })
+    // every codec is chosen; and nulls now and then, never or always.
+    let shapes: Vec<(u64, u8, u64)> = (0..schema.columns.len())
+        .map(|_| (rng.next_u64() % 3, rng.next_u64() as u8, rng.next_u64() % 3))
         .collect();
     let rows = (0..count as u32)
         .map(|i| {
             let mut key = i.to_be_bytes().to_vec();
             let extra = if long { 524 } else { 1 + rng.next_u64() % 40 };
             key.extend((0..rng.next_u64() % extra).map(|_| rng.next_u64() as u8));
-            let values = shapes
+            let values: Vec<Option<Vec<u8>>> = schema
+                .columns
                 .iter()
-                .map(|&(shape, base)| match shape {
-                    0 => rng.next_u64() as u8,
-                    1 => base,
-                    _ => base ^ (rng.next_u64() % 4) as u8,
+                .zip(&shapes)
+                .map(|(ty, &(shape, base, nulls))| {
+                    let null = match nulls {
+                        0 => rng.next_u64().is_multiple_of(2),
+                        1 => true,
+                        _ => false,
+                    };
+                    if ty.nullable && null {
+                        return None;
+                    }
+                    let len = match ty.kind {
+                        Kind::Fixed(w) => u64::from(w),
+                        Kind::Bytes(max) | Kind::String(max) => {
+                            rng.next_u64() % (u64::from(max) + 1)
+                        }
+                    };
+                    if let Kind::String(_) = ty.kind {
+                        return Some(text(rng, len as usize));
+                    }
+                    let byte = |_| match shape {
+                        0 => rng.next_u64() as u8,
+                        1 => base,
+                        _ => base ^ (rng.next_u64() % 4) as u8,
+                    };
+                    Some((0..len).map(byte).collect())
                 })
                 .collect();
-            (key, values)
+            let cells: Vec<Option<&[u8]>> = values.iter().map(|v| v.as_deref()).collect();
+            (key, encode_row(&schema, &cells))
         })
         .collect();
     (schema, rows)
@@ -214,14 +331,26 @@ fn round_trips(kind: u64) {
         }
         let mut k = h.key_chunks as usize;
         for (group, &chunks) in schema.groups.iter().zip(&h.chunks) {
-            let w: usize = group
-                .iter()
-                .map(|&c| usize::from(schema.widths[usize::from(c)]))
-                .sum();
-            let per = if group.len() == 1 {
-                CHUNK_ROWS_MAX.min((CONTENT_SIZE - 2) / w)
-            } else {
-                (TARGET / w).max(1)
+            let ty = |c: &u16| schema.columns[usize::from(*c)];
+            let head = 1 + group.iter().map(|c| ty(c).ids()).sum::<usize>();
+            // A row's bytes in the group: its columns and its contents.
+            let size = |row: &[u8]| -> usize {
+                group
+                    .iter()
+                    .map(|c| {
+                        ty(c).width()
+                            + ty(c).max().map_or(0, |_| {
+                                cell(&schema, usize::from(*c), row).map_or(0, <[u8]>::len)
+                            })
+                    })
+                    .sum()
+            };
+            let fits = |plain: usize, rows: usize| {
+                if group.len() == 1 {
+                    rows <= CHUNK_ROWS_MAX && head + plain <= CONTENT_SIZE
+                } else {
+                    plain <= TARGET
+                }
             };
             for (i, e) in entries[k..k + chunks as usize].iter().enumerate() {
                 if group.len() == 1 {
@@ -229,8 +358,13 @@ fn round_trips(kind: u64) {
                 } else {
                     assert!(e.length as usize <= 2 * TARGET);
                 }
-                let last = i + 1 == chunks as usize;
-                assert!(e.rows as usize == per || (last && e.rows as usize <= per));
+                let (first, n) = (e.first as usize, e.rows as usize);
+                let plain: usize = rows[first..first + n].iter().map(|r| size(&r.1)).sum();
+                assert!(e.length as usize <= head + plain);
+                assert!(n == 1 || fits(plain, n));
+                if i + 1 < chunks as usize {
+                    assert!(!fits(plain + size(&rows[first + n].1), n + 1));
+                }
             }
             k += chunks as usize;
         }
@@ -265,14 +399,6 @@ fn every_chunk_decodes_alone() {
         seal(&mut part);
         let entries = entries(&part);
         let h = &part.header;
-        let offsets: Vec<usize> = schema
-            .widths
-            .iter()
-            .scan(0, |at, &w| {
-                *at += usize::from(w);
-                Some(*at - usize::from(w))
-            })
-            .collect();
         // Which group each entry after the key chunks belongs to.
         let groups: Vec<usize> = h
             .chunks
@@ -298,27 +424,20 @@ fn every_chunk_decodes_alone() {
             }
             let g = groups[k - h.key_chunks as usize];
             for &c in &schema.groups[g] {
-                let (at, w) = (
-                    offsets[usize::from(c)],
-                    usize::from(schema.widths[usize::from(c)]),
-                );
-                let expected: Vec<u8> = run
-                    .iter()
-                    .flat_map(|(_, v)| &v[at..at + w])
-                    .copied()
-                    .collect();
-                let mut values = Vec::new();
-                h.column(g, c, e.rows, chunk)
-                    .unwrap()
-                    .decode(&mut values)
-                    .unwrap();
-                assert_eq!(values, expected);
+                let values = h.column(g, c, e.rows, chunk).unwrap();
+                let mut value = Vec::new();
+                for (r, (_, row)) in run.iter().enumerate() {
+                    value.clear();
+                    let present = values.get(r, &mut value).unwrap();
+                    let expected = cell(&schema, usize::from(c), row);
+                    assert_eq!(present.then_some(&value[..]), expected);
+                }
             }
         }
     }
 }
 
-/// A part of format version 3 built by hand, field by field as document 01
+/// A part of format version 4 built by hand, field by field as document 01
 /// section 4 gives them: schema version 1, a table of one `u32` column,
 /// `row` layout, two rows. Read after the table gained a `u16` column with
 /// default 42, its rows get the default.
@@ -361,7 +480,7 @@ fn a_hand_built_older_part_reads_after_a_column_is_added() {
     }
     let blocks = vec![data, key_index, ordinal];
     let mut header = [
-        le(3, 2),   // format version
+        le(4, 2),   // format version
         vec![0, 0], // level, zero
         le(2, 2),   // columns
         le(1, 2),   // groups
@@ -377,9 +496,11 @@ fn a_hand_built_older_part_reads_after_a_column_is_added() {
         le(1, 2),   // key max length
         vec![0; 4], // zero
         keys,       // key min, key max
-        le(8, 2),   // _ts: width, bytes
+        vec![0],    // _ts: fixed width, not nullable; width; bytes
+        le(8, 4),
         le(11, 8),
-        le(4, 2), // the u32 column
+        vec![0], // the u32 column
+        le(4, 4),
         le(7, 8),
         le(2, 2), // the group: columns, chunks, columns
         le(1, 4),
@@ -394,7 +515,7 @@ fn a_hand_built_older_part_reads_after_a_column_is_added() {
     header.resize(CONTENT_SIZE, 0);
 
     // The writer makes the same bytes from the same rows.
-    let old = Schema::new(1, &[4], Layout::Row);
+    let old = Schema::new(1, &fixed(&[4]), Layout::Row);
     let rows = vec![
         (b"a".to_vec(), [le(10, 8), le(7, 4)].concat()),
         (b"b".to_vec(), [le(20, 8), le(8, 4)].concat()),
@@ -402,10 +523,10 @@ fn a_hand_built_older_part_reads_after_a_column_is_added() {
     let mut part = write(&old, 0, &borrow(&rows)).unwrap();
     assert_eq!((seal(&mut part), &part.blocks), (header.clone(), &blocks));
 
-    let now = Schema::new(2, &[4, 2], Layout::Row);
+    let now = Schema::new(2, &fixed(&[4, 2]), Layout::Row);
     let decoded = Header::decode(&header).unwrap();
     assert_eq!(decoded.schema.version, 1);
-    assert_eq!(decoded.schema.widths[..], now.widths[..2]);
+    assert_eq!(decoded.schema.columns[..], now.columns[..2]);
     let added = 42u16.to_le_bytes();
     let expected: Rows = rows
         .into_iter()
@@ -414,13 +535,32 @@ fn a_hand_built_older_part_reads_after_a_column_is_added() {
     assert_eq!(read(&header, &blocks, &added).unwrap(), expected);
 }
 
+/// The defaults of added columns go before the heap, so the String values
+/// still read where their slots say.
+#[test]
+fn added_columns_go_before_the_heap() {
+    let rows = golden_rows();
+    let schema = golden_schema(Layout::Row);
+    let mut part = write(&schema, 0, &borrow(&rows)).unwrap();
+    let header = seal(&mut part);
+    let added = 42u16.to_le_bytes();
+    let read = read(&header, &part.blocks, &added).unwrap();
+    for ((_, before), (_, after)) in rows.iter().zip(&read) {
+        let w = schema.width();
+        assert_eq!(after[..w], before[..w]);
+        assert_eq!(after[w..w + 2], added);
+        assert_eq!(after[w + 2..], before[w..]);
+    }
+}
+
 #[test]
 fn an_unknown_version_is_refused() {
     let rows = golden_rows();
-    let mut part = write(&Schema::new(3, &[4, 1, 8], Layout::Row), 0, &borrow(&rows)).unwrap();
+    let mut part = write(&golden_schema(Layout::Row), 0, &borrow(&rows)).unwrap();
     let mut header = seal(&mut part);
-    // Version 2 parts have address-bound blocks; they are refused too.
-    for version in [0u16, 1, 2, 4, u16::MAX] {
+    // Version 2 parts have address-bound blocks and version 3 parts no
+    // column kinds; they are refused too.
+    for version in [0u16, 1, 2, 3, 5, u16::MAX] {
         header[..2].copy_from_slice(&version.to_le_bytes());
         assert_eq!(Header::decode(&header), Err(Error::Version(version)));
     }
@@ -432,7 +572,7 @@ fn an_unknown_version_is_refused() {
 #[test]
 fn rows_wider_than_the_group_chunks_are_refused() {
     let rows = golden_rows();
-    let mut part = write(&Schema::new(3, &[4, 1, 8], Layout::Row), 0, &borrow(&rows)).unwrap();
+    let mut part = write(&golden_schema(Layout::Row), 0, &borrow(&rows)).unwrap();
     let mut header = part.header.clone();
     seal(&mut part);
     header.blocks = part.header.blocks.clone();
@@ -448,12 +588,18 @@ fn rows_wider_than_the_group_chunks_are_refused() {
 #[test]
 fn chunks_beyond_the_data_blocks_are_refused() {
     let rows = golden_rows();
-    let mut part = write(&Schema::new(3, &[4, 1, 8], Layout::Row), 0, &borrow(&rows)).unwrap();
+    let mut part = write(&golden_schema(Layout::Row), 0, &borrow(&rows)).unwrap();
     let mut header = part.header.clone();
     seal(&mut part);
-    let (width, columns) = (header.schema.width(), header.schema.widths.len());
+    let width = header.schema.width();
+    let least = 1 + header
+        .schema
+        .columns
+        .iter()
+        .map(|t| t.least())
+        .sum::<usize>();
     // The most chunks of one row group the data blocks have room for.
-    let most = u64::from(header.data_blocks) * CONTENT_SIZE as u64 / (1 + columns + width) as u64;
+    let most = u64::from(header.data_blocks) * CONTENT_SIZE as u64 / least as u64;
     for (chunks, decodes) in [(most + 1, false), (most, true)] {
         header.chunks[0] = chunks as u32;
         header.rows = chunks * (CONTENT_SIZE / width) as u64;
@@ -465,10 +611,31 @@ fn chunks_beyond_the_data_blocks_are_refused() {
     }
 }
 
+/// A header whose column has an unknown kind, or a fixed width over
+/// 65,535 bytes, is refused.
+#[test]
+fn unknown_column_kinds_are_refused() {
+    let rows = golden_rows();
+    let mut part = write(&golden_schema(Layout::Row), 0, &borrow(&rows)).unwrap();
+    let header = seal(&mut part);
+    // The first column after `_ts`, after the fixed fields and the keys.
+    let at = 64 + 2 * 4 + 13;
+    for (byte, size, rule) in [
+        (3u8, 4u32, "a column of a known kind"),
+        (0x83, 4, "a column of a known kind"),
+        (0, 65_536, "a column's width"),
+    ] {
+        let mut h = header.clone();
+        h[at] = byte;
+        h[at + 1..at + 5].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(Header::decode(&h), Err(Error::Corrupt(rule)));
+    }
+}
+
 #[test]
 fn a_corrupted_chunk_is_refused() {
     let rows = golden_rows();
-    let mut part = write(&Schema::new(3, &[4, 1, 8], Layout::Row), 0, &borrow(&rows)).unwrap();
+    let mut part = write(&golden_schema(Layout::Row), 0, &borrow(&rows)).unwrap();
     let header = seal(&mut part);
     part.blocks[0][7] ^= 1;
     assert_eq!(read(&header, &part.blocks, &[]), Err(Error::Checksum));
@@ -483,8 +650,119 @@ fn too_many_rows_are_refused() {
     let value = vec![0; width];
     let keys: Vec<[u8; 4]> = (0..=BLOCKS_MAX as u32).map(u32::to_be_bytes).collect();
     let rows: Vec<(&[u8], &[u8])> = keys.iter().map(|k| (&k[..], &value[..])).collect();
-    let schema = Schema::new(0, &[(width - 8) as u16], Layout::Row);
-    assert_eq!(write(&schema, 0, &rows).err(), Some(TooLarge));
+    let schema = Schema::new(0, &fixed(&[(width - 8) as u16]), Layout::Row);
+    assert_eq!(write(&schema, 0, &rows).err(), Some(Refused::TooLarge));
+}
+
+/// The writer refuses a String or Bytes value over its maximum and a
+/// String value that is not UTF-8, and takes one of exactly the maximum.
+#[test]
+fn values_over_their_maximum_or_not_utf8_are_refused() {
+    for kind in [Kind::Bytes(4), Kind::String(4)] {
+        let ty = Type {
+            kind,
+            nullable: false,
+        };
+        let schema = Schema::new(0, &[ty], Layout::Row);
+        let ts = 7u64.to_le_bytes();
+        let row = |v: &[u8]| encode_row(&schema, &[Some(&ts), Some(v)]);
+        let ok = row(b"abcd");
+        assert!(write(&schema, 0, &[(b"k", &ok)]).is_ok());
+        let long = row(b"abcde");
+        assert_eq!(
+            write(&schema, 0, &[(b"k", &long)]).err(),
+            Some(Refused::TooLong)
+        );
+        let bad = row(b"a\xff");
+        let result = write(&schema, 0, &[(b"k", &bad)]).err();
+        assert_eq!(
+            result,
+            (kind == Kind::String(4)).then_some(Refused::NotUtf8)
+        );
+    }
+}
+
+/// A null's slot is zero in the value chunk whatever the row held there,
+/// and the heap's order and spare bytes do not matter: rows built so give
+/// the same part as the canonical rows, and their column chunks the same
+/// bytes as `encode_values` given the values alone.
+#[test]
+fn equal_values_built_differently_give_equal_bytes() {
+    let mut rng = SplitMix64(11);
+    let types: Vec<Type> = (0..12)
+        .map(|i| Type {
+            kind: [Kind::Fixed(1 + i % 5), Kind::Bytes(9), Kind::String(9)][usize::from(i % 3)],
+            nullable: i % 2 == 0,
+        })
+        .collect();
+    let schema = Schema::new(0, &types, Layout::Columnar);
+    // Rows of this schema: values random, about half of them null.
+    let rows: Rows = (0..200u32)
+        .map(|i| {
+            let values: Vec<Option<Vec<u8>>> = schema
+                .columns
+                .iter()
+                .map(|ty| {
+                    if ty.nullable && rng.next_u64().is_multiple_of(2) {
+                        return None;
+                    }
+                    let len = match ty.kind {
+                        Kind::Fixed(w) => usize::from(w),
+                        _ => (rng.next_u64() % 10) as usize,
+                    };
+                    Some(match ty.kind {
+                        Kind::String(_) => text(&mut rng, len),
+                        _ => (0..len).map(|_| rng.next_u64() as u8).collect(),
+                    })
+                })
+                .collect();
+            let cells: Vec<Option<&[u8]>> = values.iter().map(|v| v.as_deref()).collect();
+            (i.to_be_bytes().to_vec(), encode_row(&schema, &cells))
+        })
+        .collect();
+    // The same values with garbage in every null's slot, the heap in
+    // reverse column order and spare bytes before it.
+    let offsets = offsets(&schema);
+    let messy: Rows = rows
+        .iter()
+        .map(|(key, row)| {
+            let mut out = row[..schema.width()].to_vec();
+            let mut heap = vec![0xee; 3];
+            for (c, ty) in schema.columns.iter().enumerate().rev() {
+                let slot = offsets[c] + usize::from(ty.nullable);
+                match cell(&schema, c, row) {
+                    None => out[slot..offsets[c] + ty.width()].fill(0xa5),
+                    Some(v) if ty.max().is_some() => {
+                        out[slot..slot + 4].copy_from_slice(&(heap.len() as u32).to_le_bytes());
+                        heap.extend_from_slice(v);
+                    }
+                    Some(_) => {}
+                }
+            }
+            out.extend(heap);
+            (key.clone(), out)
+        })
+        .collect();
+    assert_ne!(messy, rows);
+    let mut a = write(&schema, 0, &borrow(&rows)).unwrap();
+    let mut b = write(&schema, 0, &borrow(&messy)).unwrap();
+    assert_eq!((seal(&mut a), &a.blocks), (seal(&mut b), &b.blocks));
+
+    // Each column's chunk, after the chunk's version byte, is what
+    // `encode_values` makes of the values alone.
+    let h = &a.header;
+    let entries = entries(&a);
+    for (g, group) in schema.groups.iter().enumerate() {
+        assert_eq!(h.chunks[g], 1);
+        let e = entries[h.key_chunks as usize + g];
+        let chunk = h.chunk(&e, &a.blocks[e.block as usize]).unwrap();
+        let c = usize::from(group[0]);
+        let values: Vec<Option<&[u8]>> = rows.iter().map(|(_, r)| cell(&schema, c, r)).collect();
+        let mut expected = Vec::new();
+        encode_values(schema.columns[c], &values, &mut expected).unwrap();
+        assert_eq!(chunk[1..], expected, "column {c}");
+    }
+    assert_eq!(read(&seal(&mut b), &b.blocks, &[]).unwrap(), rows);
 }
 
 /// A read of one value from a group chunk touches the chunk's version, the
@@ -498,11 +776,9 @@ fn a_point_read_touches_bytes_independent_of_the_chunk_length() {
     // 60 columns, of 1 to 20 bytes, every codec among them.
     let widths: Vec<u16> = (0..60).map(|i| [1, 2, 4, 8, 16, 3, 20][i % 7]).collect();
     for layout in [Layout::Row, Layout::Columnar] {
-        let schema = Schema::new(1, &widths, layout.clone());
-        let offsets: Vec<usize> = (0..schema.widths.len())
-            .map(|c| schema.widths[..c].iter().map(|&w| usize::from(w)).sum())
-            .collect();
-        let width = |c: u16| usize::from(schema.widths[usize::from(c)]);
+        let schema = Schema::new(1, &fixed(&widths), layout.clone());
+        let offsets = offsets(&schema);
+        let width = |c: u16| schema.columns[usize::from(c)].width();
         for count in [1u32, 50, 5_000] {
             let pool: Vec<u8> = (0..5 * schema.width())
                 .map(|_| rng.next_u64() as u8)
@@ -537,8 +813,8 @@ fn a_point_read_touches_bytes_independent_of_the_chunk_length() {
                         let c = group[(rng.next_u64() % group.len() as u64) as usize];
                         let r = (rng.next_u64() % u64::from(e.rows)) as usize;
                         let column = h.column(g, c, e.rows, chunk).unwrap();
-                        let mut value = vec![0; width(c)];
-                        column.get(r, &mut value).unwrap();
+                        let mut value = Vec::new();
+                        assert!(column.get(r, &mut value).unwrap());
                         let at = offsets[usize::from(c)];
                         assert_eq!(value, rows[e.first as usize + r].1[at..at + width(c)]);
                         assert!(column.touched() <= bound, "{} > {bound}", column.touched());

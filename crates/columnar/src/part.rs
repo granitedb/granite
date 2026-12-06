@@ -1,4 +1,4 @@
-//! The part format (document 01 section 4, Part format), version 3: the
+//! The part format (document 01 section 4, Part format), version 4: the
 //! rows of a part in key order, their keys in key chunks and their columns
 //! in column groups, each group cut into chunks of consecutive rows, and a
 //! header block that describes the part and lists its blocks.
@@ -17,20 +17,22 @@
 //! parts). Every field is little-endian and every
 //! unused byte is zero. A group's chunk is a header version byte, then each
 //! column of the group in the group's order, its values for the chunk's
-//! rows encoded by [`crate::codec`]: a codec id, its parameters, its data.
+//! rows encoded by [`crate::codec`]: for a fixed-width column a codec id,
+//! its parameters, its data; a nullable column's validity chunk before
+//! that; a String or Bytes column's offsets and contents in its place.
 //!
 //! The reader works on block contents (after the grid header) as the grid
 //! verified them, and still trusts nothing in them: every field it uses is
 //! checked, and a part that breaks a rule is refused with an [`Error`].
 
-use crate::codec::{self, Column};
+use crate::codec::{self, Kind, Type, Values};
 use granite_base::checksum::checksum;
 use granite_base::constants::FORMAT;
 use granite_lsm::manifest::{KEY_SIZE_MAX, LEVELS};
 use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
 
 /// The part format version this code writes and reads.
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 /// The version of a group chunk's header, its first byte.
 pub const CHUNK_VERSION: u8 = 1;
 /// Bytes of a block's content, after the grid header.
@@ -41,16 +43,18 @@ pub const TARGET: usize = FORMAT.chunk_size_target as usize;
 pub const CHUNK_ROWS_MAX: usize = FORMAT.chunk_rows_max as usize;
 /// Most columns in a part: a table's columns and `_ts`.
 pub const COLUMNS_MAX: usize = FORMAT.columns_per_table_max as usize + 1;
-/// Most bytes of a row, `_ts` included, and of a group chunk's header for
-/// all its columns (a version byte and a codec id per column), so that a
+/// Most bytes of a row at its largest, `_ts` and every String and Bytes
+/// value at its maximum included, and of a group chunk's header for all its
+/// columns (a version byte and the codec ids of each column), so that a
 /// chunk of one row of a multi-column group stays within twice the target.
 pub const WIDTH_MAX: usize = 2 * TARGET;
 /// Bytes of the header before its keys.
 const FIXED: usize = 64;
+/// Bytes of a column in the header: kind, size and statistic.
+const COLUMN: usize = 13;
 /// Bytes of the largest header without its references: the fixed fields,
-/// two longest keys, and every column (width and statistic) in a group of
-/// its own.
-const HEADER_MAX: usize = FIXED + 2 * KEY_SIZE_MAX + COLUMNS_MAX * (10 + 6 + 2);
+/// two longest keys, and every column in a group of its own.
+const HEADER_MAX: usize = FIXED + 2 * KEY_SIZE_MAX + COLUMNS_MAX * (COLUMN + 6 + 2);
 /// Most blocks of a part besides its header: as many references as the
 /// largest header has room for.
 pub const BLOCKS_MAX: usize = (CONTENT_SIZE - HEADER_MAX) / 24;
@@ -78,10 +82,17 @@ pub enum Error {
     Repair(Reference),
 }
 
-/// The writer was given more rows than a part holds: they need more than
-/// [`BLOCKS_MAX`] blocks.
+/// Why the writer refused rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TooLarge;
+pub enum Refused {
+    /// More rows than a part holds: they need more than [`BLOCKS_MAX`]
+    /// blocks.
+    TooLarge,
+    /// A String or Bytes value is longer than its column's maximum.
+    TooLong,
+    /// A String value is not valid UTF-8.
+    NotUtf8,
+}
 
 /// How a table's columns are grouped (document 03, `layout`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,18 +111,19 @@ pub enum Layout {
 pub struct Schema {
     /// The schema version the part is written with.
     pub version: u64,
-    /// Bytes of each column's values.
-    pub widths: Vec<u16>,
+    /// What each column holds.
+    pub columns: Vec<Type>,
     /// The groups, each its columns in the order stored.
     pub groups: Vec<Vec<u16>>,
 }
 
 impl Schema {
-    /// The part schema of a table with columns of `widths` bytes and
-    /// `layout`. `_ts` joins the one group of `row`, has a group of its own
-    /// under `columnar`, and leads the first group under `groups(...)`.
-    pub fn new(version: u64, widths: &[u16], layout: Layout) -> Schema {
-        let columns = widths.len() as u16 + 1;
+    /// The part schema of a table with `columns` and `layout`. `_ts` joins
+    /// the one group of `row`, has a group of its own under `columnar`, and
+    /// leads the first group under `groups(...)`.
+    pub fn new(version: u64, columns: &[Type], layout: Layout) -> Schema {
+        let types = [&[Type::fixed(8)], columns].concat();
+        let columns = types.len() as u16;
         let groups = match layout {
             Layout::Row => vec![(0..columns).collect()],
             Layout::Columnar => (0..columns).map(|c| vec![c]).collect(),
@@ -126,7 +138,7 @@ impl Schema {
         };
         let schema = Schema {
             version,
-            widths: [&[8], widths].concat(),
+            columns: types,
             groups,
         };
         if let Err(rule) = schema.check() {
@@ -135,38 +147,46 @@ impl Schema {
         schema
     }
 
-    /// Bytes of a row's values, `_ts` included.
+    /// Bytes of a row's columns, `_ts` included, without its heap: each
+    /// column's [`Type::width`].
     pub fn width(&self) -> usize {
-        self.widths.iter().map(|&w| usize::from(w)).sum()
+        self.columns.iter().map(|t| t.width()).sum()
     }
 
-    /// Bytes of a row of `group`'s columns.
+    /// Bytes of a row of `group`'s columns, without the heap.
     fn group_width(&self, group: &[u16]) -> usize {
-        group
-            .iter()
-            .map(|&c| usize::from(self.widths[usize::from(c)]))
-            .sum()
+        group.iter().map(|&c| self.column(c).width()).sum()
+    }
+
+    fn column(&self, c: u16) -> Type {
+        self.columns[usize::from(c)]
     }
 
     /// Where each column starts in a row's values.
     fn offsets(&self) -> Vec<usize> {
         let mut at = 0;
-        self.widths
+        self.columns
             .iter()
-            .map(|&w| {
-                at += usize::from(w);
-                at - usize::from(w)
+            .map(|t| {
+                at += t.width();
+                at - t.width()
             })
             .collect()
     }
 
     fn check(&self) -> Result<(), &'static str> {
-        let columns = self.widths.len();
-        if !(1..=COLUMNS_MAX).contains(&columns) || self.widths[0] != 8 {
+        let columns = self.columns.len();
+        if !(1..=COLUMNS_MAX).contains(&columns) || self.columns[0] != Type::fixed(8) {
             return Err("columns: 1 to 1,025, the first `_ts` of 8 bytes");
         }
-        if self.widths.contains(&0) || self.width() + 1 + columns > WIDTH_MAX {
-            return Err("column widths: at least 1, and with 1 + the columns at most 65,536");
+        let bound: u64 = self.columns.iter().map(|t| t.bound()).sum();
+        let ids: usize = self.columns.iter().map(|t| t.ids()).sum();
+        if self.columns.iter().any(|t| t.kind == Kind::Fixed(0))
+            || bound + 1 + ids as u64 > WIDTH_MAX as u64
+        {
+            return Err(
+                "column widths: at least 1, and the largest row with 1 + the codec ids at most 65,536",
+            );
         }
         let mut seen = vec![false; columns];
         for group in &self.groups {
@@ -246,7 +266,7 @@ struct Packer {
 }
 
 impl Packer {
-    fn push(&mut self, first: usize, rows: usize, chunk: &[u8]) -> Result<(), TooLarge> {
+    fn push(&mut self, first: usize, rows: usize, chunk: &[u8]) -> Result<(), Refused> {
         assert!(rows > 0 && !chunk.is_empty() && chunk.len() <= CONTENT_SIZE);
         if self
             .blocks
@@ -254,7 +274,7 @@ impl Packer {
             .is_none_or(|b| b.len() + chunk.len() > CONTENT_SIZE)
         {
             if self.blocks.len() == BLOCKS_MAX {
-                return Err(TooLarge);
+                return Err(Refused::TooLarge);
             }
             self.blocks.push(Vec::new());
         }
@@ -273,24 +293,55 @@ impl Packer {
     }
 }
 
-/// Rows per chunk of a group of `columns` columns and `width` bytes a row:
-/// so many that the chunk, plain and with its header, fits.
-fn rows_per_chunk(columns: usize, width: usize) -> usize {
-    if columns == 1 {
-        CHUNK_ROWS_MAX.min((CONTENT_SIZE - 2) / width)
-    } else {
-        (TARGET / width).max(1)
+/// The value of the column of type `ty` at `at` in `row`, a row's values
+/// as [`write`] takes them, its columns `width` bytes: `None` for a null,
+/// else a fixed-width value without its flag byte, or a String or Bytes
+/// value's contents from the row's heap. The bytes of a null's slot are
+/// not read.
+fn cell(ty: Type, at: usize, width: usize, row: &[u8]) -> Option<&[u8]> {
+    if ty.nullable {
+        match row[at] {
+            0 => return None,
+            1 => {}
+            _ => panic!("a flag byte is 0 or 1"),
+        }
     }
+    let value = &row[at + usize::from(ty.nullable)..at + ty.width()];
+    if ty.max().is_none() {
+        return Some(value);
+    }
+    let u32 = |b: &[u8]| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize;
+    let (offset, len) = (u32(&value[..4]), u32(&value[4..]));
+    let heap = &row[width..];
+    let end = offset
+        .checked_add(len)
+        .filter(|&end| end <= heap.len())
+        .expect("a slot inside the row's heap");
+    Some(&heap[offset..end])
 }
 
-/// Writes `rows`, each a key and the values of every column of `schema` in
-/// order, as a part for `level`. The keys must be strictly ascending.
-pub fn write(schema: &Schema, level: u8, rows: &[(&[u8], &[u8])]) -> Result<Part, TooLarge> {
+/// Writes `rows`, each a key and its values, as a part for `level`. The
+/// keys must be strictly ascending. The values are the row encoding of
+/// document 03 section 2.4 with `_ts` first: every column of `schema` in
+/// order, a String or Bytes column a slot (offset and length, `u32` each)
+/// into the heap that follows the columns, after a flag byte if nullable.
+/// A String or Bytes value longer than its maximum, or a String value that
+/// is not UTF-8, is refused, and nothing is written.
+pub fn write<'r>(
+    schema: &Schema,
+    level: u8,
+    rows: &[(&'r [u8], &'r [u8])],
+) -> Result<Part, Refused> {
     assert!(!rows.is_empty() && level < LEVELS);
     schema.check().expect("a valid schema");
     let width = schema.width();
+    let heap = schema.columns.iter().any(|t| t.max().is_some());
     for (key, values) in rows {
-        assert!(key.len() <= KEY_SIZE_MAX && values.len() == width);
+        assert!(key.len() <= KEY_SIZE_MAX && values.len() >= width);
+        assert!(
+            heap || values.len() == width,
+            "no heap without String or Bytes"
+        );
     }
     assert!(rows.windows(2).all(|w| w[0].0 < w[1].0), "keys ascend");
     let mut packer = Packer::default();
@@ -310,32 +361,58 @@ pub fn write(schema: &Schema, level: u8, rows: &[(&[u8], &[u8])]) -> Result<Part
     let key_chunks = packer.entries.len();
 
     let offsets = schema.offsets();
+    let cell = |c: u16, row: &'r [u8]| -> Option<&'r [u8]> {
+        let c = usize::from(c);
+        cell(schema.columns[c], offsets[c], width, row)
+    };
     let mut chunks = Vec::new();
-    let mut bytes = vec![0u64; schema.widths.len()];
+    let mut bytes = vec![0u64; schema.columns.len()];
+    let mut values = Vec::new();
     for group in &schema.groups {
-        let per = rows_per_chunk(group.len(), schema.group_width(group));
+        // A chunk takes at most its version, its codec ids and its rows'
+        // bytes: each column's width and each String or Bytes value.
+        let head = 1 + group.iter().map(|&c| schema.column(c).ids()).sum::<usize>();
+        let size = |row: &'r [u8]| -> usize {
+            let contents = group.iter().filter(|&&c| schema.column(c).max().is_some());
+            schema.group_width(group)
+                + contents
+                    .map(|&c| cell(c, row).map_or(0, <[u8]>::len))
+                    .sum::<usize>()
+        };
         let before = packer.entries.len();
-        for (i, run) in rows.chunks(per).enumerate() {
+        let mut start = 0;
+        while start < rows.len() {
+            let (mut end, mut plain) = (start, 0);
+            while end < rows.len() {
+                let next = plain + size(rows[end].1);
+                let fits = if group.len() == 1 {
+                    end - start < CHUNK_ROWS_MAX && head + next <= CONTENT_SIZE
+                } else {
+                    next <= TARGET
+                };
+                if end > start && !fits {
+                    break;
+                }
+                (end, plain) = (end + 1, next);
+            }
+            let run = &rows[start..end];
             let mut chunk = vec![CHUNK_VERSION];
             for &c in group {
-                let at = offsets[usize::from(c)];
-                let w = usize::from(schema.widths[usize::from(c)]);
-                let values: Vec<u8> = run
-                    .iter()
-                    .flat_map(|(_, v)| &v[at..at + w])
-                    .copied()
-                    .collect();
-                let start = chunk.len();
-                codec::encode(&values, w, &mut chunk);
-                bytes[usize::from(c)] += (chunk.len() - start) as u64;
+                values.clear();
+                values.extend(run.iter().map(|(_, v)| cell(c, v)));
+                let at = chunk.len();
+                codec::encode_values(schema.column(c), &values, &mut chunk)?;
+                bytes[usize::from(c)] += (chunk.len() - at) as u64;
             }
             // The chunk bounds of document 01 section 4.
+            assert!(chunk.len() <= head + plain);
             assert!(if group.len() == 1 {
                 run.len() <= CHUNK_ROWS_MAX
             } else {
                 chunk.len() <= 2 * TARGET
             });
-            packer.push(i * per, run.len(), &chunk)?;
+            packer.push(start, run.len(), &chunk)?;
+            start = end;
         }
         chunks.push((packer.entries.len() - before) as u32);
     }
@@ -371,7 +448,7 @@ pub fn write(schema: &Schema, level: u8, rows: &[(&[u8], &[u8])]) -> Result<Part
         blocks.push(block);
     }
     if blocks.len() > BLOCKS_MAX {
-        return Err(TooLarge);
+        return Err(Refused::TooLarge);
     }
     blocks.iter_mut().for_each(|b| b.resize(CONTENT_SIZE, 0));
 
@@ -417,7 +494,7 @@ impl Header {
         let s = &self.schema;
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&[self.level, 0]);
-        out.extend_from_slice(&(s.widths.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(s.columns.len() as u16).to_le_bytes());
         out.extend_from_slice(&(s.groups.len() as u16).to_le_bytes());
         for field in [s.version, self.rows, self.ts_min, self.ts_max] {
             out.extend_from_slice(&field.to_le_bytes());
@@ -436,8 +513,14 @@ impl Header {
         assert_eq!(out.len(), FIXED);
         out.extend_from_slice(&self.key_min);
         out.extend_from_slice(&self.key_max);
-        for (width, bytes) in s.widths.iter().zip(&self.bytes) {
-            out.extend_from_slice(&width.to_le_bytes());
+        for (ty, bytes) in s.columns.iter().zip(&self.bytes) {
+            let (kind, size) = match ty.kind {
+                Kind::Fixed(w) => (0, u32::from(w)),
+                Kind::Bytes(max) => (1, max),
+                Kind::String(max) => (2, max),
+            };
+            out.push(kind | u8::from(ty.nullable) << 7);
+            out.extend_from_slice(&size.to_le_bytes());
             out.extend_from_slice(&bytes.to_le_bytes());
         }
         for (group, chunks) in s.groups.iter().zip(&self.chunks) {
@@ -486,9 +569,21 @@ impl Header {
             return Err(Error::Corrupt("key, column and group bounds"));
         }
         let (key_min, key_max) = (c.take(key_min)?.to_vec(), c.take(key_max)?.to_vec());
-        let (mut widths, mut bytes) = (Vec::new(), Vec::new());
+        let (mut types, mut bytes) = (Vec::new(), Vec::new());
         for _ in 0..columns {
-            widths.push(c.u16()?);
+            let (byte, size) = (c.u8()?, c.u32()?);
+            let kind = match byte & 0x7f {
+                0 => Kind::Fixed(
+                    u16::try_from(size).map_err(|_| Error::Corrupt("a column's width"))?,
+                ),
+                1 => Kind::Bytes(size),
+                2 => Kind::String(size),
+                _ => return Err(Error::Corrupt("a column of a known kind")),
+            };
+            types.push(Type {
+                kind,
+                nullable: byte & 0x80 != 0,
+            });
             bytes.push(c.u64()?);
         }
         let (mut list, mut chunks) = (Vec::new(), Vec::new());
@@ -499,7 +594,7 @@ impl Header {
         }
         let schema = Schema {
             version,
-            widths,
+            columns: types,
             groups: list,
         };
         if key_min > key_max {
@@ -535,9 +630,10 @@ impl Header {
                     > u64::from(n) * CONTENT_SIZE as u64
             })
             // And the chunks are in the data blocks: a chunk of rows takes at
-            // least its version and, per column, an id and one value's bytes.
+            // least its version and the least of each column chunk.
             || header.schema.groups.iter().zip(&header.chunks).map(|(g, &n)| {
-                u64::from(n) * (1 + g.len() + header.schema.group_width(g)) as u64
+                let least: usize = g.iter().map(|&c| header.schema.column(c).least()).sum();
+                u64::from(n) * (1 + least) as u64
             }).sum::<u64>()
                 > u64::from(data_blocks) * CONTENT_SIZE as u64
         {
@@ -600,15 +696,17 @@ impl Header {
 
     /// The encoded values of `column`, of `group`, in a chunk of `rows`
     /// rows, ready to read one or all. It reads the chunk's version and the
-    /// codec ids and parameters of the columns before it, and skips their
-    /// data and dictionaries by their sizes; [`Column::touched`] counts them.
+    /// codec ids and parameters of the columns before it, and the last
+    /// offset of each String or Bytes column before it, and skips their
+    /// data, dictionaries and contents by their sizes; [`Values::touched`]
+    /// counts them.
     pub fn column<'a>(
         &self,
         group: usize,
         column: u16,
         rows: u32,
         chunk: &'a [u8],
-    ) -> Result<Column<'a>, Error> {
+    ) -> Result<Values<'a>, Error> {
         let s = &self.schema;
         let group = &s.groups[group];
         assert!(group.contains(&column), "a column of the group");
@@ -618,8 +716,7 @@ impl Header {
         let mut at = version(chunk)?;
         let mut touched = at;
         for &c in group {
-            let w = usize::from(s.widths[usize::from(c)]);
-            let (col, len) = Column::parse(&chunk[at..], rows as usize, w)?;
+            let (col, len) = Values::parse(&chunk[at..], rows as usize, s.column(c))?;
             if c == column {
                 col.count(touched);
                 return Ok(col);
@@ -631,11 +728,16 @@ impl Header {
     }
 
     /// Every row of the part, each its key and its values, from the content
-    /// of its blocks in order. `added` is appended to every row's values:
-    /// the defaults of the columns the table gained after the part was
-    /// written.
+    /// of its blocks in order. The values are as [`write`] takes them, with
+    /// the heap in column order, each slot's offset the heap's length before
+    /// its value, and a null's flag and slot zero. `added` goes after every
+    /// row's columns, before its heap: the defaults of the columns the table
+    /// gained after the part was written.
     // shortcut: every row in memory at once, which codecs let grow to
     // thousands of times the part's bytes; large parts want a streaming read.
+    // shortcut: `added` holds fixed-width columns only; a String or Bytes
+    // column added later needs its default's contents put in each heap, once
+    // the tree reads this format.
     pub fn rows(&self, blocks: &[&[u8]], added: &[u8]) -> Result<Rows, Error> {
         assert_eq!(blocks.len() as u64, self.block_count());
         let s = &self.schema;
@@ -694,7 +796,9 @@ impl Header {
         let width = s.width();
         out.iter_mut().for_each(|(_, v)| v.resize(width, 0));
         let offsets = s.offsets();
-        let (mut bytes, mut values) = (vec![0u64; s.widths.len()], Vec::new());
+        let (mut bytes, mut value) = (vec![0u64; s.columns.len()], Vec::new());
+        // Each String or Bytes column's values, row by row, for the heaps.
+        let mut contents: Vec<Vec<Option<&[u8]>>> = vec![Vec::new(); s.columns.len()];
         let mut k = u64::from(self.key_chunks);
         for (g, group) in s.groups.iter().enumerate() {
             let mut first = 0;
@@ -710,15 +814,27 @@ impl Header {
                 }
                 let mut at = version(chunk)?;
                 for &column in group {
-                    let w = usize::from(s.widths[usize::from(column)]);
-                    let (col, len) = Column::parse(&chunk[at..], rows, w)?;
+                    let (c, ty) = (usize::from(column), s.column(column));
+                    let (col, len) = Values::parse(&chunk[at..], rows, ty)?;
                     at += len;
-                    bytes[usize::from(column)] += len as u64;
-                    values.clear();
-                    col.decode(&mut values)?;
-                    let to = offsets[usize::from(column)];
-                    for (row, value) in out[first..first + rows].iter_mut().zip(values.chunks(w)) {
-                        row.1[to..to + w].copy_from_slice(value);
+                    bytes[c] += len as u64;
+                    for (r, row) in out[first..first + rows].iter_mut().enumerate() {
+                        let cell = &mut row.1[offsets[c]..][..ty.width()];
+                        let present = if ty.max().is_some() {
+                            let v = col.contents(r)?;
+                            contents[c].push(v);
+                            v.is_some()
+                        } else {
+                            value.clear();
+                            let present = col.get(r, &mut value)?;
+                            if present {
+                                cell[usize::from(ty.nullable)..].copy_from_slice(&value);
+                            }
+                            present
+                        };
+                        if ty.nullable {
+                            cell[0] = u8::from(present);
+                        }
                     }
                 }
                 if at != chunk.len() {
@@ -742,7 +858,21 @@ impl Header {
         {
             return Err(Error::Corrupt("ranges and statistics match the rows"));
         }
-        out.iter_mut().for_each(|(_, v)| v.extend_from_slice(added));
+        for (r, (_, v)) in out.iter_mut().enumerate() {
+            v.extend_from_slice(added);
+            let mut heap = 0u32;
+            for (c, ty) in s.columns.iter().enumerate() {
+                if let Some(Some(value)) = contents[c].get(r) {
+                    // The schema bounds a row, so its heap fits a `u32`.
+                    let len = value.len() as u32;
+                    let slot = offsets[c] + usize::from(ty.nullable);
+                    v[slot..slot + 4].copy_from_slice(&heap.to_le_bytes());
+                    v[slot + 4..slot + 8].copy_from_slice(&len.to_le_bytes());
+                    heap += len;
+                    v.extend_from_slice(value);
+                }
+            }
+        }
         Ok(out)
     }
 }
@@ -801,6 +931,6 @@ mod tests {
 
     #[test]
     fn the_limits_are_the_ones_document_01_gives() {
-        assert_eq!((BLOCKS_MAX, ENTRIES, CONTENT_SIZE), (4_644, 3_276, 131_040));
+        assert_eq!((BLOCKS_MAX, ENTRIES, CONTENT_SIZE), (4_516, 3_276, 131_040));
     }
 }

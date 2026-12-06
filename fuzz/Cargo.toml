@@ -140,3 +140,17 @@ path = "fuzz_targets/codec_dictionary.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "values_round_trip"
+path = "fuzz_targets/values_round_trip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "values_decode"
+path = "fuzz_targets/values_decode.rs"
+test = false
+doc = false
+bench = false

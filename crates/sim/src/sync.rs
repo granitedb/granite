@@ -155,8 +155,10 @@ pub const CRASH: Scenario = Scenario {
 
 /// Seeds of the sync scenarios' runs whose liveness checks were skipped, as
 /// failures that name the reason (`crate::recovery::exclusions`), so that a
-/// seed range counts them; a seed with none passes. It checks nothing more
-/// than [`SCENARIO`] and [`CRASH`] do.
+/// seed range counts them; and those whose lagging replica never adopted a
+/// checkpoint, or in [`CRASH`] adopted one and never crashed while it
+/// synced. A seed with none passes. It checks nothing more than
+/// [`SCENARIO`] and [`CRASH`] do.
 pub const EXCLUSIONS: Scenario = Scenario {
     name: "sync-exclusions",
     pool: 2 * replica::POOL,
@@ -183,6 +185,14 @@ pub const EXCLUSIONS: Scenario = Scenario {
                 if outcome.unread.is_some() && !outcome.unread_elsewhere {
                     let skipped = "a block whose only intact copy is down";
                     found.push(format!("{name}, {replicas} replicas: excluded: {skipped}"));
+                }
+                // What the runs exercised: the others are counted from these.
+                if outcome.adopted == 0 {
+                    found.push(format!("{name}, {replicas} replicas: note: never synced"));
+                } else if sync_crash > 0 && outcome.sync_crashes == 0 {
+                    found.push(format!(
+                        "{name}, {replicas} replicas: note: synced, no crash"
+                    ));
                 }
             }
         }

@@ -1443,8 +1443,9 @@ pub fn run_plan(
                         .filter_map(|j| group_replicas[j].as_ref().map(Replica::commit_min))
                         .max();
                     let past = executed.is_some_and(|op| op >= until);
-                    // At the latest when the faults stop, as a partition.
-                    if past || quiet {
+                    // At the latest when the faults stop, as a partition; with
+                    // none, once the others are past.
+                    if past || quiet && active {
                         lagging = None;
                         outcome.lagged_past = past;
                         fabric.set_faults(if quiet {

@@ -709,8 +709,9 @@ pub struct Outcome {
     pub lagged_past: bool,
     /// Whether each replica was up at the end.
     pub up: Vec<bool>,
-    /// Whether each replica was alive and syncing at the end.
-    pub syncing: Vec<bool>,
+    /// Whether each replica was alive at the end and still asking its peers
+    /// for a checkpoint to sync to (or adopting one), not loading one.
+    pub asking: Vec<bool>,
 }
 
 /// With [`Plan::corrupt`]: `block` of the state machines' blocks is
@@ -1600,10 +1601,10 @@ pub fn run_plan(
     let live = || (0..n).filter(|&i| faults.cut_off & 1 << i == 0);
     outcome.live = live().filter(|&i| group_replicas[i].is_some()).count();
     outcome.up = group_replicas.iter().map(Option::is_some).collect();
-    outcome.syncing = (0..n)
+    outcome.asking = (0..n)
         .map(|i| {
             let alive = faults.cut_off & 1 << i == 0;
-            alive && group_replicas[i].as_ref().is_some_and(Replica::syncing)
+            alive && (group_replicas[i].as_ref()).is_some_and(|r| r.syncing() && !r.fetching())
         })
         .collect();
     outcome.certain = live()
@@ -2087,14 +2088,16 @@ pub fn beyond_repair(copies: &[Held]) -> bool {
         .all(|c| matches!(c, Held::Absent | Held::Damaged))
 }
 
-/// Whether a live replica was still syncing at the end with fewer than a
-/// replication quorum of the other replicas alive: it adopts a checkpoint
-/// only once that many peers named it (document 02 section 5; document 02a,
-/// C6: one peer alone is never enough), so its log cannot be completed.
+/// Whether a live replica was still asking for a checkpoint to sync to at
+/// the end with fewer than a replication quorum of the other replicas
+/// alive: it adopts a checkpoint only once that many peers named it
+/// (document 02 section 5; document 02a, C6: one peer alone is never
+/// enough), so its log cannot be completed. One that loads a checkpoint
+/// needs any one peer per block, and is not excused.
 pub fn sync_without_quorum(outcome: &Outcome) -> bool {
     let n = outcome.executed.len();
     let others = outcome.live.saturating_sub(1);
-    outcome.syncing.iter().any(|&s| s) && others < n.div_ceil(2)
+    outcome.asking.iter().any(|&s| s) && others < n.div_ceil(2)
 }
 
 pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {

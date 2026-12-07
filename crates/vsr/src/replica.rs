@@ -3426,7 +3426,9 @@ fn window(op: u64) -> std::ops::RangeInclusive<u64> {
 fn sent(op: u64, body: &[u8]) -> Option<RangeInclusive<u64>> {
     let count = (body.len() / HEADER) as u64;
     let whole = window(op).count() as u64;
-    (count <= whole && (count > 0 || whole == 0)).then(|| op + 1 - count..=op)
+    let start = (op + 1).checked_sub(count)?;
+    let short = count < whole && !start.is_multiple_of(CHECKPOINT_INTERVAL);
+    (count <= whole && (count > 0 || whole == 0) && !short).then_some(start..=op)
 }
 
 /// Reads into `into` the headers of a do_view_change, start_view or headers
@@ -4835,7 +4837,12 @@ mod tests {
     fn a_view_change_body_holds_the_last_headers_of_the_log() {
         let body = |count: usize| vec![0; count * HEADER];
         assert_eq!(super::sent(100, &body(64)), Some(37..=100));
-        assert_eq!(super::sent(100, &body(10)), Some(91..=100));
+        assert_eq!(super::sent(970, &body(11)), Some(960..=970));
+        assert_eq!(
+            super::sent(100, &body(10)),
+            None,
+            "short, not from a checkpoint"
+        );
         assert_eq!(super::sent(3, &body(3)), Some(1..=3));
         assert!(super::sent(0, &body(0)).is_some_and(|ops| ops.is_empty()));
         assert_eq!(super::sent(100, &body(65)), None);

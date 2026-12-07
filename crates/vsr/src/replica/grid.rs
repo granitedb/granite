@@ -513,7 +513,7 @@ impl<S: StateMachine> Replica<'_, S> {
         let g = &mut self.grid;
         if g.resend.fire(now) {
             g.resend.stop();
-            self.grid_silent();
+            self.grid_silent(io);
         }
         if self.grid.scrub.fire(now) {
             self.grid.scrub.start(now);
@@ -523,19 +523,30 @@ impl<S: StateMachine> Replica<'_, S> {
     }
 
     /// The peer asked for a block did not answer within the resend timeout.
-    fn grid_silent(&mut self) {
+    fn grid_silent<I: Io>(&mut self, io: &mut I) {
         let g = &mut self.grid;
         // A peer is silent, so not every peer can answer in this round:
         // its "not available" answers may come from reads that failed
         // only this once, and are asked again. So may this replica's own
-        // read: the reads waiting for the block read it again, and queue
-        // it again if that fails, as a peer that is down may never answer.
+        // read, as a peer that is down may never answer: the reads waiting
+        // for the block read it again, or else the scrubber's slot does,
+        // and either queues it again if that fails.
         if let Some((reference, _)) = g.asked.take()
             && let Some(i) = g.queued(reference)
         {
             let waiting = (g.reads.iter()).any(|r| r.reference == reference && !r.submitted);
-            if waiting && !g.queue[i].installing {
+            let Damaged {
+                kind, installing, ..
+            } = g.queue[i];
+            if waiting && !installing {
                 g.queue.remove(i);
+            } else if !installing
+                && g.scrubbing.is_none()
+                && let Some(buffer) = self.pool.acquire()
+                && g.grid.read(io, reference, kind, buffer).is_ok()
+            {
+                g.queue.remove(i);
+                g.scrubbing = Some((reference, kind));
             } else {
                 g.queue[i].missing = 0;
             }
@@ -960,13 +971,37 @@ mod tests {
         assert_eq!(r.grid.asked, Some((reference, 1)), "replica 1 is down");
         put(&mut io, &pool, 2, &bytes);
         // The clocks of `Memory` stand still: the request times out here.
-        r.grid_silent();
+        r.grid_silent(&mut io);
         r.grid_pump(&mut io);
         drain(&mut io, &mut r);
         let (got, result) = r.take_read().expect("the read finished");
         assert_eq!(got, reference);
         assert_eq!(&result.unwrap().bytes()[..BLOCK_SIZE], bytes.as_slice());
         assert!(r.grid.queue.is_empty());
+    }
+
+    /// During the tour of a checkpoint the replica loads, the scrubber found
+    /// a block damaged once; no read waits on it, and the peer asked is down
+    /// for good. When the request times out, the replica reads its own copy
+    /// again, whole now, drops the block from repair, and the tour, and so
+    /// the sync, ends, rather than wait for a peer's scrubber.
+    #[test]
+    fn a_block_the_scrubber_found_is_read_again_when_a_peer_is_silent() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(24));
+        let mut io = Memory::new(&hub, Peer(0), zones(), 64, 0);
+        let mut r = replica(&mut io, &pool, 3);
+        r.sync = Some(super::super::Sync::Fetching);
+        r.grid.tour = Some(true);
+        let (bytes, reference) = block(2, 0xa5);
+        r.queue_repair(reference, BlockType::PartData); // As the scrubber does.
+        assert!(r.run(&mut io, Class::Repair));
+        assert_eq!(r.grid.asked, Some((reference, 1)), "replica 1 is down");
+        put(&mut io, &pool, 2, &bytes);
+        r.grid_silent(&mut io); // The request times out.
+        drain(&mut io, &mut r);
+        r.grid_pump(&mut io);
+        assert!(r.grid.queue.is_empty() && r.grid.scrubbing.is_none());
+        assert!(r.grid.tour.is_none() && r.sync.is_none(), "the sync ended");
     }
 
     /// A group of one has no peer to repair from: the read fails at once.

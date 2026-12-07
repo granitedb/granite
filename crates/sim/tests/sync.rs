@@ -239,10 +239,11 @@ fn commit_latency_while_a_peer_syncs_stays_within_ten_percent() {
     );
 }
 
-/// The liveness check excuses incomplete logs only while a replica syncs
-/// with fewer than a replication quorum of other replicas alive, as it
-/// adopts a checkpoint only once that many peers named it; with a quorum of
-/// them alive it still reports them, and the excuse has its own label.
+/// The liveness check excuses incomplete logs only while a replica asks for
+/// a checkpoint with fewer than a replication quorum of other replicas
+/// alive, as it adopts one only once that many peers named it; with a
+/// quorum of them alive it still reports them, and the excuse has its own
+/// label. A replica that loads a checkpoint is never excused.
 #[test]
 fn incomplete_logs_are_excused_only_for_a_sync_without_a_quorum_of_peers() {
     let mut outcome = Outcome {
@@ -252,7 +253,7 @@ fn incomplete_logs_are_excused_only_for_a_sync_without_a_quorum_of_peers() {
         recovered: Some(0),
         complete: None,
         up: vec![true; 3],
-        syncing: vec![false, false, true],
+        asking: vec![false, false, true],
         ..Outcome::default()
     };
     let reported = violation(&outcome, sync::FAULTS);
@@ -267,6 +268,11 @@ fn incomplete_logs_are_excused_only_for_a_sync_without_a_quorum_of_peers() {
         exclusions(&outcome, sync::FAULTS),
         ["syncing with fewer than a replication quorum of peers live"]
     );
+    // A replica that loads the checkpoint it adopted needs each block from
+    // any one peer: a stalled tour is reported, with one peer alive too.
+    outcome.asking = vec![false; 3];
+    assert!(violation(&outcome, sync::FAULTS).is_some(), "fetching");
+    assert!(exclusions(&outcome, sync::FAULTS).is_empty());
 }
 
 /// Seeds the seed gates once failed, each through its scenario: a
@@ -318,7 +324,7 @@ fn an_unfinished_read_is_excused_only_when_no_live_peer_holds_the_block() {
         recovered: Some(0),
         complete: Some(0),
         up: vec![true; 3],
-        syncing: vec![false; 3],
+        asking: vec![false; 3],
         unread: Some("replica 0 did not finish a read of block 3".into()),
         unread_excused: false,
         ..Outcome::default()
@@ -341,7 +347,7 @@ fn a_damaged_block_is_excused_only_when_no_live_peer_holds_it() {
         recovered: Some(0),
         complete: Some(0),
         up: vec![true; 3],
-        syncing: vec![false; 3],
+        asking: vec![false; 3],
         grid_damaged: Some("replica 1's grid does not hold block 62 as written".into()),
         damaged_excused: false,
         ..Outcome::default()

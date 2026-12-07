@@ -691,10 +691,26 @@ pub struct Outcome {
     /// a view-change quorum can start no view, by design.
     pub certain: usize,
     /// State syncs finished, and checkpoints adopted by them, summed over
-    /// the replicas; crashes of a syncing replica ([`Plan::sync_crash`]).
+    /// the replicas (one whose superblock update was durable when the
+    /// replica crashed counts as adopted); crashes of a syncing replica
+    /// ([`Plan::sync_crash`]).
     pub syncs: u64,
     pub adopted: u64,
     pub sync_crashes: u64,
+    /// Of those, the crashes while asking for a checkpoint, adopting one
+    /// (around the superblock update that is the commit point) and
+    /// fetching its blocks.
+    pub sync_crash_phases: [u64; 3],
+    /// The crash armed while the lagging replica adopted a checkpoint, in
+    /// [`Plan::sync_crash`] runs, if it fired: whether the checkpoint was
+    /// durable then (past the commit point), and how the replica went on.
+    pub adopt_crash: Option<(bool, AfterCrash)>,
+    /// Runs where that crash was armed and the sync went past adopting
+    /// first.
+    pub adopt_missed: u64,
+    /// Runs where that crash was armed and the replica crashed before it
+    /// adopted.
+    pub adopt_early: u64,
     /// sync_checkpoint messages the replicas received.
     pub sync_answers: u64,
     /// Checkpoints each replica took or synced to, compared with the
@@ -1144,6 +1160,12 @@ pub fn run_plan(
     };
     let mut lagging = plan.lag;
     let mut crashes = SplitMix64(seed ^ 0x5359_4e43);
+    // The targeted crash while adopting: armed once, with the checkpoint's
+    // op, then waiting for the restart to see how it went on.
+    let (mut adopt_armed, mut adopt_done, mut adopt_restart) = (false, false, None);
+    // The checkpoint the lagging replica adopted when it crashed, and
+    // whether that was the armed crash, until its disk is read.
+    let mut adopt_pending: Option<(u64, bool)> = None;
     sim.schedule(TICK, Event::Tick).expect("room");
     while sim.now() < duration && (active || crash_at.is_some() || outcome.left_normal.is_none()) {
         let now = sim.now();
@@ -1161,12 +1183,48 @@ pub fn run_plan(
                     continue;
                 }
                 loops[i].iterate(&mut nodes[i], replica);
+                if plan.sync_crash > 0 && plan.lag.is_some_and(|(r, _)| r == i) && !nodes[i].down()
+                {
+                    // Once per run, before quiet: a crash at a seed-drawn
+                    // write or fsync of the superblock update that adopts a
+                    // checkpoint. It is armed when the replica starts asking,
+                    // as an adoption runs its update within an iteration,
+                    // and an asking replica writes nothing else but a view
+                    // change's superblock update.
+                    let asking = replica.syncing() && !replica.fetching();
+                    match (asking, adopt_armed) {
+                        (true, false) if !adopt_done && !quiet => {
+                            (adopt_done, adopt_armed) = (true, true);
+                            let at = crashes.next_u64() % ADOPT_BOUNDARIES;
+                            nodes[i].crash_at_write(Some(u32::try_from(at).expect("small")));
+                            log.push(now, LogEvent::Note("adopt crash armed", at));
+                        }
+                        (false, true) => {
+                            nodes[i].crash_at_write(None);
+                            adopt_armed = false;
+                            outcome.adopt_missed += 1;
+                        }
+                        _ => {}
+                    }
+                }
                 if replica.status() != status[i] {
                     outcome.transitions[status[i] as usize][replica.status() as usize] += 1;
                     status[i] = replica.status();
                 }
                 if opening[i] && !replica.opening() {
                     opening[i] = false;
+                    // How the replica the armed crash hit while adopting
+                    // goes on: from the checkpoint it adopted, or not.
+                    if let Some(target) =
+                        adopt_restart.take_if(|_| plan.lag.is_some_and(|(r, _)| r == i))
+                        && let Some((_, after)) = outcome.adopt_crash.as_mut()
+                    {
+                        *after = if replica.checkpoint_op() >= target {
+                            AfterCrash::ResumedFetch
+                        } else {
+                            AfterCrash::RestartedSync
+                        };
+                    }
                     if !quiet {
                         nodes[i].disk.set_faults(faults.storage);
                     }
@@ -1320,6 +1378,7 @@ pub fn run_plan(
                     // An op whose only intact copy goes down with it.
                     let before = unrepairable(&group_replicas, faults);
                     let replica = group_replicas[i].take().expect("live");
+                    let adopting = replica.adopting();
                     let sole = before.is_none() && unrepairable(&group_replicas, faults).is_some();
                     outcome.sole_copies += u64::from(sole);
                     reads[i].clear();
@@ -1339,6 +1398,21 @@ pub fn run_plan(
                         storage,
                     );
                     log.push(now, LogEvent::Note("crash", i as u64));
+                    // A crash while adopting a checkpoint: once its superblock
+                    // update is durable, the checkpoint is adopted, though
+                    // the replica never got to load it. Writes it submitted
+                    // may still land, so the disk is read at its restart, or
+                    // at the end of the run.
+                    if let Some(target) = adopting
+                        && plan.lag.is_some_and(|(r, _)| r == i)
+                    {
+                        adopt_pending = Some((target, adopt_armed));
+                    }
+                    if plan.lag.is_some_and(|(r, _)| r == i) && adopt_armed {
+                        adopt_armed = false;
+                        // The armed crash, or another, came before the update.
+                        outcome.adopt_early += u64::from(adopting.is_none());
+                    }
                     if !faults.restart || lone_crash(i) || !restartable {
                         continue;
                     }
@@ -1476,6 +1550,10 @@ pub fn run_plan(
                     && !nodes[r].down()
                     && crashes.next_u64() % u64::from(storage::MILLION) < u64::from(plan.sync_crash)
                 {
+                    let replica = group_replicas[r].as_ref().expect("syncing");
+                    let phase = usize::from(replica.adopting().is_some())
+                        + 2 * usize::from(replica.fetching());
+                    outcome.sync_crash_phases[phase] += 1;
                     nodes[r].crash();
                     outcome.sync_crashes += 1;
                     log.push(sim.now(), LogEvent::Note("sync crash", r as u64));
@@ -1501,6 +1579,13 @@ pub fn run_plan(
                         let gap = views.is_ok_and(|(_, _, first, checkpoint)| {
                             head.max(checkpoint) + 1 < first
                         });
+                        if plan.lag.is_some_and(|(r, _)| r == i)
+                            && let Some((target, armed)) = adopt_pending.take()
+                        {
+                            let durable = views.is_ok_and(|(.., checkpoint)| checkpoint >= target);
+                            settled(&mut outcome, durable, armed);
+                            adopt_restart = armed.then_some(target);
+                        }
                         uncertain[i] = damaged || gap;
                         outcome.gap_restarts += u64::from(gap && !damaged);
                         nodes[i].restart();
@@ -1598,6 +1683,14 @@ pub fn run_plan(
     }
     outcome.trace = sim.trace();
     outcome.firings = firings.next_u64();
+    if let Some((r, _)) = plan.lag
+        && let Some((target, armed)) = adopt_pending
+    {
+        // Kept down.
+        nodes[r].disk.set_faults(storage::Faults::default());
+        let views = durable_views(&mut nodes[r].disk, identity(r as u8), pool);
+        settled(&mut outcome, views.is_ok_and(|(.., c)| c >= target), armed);
+    }
     let live = || (0..n).filter(|&i| faults.cut_off & 1 << i == 0);
     outcome.live = live().filter(|&i| group_replicas[i].is_some()).count();
     outcome.up = group_replicas.iter().map(Option::is_some).collect();
@@ -2062,6 +2155,30 @@ fn damage_head(disk: &mut Disk, head: u64, entry: bool) {
 }
 
 /// The checker's verdict on a run with `faults`: `None` if it holds.
+/// How a replica that crashed while it adopted a checkpoint went on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterCrash {
+    /// It was not restarted.
+    KeptDown,
+    /// It restarted from its old state, and syncs again.
+    RestartedSync,
+    /// It restarted from the adopted checkpoint, and fetches its blocks.
+    ResumedFetch,
+}
+
+/// A crash of the lagging replica while it adopted a checkpoint, `armed`
+/// or not, settled: the checkpoint was `durable` on its disk or not.
+fn settled(outcome: &mut Outcome, durable: bool, armed: bool) {
+    outcome.adopted += u64::from(durable);
+    if armed {
+        outcome.adopt_crash = Some((durable, AfterCrash::KeptDown));
+    }
+}
+
+/// Storage write and fsync boundaries of a superblock update: a write and
+/// an fsync of each of the four copies, each submitted and completed.
+const ADOPT_BOUNDARIES: u64 = 16;
+
 /// How a live replica holds a block on its disk at the end of a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Held {

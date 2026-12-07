@@ -2,9 +2,10 @@
 //! crate::replica with a replica partitioned from the start until the
 //! others have executed [`LAG_UNTIL`] ops, more than their WALs hold
 //! (document 01, `wal_slot_count`), so that it can catch up only by state
-//! sync; or until the faults stop, if the others get no further. Every replica checkpoints at each multiple of
-//! `checkpoint_interval_ops`; the state machines write grid blocks, and
-//! each checkpoint writes a root block that holds the whole state.
+//! sync; or until the faults stop, if the others get no further. Every
+//! replica checkpoints at each multiple of `checkpoint_interval_ops`; the
+//! state machines write grid blocks, and each checkpoint writes a root
+//! block that holds the whole state.
 //!
 //! Every fault is on: message faults, connection resets, symmetric and
 //! asymmetric partitions, process crashes at I/O boundaries with restarts,
@@ -12,7 +13,9 @@
 //! and misdirected writes, misdirected and failed reads, torn writes at a
 //! crash), within the bound of crate::storage. In [`CRASH`] the lagging
 //! replica also crashes, at random ticks while it syncs, up to
-//! `SYNC_CRASHES` times, and restarts.
+//! `SYNC_CRASHES` times, and once at a seed-drawn write or fsync of the
+//! superblock update that adopts a checkpoint, before or after its commit
+//! point; it restarts each time.
 //!
 //! Checked, besides what crate::replica and crate::grid_repair check:
 //! - Storage convergence (document 06): each time a replica takes or syncs
@@ -157,7 +160,7 @@ pub const CRASH: Scenario = Scenario {
 /// failures that name the reason (`crate::recovery::exclusions`), so that a
 /// seed range counts them; and those whose lagging replica never adopted a
 /// checkpoint, or in [`CRASH`] adopted one and never crashed while it
-/// synced. A seed with none passes. It checks nothing more than
+/// synced, or crashed while it synced, by phase. A seed with none passes. It checks nothing more than
 /// [`SCENARIO`] and [`CRASH`] do.
 pub const EXCLUSIONS: Scenario = Scenario {
     name: "sync-exclusions",
@@ -194,6 +197,28 @@ pub const EXCLUSIONS: Scenario = Scenario {
                 } else if sync_crash > 0 && outcome.sync_crashes == 0 {
                     found.push(format!(
                         "{name}, {replicas} replicas: note: synced, no crash"
+                    ));
+                }
+                if let Some((durable, after)) = outcome.adopt_crash {
+                    let half = if durable { "after" } else { "before" };
+                    found.push(format!(
+                        "{name}, {replicas} replicas: note: adopting crash {half} the commit \
+                         point, then {after:?}"
+                    ));
+                }
+                if outcome.adopt_missed > 0 {
+                    let note = "adopting crash armed, the sync went past adopting first";
+                    found.push(format!("{name}, {replicas} replicas: note: {note}"));
+                }
+                if outcome.adopt_early > 0 {
+                    let note = "adopting crash armed, a crash came before the adoption";
+                    found.push(format!("{name}, {replicas} replicas: note: {note}"));
+                }
+                if outcome.sync_crashes > 0 {
+                    let [asking, adopting, fetching] = outcome.sync_crash_phases;
+                    found.push(format!(
+                        "{name}, {replicas} replicas: note: crashes while syncing: asking \
+                         {asking}, adopting {adopting}, fetching {fetching}"
                     ));
                 }
             }

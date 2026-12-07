@@ -97,7 +97,7 @@ pub(super) struct GridRepair {
     /// block of this tour turned out unrepairable.
     tour: Option<bool>,
     /// Per replica: the block being read to answer its request_block.
-    serving: Vec<Option<Reference>>,
+    serving: Vec<Option<(Reference, bool)>>,
     /// The request_block in flight: the block and the peer asked.
     asked: Option<(Reference, u8)>,
     resend: Timeout,
@@ -473,14 +473,15 @@ impl<S: StateMachine> Replica<'_, S> {
             let to = g
                 .serving
                 .iter()
-                .position(|s| *s == Some(reference))
+                .position(|s| s.is_some_and(|(r, _)| r == reference))
                 .expect("a read in flight");
-            g.serving[to] = None;
+            let (_, silent) = g.serving[to].take().expect("a read in flight");
             let to = u8::try_from(to).expect("a replica index");
             let mut header = self.header(Command::Block);
             header.op = reference.address.into();
             let message = match result {
                 Ok(block) => self.message_with(&mut header, &block.bytes()[..BLOCK_SIZE]),
+                Err(_) if silent => None,
                 Err(_) => self.message_with(&mut header, &reference.checksum.to_le_bytes()),
             };
             if let Some(message) = message
@@ -669,20 +670,21 @@ impl<S: StateMachine> Replica<'_, S> {
             checksum: u128::from_le_bytes(request[..CHECKSUM].try_into().expect("16 bytes")),
         };
         // Not yet executed as far as the asker, or the state machine's block
-        // not yet written: this replica may still write the block. A syncing
-        // replica executes nothing until its sync ends, which may wait for
-        // the asker's blocks, so it answers with what it holds now.
+        // not yet written: this replica may still write the block, so it
+        // answers only with the block, whole, never "not available". A
+        // syncing replica executes nothing until its sync ends, which may
+        // wait for the asker's blocks, so it answers either way.
         let executing = self.commit_min < header.commit.get() && self.sync.is_none();
-        let behind = executing || self.grid.writing();
+        let silent = executing || self.grid.writing();
         let g = &mut self.grid;
         let idle = g.serving[usize::from(to)].is_none() && !g.grid.writing(address);
-        if to == self.config.replica || !(1..=blocks).contains(&address) || !idle || behind {
+        if to == self.config.replica || !(1..=blocks).contains(&address) || !idle {
             return; // It asks again.
         }
         if let Some(buffer) = self.pool.acquire()
             && g.grid.read(io, reference, kind, buffer).is_ok()
         {
-            g.serving[usize::from(to)] = Some(reference);
+            g.serving[usize::from(to)] = Some((reference, silent));
         }
     }
 
@@ -1022,20 +1024,21 @@ mod tests {
     }
 
     /// A replica that has executed fewer ops than the asker may not have
-    /// written the block yet: it does not answer, so it never says "not
-    /// available" for a block it is about to hold.
+    /// written the block yet: it never says "not available" for a block it
+    /// is about to hold, but it answers with one it holds whole, so that a
+    /// replica that cannot catch up still gives what it has.
     #[test]
-    fn a_replica_behind_the_asker_does_not_answer() {
+    fn a_replica_behind_the_asker_answers_only_with_the_block() {
         let (hub, pool) = (Hub::new(), MessagePool::new(24));
         let mut io = Memory::new(&hub, Peer(0), zones(), 64, 0);
         let mut r = replica(&mut io, &pool, 3);
-        let (_, reference) = block(2, 1);
+        let (bytes, reference) = block(2, 1);
         let body = [
             reference.checksum.to_le_bytes().as_slice(),
             &[BlockType::PartData as u8],
         ]
         .concat();
-        for (commit, serves) in [(1, false), (0, true)] {
+        let ask = |r: &mut Replica<'_, Noop>, io: &mut Memory, commit: u64| {
             let mut header = Header::new_zeroed();
             header.cluster = CLUSTER.into();
             header.group = GROUP.into();
@@ -1045,9 +1048,20 @@ mod tests {
             header.op = 2u64.into();
             header.commit = commit.into();
             header.seal(&body);
-            r.receive(&mut io, &[header.as_bytes(), &body].concat());
-            assert_eq!(r.grid.serving[1].is_some(), serves, "commit {commit}");
-        }
+            r.receive(io, &[header.as_bytes(), &body].concat());
+            assert!(
+                r.grid.serving[1].is_some(),
+                "commit {commit}: it reads the block"
+            );
+            drain(io, r);
+            r.sent(Command::Block)
+        };
+        // Not held: behind, it stays silent; level, it says "not available".
+        assert_eq!(ask(&mut r, &mut io, 1), 0);
+        assert_eq!(ask(&mut r, &mut io, 0), 1);
+        // Held whole: behind, it answers with the block.
+        put(&mut io, &pool, 2, &bytes);
+        assert_eq!(ask(&mut r, &mut io, 1), 2);
     }
 
     /// The caller's reads are bounded: one past [`READS_MAX`] is refused.

@@ -285,7 +285,12 @@ fn incomplete_logs_are_excused_only_for_a_sync_without_a_quorum_of_peers() {
 /// after the faults stopped (sync-crash 372); a block whose only intact
 /// copy went down with its replica (sync 853); a read
 /// that failed once, its block then asked only of peers, one of them down
-/// for good (sync-crash 1461, sync 1226).
+/// for good (sync-crash 1461, sync 1226); a replica at op 0 whose
+/// primary's commit stayed within a WAL of it while its head did not (sync
+/// 1874); a block asked of a replica behind the asker that held it whole
+/// and stayed silent (sync-crash 1022); a lagging replica that became the
+/// new primary of a view change while it asked, then adopted a checkpoint
+/// past the log its view change selected (sync 253).
 #[test]
 fn seeds_that_once_failed_pass() {
     let cases = [
@@ -298,6 +303,9 @@ fn seeds_that_once_failed_pass() {
         (sync::CRASH, 1461),
         (sync::SCENARIO, 853),
         (sync::SCENARIO, 1226),
+        (sync::SCENARIO, 1874),
+        (sync::CRASH, 1022),
+        (sync::SCENARIO, 253),
     ];
     let pool = MessagePool::new(sync::SCENARIO.pool);
     for (scenario, seed) in cases {

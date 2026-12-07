@@ -1083,6 +1083,17 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         matches!(self.sync, Some(Sync::Fetching))
     }
 
+    /// The op of the checkpoint a quorum named that the replica makes
+    /// durable, while it does: the superblock update that is the sync's
+    /// commit point, or the wait for the old state to settle before it.
+    pub fn adopting(&self) -> Option<u64> {
+        let Some(Sync::Adopting(named)) = self.sync else {
+            return None;
+        };
+        let target = self.answers[named.trailing_zeros() as usize].expect("named");
+        Some(target.header.op.get())
+    }
+
     /// State syncs finished, and checkpoints adopted from peers.
     pub fn syncs(&self) -> (u64, u64) {
         (self.syncs, self.adopted)
@@ -1651,7 +1662,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         }
         if current {
             self.commit_max = self.commit_max.max(header.commit.get());
-            self.lags(self.commit_max);
+            self.lags(self.commit_max.max(header.op.get()));
             // Executing first makes room for this prepare.
             self.execute(io);
         }
@@ -2576,7 +2587,20 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// first of `headers`.
     fn agree(&self, headers: &[Header]) -> Option<u64> {
         let Some(first) = headers.first() else {
-            assert_eq!(self.commit_min, 0, "an executed op is in every later log");
+            assert_eq!(
+                self.commit_min,
+                0,
+                "an executed op is in every later log: replica {} ({:?} in view {}, log \
+                 {}..={}, sync {}) got no headers; start_view {:?}, target {:?}",
+                self.config.replica,
+                self.status,
+                self.view,
+                self.log_start,
+                self.op,
+                self.sync.is_some(),
+                self.start_view,
+                self.target_key,
+            );
             return Some(0);
         };
         let below = first.op.get() - 1;
@@ -2694,7 +2718,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             self.dropped[Dropped::Invalid as usize] += 1;
             return;
         }
-        self.lags(commit);
+        self.lags(op);
         if op < self.commit_min {
             // Sent before this replica loaded a later checkpoint by state
             // sync: the primary's log has gone past it since.
@@ -4732,6 +4756,30 @@ mod tests {
         r
     }
 
+    /// A backup at op 0 learns from a prepare of its view's primary that the
+    /// primary's head is past a WAL's worth of ops after its log, while the
+    /// commit is not: the op after its log is outside the primary's WAL, and
+    /// it asks for a checkpoint. A head one WAL ahead is still in reach.
+    #[test]
+    fn a_backup_whose_primary_heads_past_its_wal_asks_for_a_checkpoint() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(16));
+        for (head, asks) in [(SLOTS, false), (SLOTS + 1, true)] {
+            let mut io = Memory::new(&hub, Peer(2), zones(), 64, 2);
+            let config = Config {
+                cluster: CLUSTER,
+                group: GROUP,
+                replica: 2,
+                peers: (0..3).map(Peer).collect(),
+            };
+            let mut r = Replica::new(&mut io, config, Noop, &pool);
+            drain(&mut io, &mut r);
+            r.receive(&mut io, &prepare(head, 7, &[]));
+            drain(&mut io, &mut r);
+            assert_eq!(r.commit_max, 0, "the commit is below the head");
+            assert_eq!(matches!(r.sync, Some(Sync::Asking)), asks, "head {head}");
+        }
+    }
+
     /// A sync_checkpoint from `from` naming the checkpoint whose op's
     /// prepare is `checkpoint`.
     fn sync_checkpoint(from: u8, checkpoint: &[u8]) -> Vec<u8> {
@@ -4739,6 +4787,40 @@ mod tests {
         body.resize(SYNC_BODY, 0);
         let op = Header::decode(checkpoint).unwrap().op.get();
         sent(from, Command::SyncCheckpoint, 0, op, 0, &body)
+    }
+
+    /// A lagging replica that becomes the new primary of a view change while
+    /// it asks for a checkpoint adopts none, even one both peers name: the
+    /// view change gives way. As a backup of the next view, it adopts it.
+    #[test]
+    fn a_lagging_new_primary_adopts_no_checkpoint_until_it_is_a_backup() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(32));
+        let mut io = Memory::new(&hub, Peer(2), zones(), 64, 2);
+        let mut r = lagging(&mut io, &pool);
+        let votes = |r: &mut Replica<'_, Noop>, io: &mut Memory, view: u32| {
+            for from in [0, 1] {
+                r.receive(io, &sent(from, Command::StartViewChange, view, 0, 0, &[]));
+                drain(io, r);
+            }
+            assert_eq!((r.view(), r.status()), (view, Status::ViewChange));
+        };
+        votes(&mut r, &mut io, 2);
+        assert_eq!(r.primary(), 2, "the new primary of view 2");
+        let checkpoint = prepare(CHECKPOINT_INTERVAL, 5, b"c");
+        for from in [0, 1] {
+            r.receive(&mut io, &sync_checkpoint(from, &checkpoint));
+            drain(&mut io, &mut r);
+        }
+        assert!(matches!(r.sync, Some(Sync::Asking)), "it goes on asking");
+        assert_eq!((r.checkpoint_op(), r.syncs()), (0, (0, 0)));
+        votes(&mut r, &mut io, 3);
+        assert_eq!(r.primary(), 0, "a backup of view 3");
+        r.receive(&mut io, &sync_checkpoint(0, &checkpoint));
+        drain(&mut io, &mut r);
+        assert_eq!(
+            (r.checkpoint_op(), r.syncs()),
+            (CHECKPOINT_INTERVAL, (1, 1))
+        );
     }
 
     /// A lagging backup of 3 takes a checkpoint only once both other

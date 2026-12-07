@@ -40,26 +40,25 @@ use crate::state_machine::StateMachine;
 const REFERENCE: usize = 8 + CHECKSUM;
 
 impl<S: StateMachine> Replica<'_, S> {
-    /// The primary has committed op `commit`: past a WAL's worth of ops
-    /// after the log, the ops this replica needs are outside every WAL, and
-    /// it syncs.
-    pub(super) fn lags(&mut self, commit: u64) {
-        if commit > self.op + SLOTS {
+    /// The primary's log reaches op `op`, its commit or its head: past a
+    /// WAL's worth of ops after this replica's log, the op after the log is
+    /// outside the primary's WAL, and the replica syncs. A quorum that names
+    /// a checkpoint no further than its log ends the sync again.
+    pub(super) fn lags(&mut self, op: u64) {
+        if op > self.op + SLOTS {
             self.start_sync();
         }
     }
 
     /// Starts asking the peers for their latest checkpoint, unless syncing
-    /// already. A primary, or a new primary in its view change, never syncs:
-    /// a view change whose new primary lags gives way to the next view.
+    /// already. A primary, or a new primary in its view change, never starts
+    /// a sync, nor adopts a checkpoint in one begun before ([`Self::leads`]).
     pub(super) fn start_sync(&mut self) {
-        let new_primary =
-            self.status == Status::ViewChange && self.primary() == self.config.replica;
         let status = matches!(
             self.status,
             Status::Normal | Status::ViewChange | Status::RecoveringHead
         );
-        if self.sync.is_some() || !status || self.is_primary() || new_primary {
+        if self.sync.is_some() || !status || self.leads() {
             return;
         }
         self.sync = Some(Sync::Asking);
@@ -119,6 +118,9 @@ impl<S: StateMachine> Replica<'_, S> {
             self.unavailable_peers = 0;
             return self.execute(io);
         }
+        if self.leads() {
+            return; // It goes on asking, and adopts as a backup.
+        }
         self.sync = Some(Sync::Adopting(named));
         self.adopt_checkpoint(io);
     }
@@ -132,8 +134,8 @@ impl<S: StateMachine> Replica<'_, S> {
             return;
         };
         let target = self.answers[named.trailing_zeros() as usize].expect("named");
-        if self.persisting || self.checkpointing.is_some() || !self.grid.idle() || !self.wal.idle()
-        {
+        let busy = self.persisting || self.checkpointing.is_some();
+        if busy || !self.grid.idle() || !self.wal.idle() || self.leads() {
             return; // Retried on the next completion or tick.
         }
         assert!(
@@ -171,6 +173,14 @@ impl<S: StateMachine> Replica<'_, S> {
         self.persisting = true;
     }
 
+    /// Whether the replica is the primary of its view, or the new primary of
+    /// its view change: it adopts no checkpoint then, as a view change whose
+    /// new primary lags gives way to the next view, where it is a backup.
+    fn leads(&self) -> bool {
+        self.primary() == self.config.replica
+            && matches!(self.status, Status::Normal | Status::ViewChange)
+    }
+
     /// The highest op the replica may have acknowledged, or holds.
     fn held(&self) -> u64 {
         self.op.max(self.written).max(self.acknowledged)
@@ -203,6 +213,7 @@ impl<S: StateMachine> Replica<'_, S> {
         // primary's log has gone past it, and is asked for again.
         if self.target.last().is_some_and(|h| h.op.get() < op) {
             self.target.clear();
+            self.target_key = None;
             self.start_view = None;
         }
         if (self.log_headers.front())

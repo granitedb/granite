@@ -4837,7 +4837,8 @@ mod tests {
     fn a_view_change_body_holds_the_last_headers_of_the_log() {
         let body = |count: usize| vec![0; count * HEADER];
         assert_eq!(super::sent(100, &body(64)), Some(37..=100));
-        assert_eq!(super::sent(970, &body(11)), Some(960..=970));
+        let c = CHECKPOINT_INTERVAL;
+        assert_eq!(super::sent(c + 10, &body(11)), Some(c..=c + 10));
         assert_eq!(
             super::sent(100, &body(10)),
             None,

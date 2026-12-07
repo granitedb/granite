@@ -87,7 +87,7 @@ use zerocopy::IntoBytes;
 use crate::network::{self, Fabric, Latency, Nic};
 use crate::node;
 use crate::node::Skew;
-use crate::runner::{Event as LogEvent, Failure, Log, Scenario};
+use crate::runner::{Event as LogEvent, Failure, HANG, Log, Scenario};
 use crate::scheduler::REALTIME_START;
 use crate::storage::{self, Disk, FaultKind, Group};
 use crate::{Node, Scheduler};
@@ -1170,9 +1170,16 @@ pub fn run_plan(
     while sim.now() < duration && (active || crash_at.is_some() || outcome.left_normal.is_none()) {
         let now = sim.now();
         // Iterate every loop, then again while any node has a completion due.
-        let mut first = true;
+        let (mut first, mut rounds) = (true, 0);
         while first || ready(&nodes, faults).is_some_and(|at| at <= now) {
             first = false;
+            // Work that keeps coming due at one time, the clock never
+            // moving, fails the run as hung, as a stalled log does.
+            rounds += 1;
+            assert!(
+                rounds < ROUNDS_MAX,
+                "{HANG}: {rounds} rounds of the event loops at {now} ns without the clock moving"
+            );
             for i in 0..n {
                 let Some(replica) = group_replicas[i].as_mut() else {
                     continue;
@@ -2174,6 +2181,10 @@ fn settled(outcome: &mut Outcome, durable: bool, armed: bool) {
         outcome.adopt_crash = Some((durable, AfterCrash::KeptDown));
     }
 }
+
+/// Rounds of the event loops at one virtual time after which a run is hung:
+/// far more than the completions any instant brings.
+const ROUNDS_MAX: u64 = 100_000;
 
 /// Storage write and fsync boundaries of a superblock update: a write and
 /// an fsync of each of the four copies, each submitted and completed.

@@ -27,6 +27,7 @@
 //!   after the one it synced to, or synced to that one: its grid then
 //!   matched the others'.
 
+use crate::recovery::exclusions;
 use crate::replica::{self, FAULT_DURATION, Faults, Outcome, Plan, ids, run_plan, violation};
 use crate::runner::{Event as LogEvent, Failure, Scenario};
 use crate::storage;
@@ -150,4 +151,47 @@ pub const CRASH: Scenario = Scenario {
         )
     },
     run: |seed, log, pool| runs(seed, SYNC_CRASH, log, pool),
+};
+
+/// Seeds of the sync scenarios' runs whose liveness checks were skipped, as
+/// failures that name the reason (`crate::recovery::exclusions`), so that a
+/// seed range counts them; a seed with none passes. It checks nothing more
+/// than [`SCENARIO`] and [`CRASH`] do.
+pub const EXCLUSIONS: Scenario = Scenario {
+    name: "sync-exclusions",
+    pool: 2 * replica::POOL,
+    swarm: |seed| {
+        format!(
+            "{}; and with crashes while it syncs",
+            (SCENARIO.swarm)(seed)
+        )
+    },
+    run: |seed, log, pool| {
+        let (cluster, group) = ids(seed);
+        let mut found = Vec::new();
+        for (name, sync_crash) in [("sync", 0), ("sync-crash", SYNC_CRASH)] {
+            for replicas in [3, 5] {
+                log.push(0, LogEvent::Note("replicas", u64::from(replicas)));
+                let plan = plan(replicas, sync_crash);
+                let outcome = run_plan(seed, replicas, cluster, group, FAULTS, plan, pool, log);
+                if let Some(message) = verdict(&outcome, replicas) {
+                    found.push(format!("{name}, {replicas} replicas: violation: {message}"));
+                }
+                for skipped in exclusions(&outcome, FAULTS) {
+                    found.push(format!("{name}, {replicas} replicas: excluded: {skipped}"));
+                }
+                if outcome.unread.is_some() && !outcome.unread_elsewhere {
+                    let skipped = "a block whose only intact copy is down";
+                    found.push(format!("{name}, {replicas} replicas: excluded: {skipped}"));
+                }
+            }
+        }
+        if found.is_empty() {
+            return Ok(());
+        }
+        Err(Failure {
+            checker: "sync-exclusions: the liveness checks the sync scenarios skipped",
+            message: found.join("; "),
+        })
+    },
 };

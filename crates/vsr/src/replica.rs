@@ -1061,9 +1061,10 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     }
 
     /// The durable checkpoint as the superblock names it: its op's prepare
-    /// header and where its state lies in the grid.
+    /// header and where its state lies in the grid. None before the first,
+    /// or while the superblock is being opened.
     pub fn checkpoint(&self) -> Option<(Header, superblock::Checkpoint)> {
-        let record = self.superblock.record().expect("open");
+        let record = self.superblock.record()?;
         let header = record.vsr.checkpoint_header.as_ref()?;
         Some((*Header::decode(header).expect("written"), record.checkpoint))
     }
@@ -1256,9 +1257,19 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     }
 
     /// The ops of the last [`VIEW_HEADERS`] headers of a log whose head is
-    /// `op`, from the start of the log at most.
+    /// `op`, from the start of the log at most, or from a checkpoint op
+    /// after that whose header starts those held: a peer whose log starts
+    /// at that checkpoint sent them, and holds none before it.
     fn window(&self, op: u64) -> RangeInclusive<u64> {
-        (*window(op).start()).max(self.log_start)..=op
+        let first = (*window(op).start()).max(self.log_start);
+        let held = (first..=op)
+            .rev()
+            .take_while(|&k| self.log_header(k).is_some())
+            .last();
+        match held {
+            Some(start) if start > first && start.is_multiple_of(CHECKPOINT_INTERVAL) => start..=op,
+            _ => first..=op,
+        }
     }
 
     /// Whether a read found the slot of op `op`, which this replica holds,
@@ -1654,8 +1665,10 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if op <= self.op {
             // A resend or a duplicate: acknowledge again what is durable.
             // This log is a prefix of the primary's, so whoever sent it, a
-            // prepare this replica holds is the primary's at that op.
-            if self.checksum_at(op) == Some(checksum) && op <= self.durable {
+            // prepare this replica holds is the primary's at that op. Up to
+            // the checkpoint its log starts from, it holds none.
+            let held = self.log_start < op && op <= self.durable;
+            if held && self.checksum_at(op) == Some(checksum) {
                 self.acknowledge(io, op);
             }
         } else if named == Some(false) || !current && named.is_none() {
@@ -2175,9 +2188,19 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         record.vsr.log_view = self.log_view;
         record.vsr.headers.clear();
         for op in self.window(self.log_op()) {
-            let h = self
-                .log_header(op)
-                .expect("the log's last headers are held");
+            let Some(h) = self.log_header(op) else {
+                panic!(
+                    "the log's last headers are held: replica {} lacks the header of op {op}, \
+                     log {}..={} then headers {:?}..={:?}, status {:?}, sync {}",
+                    self.config.replica,
+                    self.log_start,
+                    self.op,
+                    self.log_headers.front().map(|h| h.op.get()),
+                    self.log_headers.back().map(|h| h.op.get()),
+                    self.status,
+                    self.sync.is_some(),
+                );
+            };
             record
                 .vsr
                 .headers
@@ -2936,13 +2959,23 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if to == self.config.replica || op == 0 || !self.view_durable() {
             return;
         }
-        if op < self.wal_first() {
+        // Up to the checkpoint its log starts from, its WAL may still hold
+        // the prepares of the log before, which a peer that has not reached
+        // that checkpoint needs: served by checksum, as the WAL holds them.
+        let before = op <= self.log_start;
+        let old = before
+            && self
+                .wal
+                .header_of(op)
+                .is_some_and(|h| h.checksum.get() == checksum);
+        if before && !old || !before && op < self.wal_first() {
             return self.not_available(io, to, op);
         }
         if self.is_faulty(op) {
             return; // A damaged slot neither answers nor nacks.
         }
-        if self.kept(op, checksum) || op <= self.op && self.checksum_at(op) == Some(checksum) {
+        let held = old || op <= self.op && self.checksum_at(op) == Some(checksum);
+        if self.kept(op, checksum) || held {
             if let Some(i) = self.index(op) {
                 let message = self.pipeline[i].message.clone();
                 return self.send(io, to, &message);

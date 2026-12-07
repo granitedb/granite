@@ -3,7 +3,8 @@
 
 use granite_base::constants::FORMAT;
 use granite_io::message_pool::MessagePool;
-use granite_sim::replica::{Faults, MILLISECOND, Outcome, POOL, Plan, ids, run_plan};
+use granite_sim::recovery::exclusions;
+use granite_sim::replica::{Faults, MILLISECOND, Outcome, POOL, Plan, ids, run_plan, violation};
 use granite_sim::runner::{Log, Scenario};
 use granite_sim::sync::{self, REQUESTS};
 
@@ -166,7 +167,9 @@ fn a_few_seeds_of_each_scenario_hold_and_sync() {
             "{name}: {runs} runs, {lagged} lagged past the WALs, {synced} synced, {crashes} \
              crashes while syncing, {converged} checkpoints converged"
         );
-        assert!(2 * lagged >= runs && synced >= lagged, "{name}");
+        // The lag may also end when the faults stop, and the replica then
+        // syncs as well if the others went past the WALs meanwhile.
+        assert!(2 * synced >= runs && synced >= lagged, "{name}");
         assert!(converged > 0, "{name}");
         assert_eq!(crashes > 0, sync_crash > 0, "{name}");
     }
@@ -174,11 +177,11 @@ fn a_few_seeds_of_each_scenario_hold_and_sync() {
 }
 
 /// Gate: commit latency on the healthy replicas while a peer syncs stays
-/// within 10% of the latency with that peer kept out. Over the same seeds,
-/// the commit latency p99 at the primary over the ops prepared after
-/// replica 2 is let in, past the WAL, is compared with the same seeds with
-/// it never let in, in the simulator's latency model
-/// (`Latency::DATA_CENTER`).
+/// within 10% of the latency with that peer kept out. Replica 2 is let in
+/// once the others have executed past the WAL (`sync::LAG_UNTIL`); over the
+/// same seeds, the commit latency p99 at the primary over the ops prepared
+/// after that moment is compared with the same seeds with it never let in,
+/// in the simulator's latency model (`Latency::DATA_CENTER`).
 #[test]
 fn commit_latency_while_a_peer_syncs_stays_within_ten_percent() {
     const SEEDS: u64 = 16;
@@ -186,16 +189,33 @@ fn commit_latency_while_a_peer_syncs_stays_within_ten_percent() {
     let mut latencies = [Vec::new(), Vec::new()];
     let mut repaired = 0;
     for seed in 0..SEEDS {
-        for (k, release) in [None, Some(RELEASE)].into_iter().enumerate() {
-            let (faults, plan) = behind(release);
-            let outcome = run(seed, 3, faults, plan, &pool);
-            assert_eq!(outcome.broken, None, "seed {seed}");
-            assert_eq!(outcome.adopted, k as u64, "seed {seed}");
-            repaired += outcome.grid_repaired;
-            let after = outcome
-                .commit_latencies
-                .iter()
-                .filter(|(at, _)| *at >= RELEASE);
+        let (faults, plan) = behind(None);
+        let lag = Plan {
+            lag: Some((2, sync::LAG_UNTIL)),
+            ..plan
+        };
+        let syncing = run(
+            seed,
+            3,
+            Faults {
+                cut_off: 0,
+                ..faults
+            },
+            lag,
+            &pool,
+        );
+        let out = run(seed, 3, faults, plan, &pool);
+        assert_eq!(
+            (&syncing.broken, &out.broken),
+            (&None, &None),
+            "seed {seed}"
+        );
+        assert!(syncing.lagged_past, "seed {seed}");
+        assert_eq!((syncing.adopted, out.adopted), (1, 0), "seed {seed}");
+        repaired += syncing.grid_repaired;
+        let since = syncing.lag_ended.expect("let in");
+        for (k, outcome) in [out, syncing].iter().enumerate() {
+            let after = (outcome.commit_latencies.iter()).filter(|(at, _)| *at >= since);
             latencies[k].extend(after.map(|&(_, latency)| latency));
         }
     }
@@ -215,4 +235,90 @@ fn commit_latency_while_a_peer_syncs_stays_within_ten_percent() {
         syncing * 10 < out * 11,
         "p99 {syncing} ns while syncing, {out} ns without"
     );
+}
+
+/// The liveness check excuses incomplete logs only while a replica syncs
+/// with fewer than a replication quorum of other replicas alive, as it
+/// adopts a checkpoint only once that many peers named it; with a quorum of
+/// them alive it still reports them, and the excuse has its own label.
+#[test]
+fn incomplete_logs_are_excused_only_for_a_sync_without_a_quorum_of_peers() {
+    let mut outcome = Outcome {
+        executed: vec![Vec::new(); 3],
+        live: 3,
+        certain: 3,
+        recovered: Some(0),
+        complete: None,
+        up: vec![true; 3],
+        syncing: vec![false, false, true],
+        ..Outcome::default()
+    };
+    let reported = violation(&outcome, sync::FAULTS);
+    assert!(
+        reported.is_some_and(|m| m.contains("not complete and identical")),
+        "replica 2 has both peers alive and syncs"
+    );
+    assert!(exclusions(&outcome, sync::FAULTS).is_empty());
+    outcome.live = 2;
+    assert_eq!(violation(&outcome, sync::FAULTS), None, "one peer alive");
+    assert_eq!(
+        exclusions(&outcome, sync::FAULTS),
+        ["syncing with fewer than a replication quorum of peers live"]
+    );
+}
+
+/// Seeds the seed gates once failed, each through its scenario: a
+/// replica's checkpoint asked for while its superblock was opening (sync
+/// 1050); a resent prepare at the checkpoint op acknowledged again (sync
+/// 678); headers from a peer whose log starts at a checkpoint, then the
+/// prepares before that checkpoint only its WAL still held (sync 1219); a
+/// lagging replica with one peer alive (sync 1028); a block asked of a
+/// syncing replica, which stayed silent (sync-crash 415); a sync crash
+/// after the faults stopped (sync-crash 372); a block whose only intact
+/// copy went down with its replica (sync-crash 1461).
+#[test]
+fn seeds_that_once_failed_pass() {
+    let cases = [
+        (sync::SCENARIO, 1050),
+        (sync::SCENARIO, 678),
+        (sync::SCENARIO, 1219),
+        (sync::SCENARIO, 1028),
+        (sync::CRASH, 415),
+        (sync::CRASH, 372),
+        (sync::CRASH, 1461),
+    ];
+    let pool = MessagePool::new(sync::SCENARIO.pool);
+    for (scenario, seed) in cases {
+        let mut log = Log::new(0);
+        let failure = (scenario.run)(seed, &mut log, &pool).err();
+        assert_eq!(
+            failure.map(|f| f.message),
+            None,
+            "{} seed {seed}",
+            scenario.name
+        );
+    }
+}
+
+/// An unfinished grid read is reported when another live replica holds the
+/// block intact, as repair could have finished it; only when no live
+/// replica does, the only intact copy being down, is it excused.
+#[test]
+fn an_unfinished_read_is_excused_only_when_no_live_peer_holds_the_block() {
+    let mut outcome = Outcome {
+        executed: vec![Vec::new(); 3],
+        live: 3,
+        certain: 3,
+        recovered: Some(0),
+        complete: Some(0),
+        up: vec![true; 3],
+        syncing: vec![false; 3],
+        unread: Some("replica 0 did not finish a read of block 3".into()),
+        unread_elsewhere: true,
+        ..Outcome::default()
+    };
+    let reported = violation(&outcome, sync::FAULTS);
+    assert!(reported.is_some_and(|m| m.contains("did not finish a read")));
+    outcome.unread_elsewhere = false;
+    assert_eq!(violation(&outcome, sync::FAULTS), None);
 }

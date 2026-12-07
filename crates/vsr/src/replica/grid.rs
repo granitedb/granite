@@ -481,10 +481,6 @@ impl<S: StateMachine> Replica<'_, S> {
             header.op = reference.address.into();
             let message = match result {
                 Ok(block) => self.message_with(&mut header, &block.bytes()[..BLOCK_SIZE]),
-                // A syncing replica may still fetch the block: it never
-                // answers "not available", as two replicas loading
-                // checkpoints at once may each hold what the other lacks.
-                Err(_) if self.sync.is_some() => None,
                 Err(_) => self.message_with(&mut header, &reference.checksum.to_le_bytes()),
             };
             if let Some(message) = message
@@ -649,8 +645,11 @@ impl<S: StateMachine> Replica<'_, S> {
             checksum: u128::from_le_bytes(request[..CHECKSUM].try_into().expect("16 bytes")),
         };
         // Not yet executed as far as the asker, or the state machine's block
-        // not yet written: this replica may still write the block.
-        let behind = self.commit_min < header.commit.get() || self.grid.writing();
+        // not yet written: this replica may still write the block. A syncing
+        // replica executes nothing until its sync ends, which may wait for
+        // the asker's blocks, so it answers with what it holds now.
+        let executing = self.commit_min < header.commit.get() && self.sync.is_none();
+        let behind = executing || self.grid.writing();
         let g = &mut self.grid;
         let idle = g.serving[usize::from(to)].is_none() && !g.grid.writing(address);
         if to == self.config.replica || !(1..=blocks).contains(&address) || !idle || behind {

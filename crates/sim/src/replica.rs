@@ -651,6 +651,9 @@ pub struct Outcome {
     pub positions_differ: u64,
     /// A read a live replica had not finished at the end.
     pub unread: Option<String>,
+    /// Whether another live replica held that read's block intact on its
+    /// disk at the end, so that repair could have finished it.
+    pub unread_elsewhere: bool,
     /// A block a live replica's grid did not hold as written at the end.
     pub grid_damaged: Option<String>,
     /// Restarts that finished loading, those that took status
@@ -703,6 +706,8 @@ pub struct Outcome {
     pub lagged_past: bool,
     /// Whether each replica was up at the end.
     pub up: Vec<bool>,
+    /// Whether each replica was alive and syncing at the end.
+    pub syncing: Vec<bool>,
 }
 
 /// With [`Plan::corrupt`]: `block` of the state machines' blocks is
@@ -1460,6 +1465,7 @@ pub fn run_plan(
                 }
                 if let Some((r, _)) = plan.lag
                     && plan.sync_crash > 0
+                    && !quiet
                     && outcome.sync_crashes < SYNC_CRASHES
                     && group_replicas[r].as_ref().is_some_and(Replica::syncing)
                     && !nodes[r].down()
@@ -1590,6 +1596,12 @@ pub fn run_plan(
     let live = || (0..n).filter(|&i| faults.cut_off & 1 << i == 0);
     outcome.live = live().filter(|&i| group_replicas[i].is_some()).count();
     outcome.up = group_replicas.iter().map(Option::is_some).collect();
+    outcome.syncing = (0..n)
+        .map(|i| {
+            let alive = faults.cut_off & 1 << i == 0;
+            alive && group_replicas[i].as_ref().is_some_and(Replica::syncing)
+        })
+        .collect();
     outcome.certain = live()
         .filter(|&i| {
             group_replicas[i]
@@ -1624,12 +1636,24 @@ pub fn run_plan(
     if faults.grid {
         for i in live().filter(|&i| group_replicas[i].is_some()) {
             let replica = group_replicas[i].as_ref().expect("alive");
-            if let Some(&(reference, _, issued)) = reads[i].first() {
-                outcome.unread.get_or_insert(format!(
+            if let Some(&(reference, _, issued)) = reads[i].first()
+                && outcome.unread.is_none()
+            {
+                outcome.unread = Some(format!(
                     "replica {i} did not finish a read of block {} (issued {issued}; {})",
                     reference.address,
                     replica.grid_state()
                 ));
+                let mut bytes = vec![0; BLOCK_SIZE];
+                let offset = (reference.address - 1) * BLOCK_SIZE as u64;
+                outcome.unread_elsewhere = live().filter(|&j| j != i).any(|j| {
+                    group_replicas[j].as_ref().is_some_and(|other| {
+                        let recorder = other.state_machine();
+                        nodes[j].disk.peek(Zone::Grid, offset, &mut bytes);
+                        recorder.blocks.iter().any(|&(_, r, _)| r == reference)
+                            && recorder.holds(reference, &bytes)
+                    })
+                });
             }
             let mut bytes = vec![0; BLOCK_SIZE];
             for &(_, reference, _) in &replica.state_machine().blocks {
@@ -2012,6 +2036,16 @@ fn damage_head(disk: &mut Disk, head: u64, entry: bool) {
 }
 
 /// The checker's verdict on a run with `faults`: `None` if it holds.
+/// Whether a live replica was still syncing at the end with fewer than a
+/// replication quorum of the other replicas alive: it adopts a checkpoint
+/// only once that many peers named it (document 02 section 5; document 02a,
+/// C6: one peer alone is never enough), so its log cannot be completed.
+pub fn sync_without_quorum(outcome: &Outcome) -> bool {
+    let n = outcome.executed.len();
+    let others = outcome.live.saturating_sub(1);
+    outcome.syncing.iter().any(|&s| s) && others < n.div_ceil(2)
+}
+
 pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
     if let Some(lost) = &outcome.lost {
         return Some(lost.clone());
@@ -2031,9 +2065,13 @@ pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
     let quorum = outcome.executed.len() / 2 + 1;
     // A peer gives a block only once it has executed as far as the asker,
     // which no replica stuck before an unrepairable op does.
+    // A read is unfinished for want of a peer only if another live replica
+    // holds the block intact: a replica that lags past the WALs holds none
+    // of the state, so the only intact copy may be down.
+    let unread = outcome.unread.as_ref().filter(|_| outcome.unread_elsewhere);
     if outcome.live >= quorum
         && outcome.unrepairable.is_none()
-        && let Some(grid) = outcome.unread.as_ref().or(outcome.grid_damaged.as_ref())
+        && let Some(grid) = unread.or(outcome.grid_damaged.as_ref())
     {
         return Some(grid.clone());
     }
@@ -2049,7 +2087,7 @@ pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
                 RECOVERY / MILLISECOND
             ));
         }
-        let excluded = outcome.unrepairable.is_some();
+        let excluded = outcome.unrepairable.is_some() || sync_without_quorum(outcome);
         return (!excluded && outcome.complete.is_none_or(|at| at > COMPLETE)).then(|| {
             format!(
                 "with {live} replicas alive, the logs were not complete and identical within {} ms \

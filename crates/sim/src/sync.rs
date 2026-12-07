@@ -182,7 +182,9 @@ pub const EXCLUSIONS: Scenario = Scenario {
                 for skipped in exclusions(&outcome, FAULTS) {
                     found.push(format!("{name}, {replicas} replicas: excluded: {skipped}"));
                 }
-                if outcome.unread.is_some() && !outcome.unread_elsewhere {
+                let unread = outcome.unread.is_some() && outcome.unread_excused;
+                let damaged = outcome.grid_damaged.is_some() && outcome.damaged_excused;
+                if unread || damaged {
                     let skipped = "a block whose only intact copy is down";
                     found.push(format!("{name}, {replicas} replicas: excluded: {skipped}"));
                 }

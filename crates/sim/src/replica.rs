@@ -651,9 +651,12 @@ pub struct Outcome {
     pub positions_differ: u64,
     /// A read a live replica had not finished at the end.
     pub unread: Option<String>,
-    /// Whether another live replica held that read's block intact on its
-    /// disk at the end, so that repair could have finished it.
-    pub unread_elsewhere: bool,
+    /// Whether that read's block was beyond repair at the end: see
+    /// [`beyond_repair`].
+    pub unread_excused: bool,
+    /// Whether the block of `grid_damaged` was beyond repair at the end:
+    /// see [`beyond_repair`].
+    pub damaged_excused: bool,
     /// A block a live replica's grid did not hold as written at the end.
     pub grid_damaged: Option<String>,
     /// Restarts that finished loading, those that took status
@@ -1635,37 +1638,58 @@ pub fn run_plan(
         }
     }
     if faults.grid {
+        // How each live replica holds `reference` on its disk.
+        let copies = |reference: Reference| -> Vec<Held> {
+            let mut bytes = vec![0; BLOCK_SIZE];
+            let offset = (reference.address - 1) * BLOCK_SIZE as u64;
+            live()
+                .filter_map(|j| group_replicas[j].as_ref().map(|r| (j, r.state_machine())))
+                .map(|(j, recorder)| {
+                    if !recorder.blocks.iter().any(|&(_, r, _)| r == reference) {
+                        return Held::Absent;
+                    }
+                    let disk = &nodes[j].disk;
+                    disk.peek(Zone::Grid, offset, &mut bytes);
+                    if recorder.holds(reference, &bytes) {
+                        Held::Intact
+                    } else if disk.damaged(Zone::Grid, offset, BLOCK_SIZE as u64) {
+                        Held::Damaged
+                    } else {
+                        Held::Wrong
+                    }
+                })
+                .collect()
+        };
         for i in live().filter(|&i| group_replicas[i].is_some()) {
             let replica = group_replicas[i].as_ref().expect("alive");
             if let Some(&(reference, _, issued)) = reads[i].first()
                 && outcome.unread.is_none()
             {
+                let copies = copies(reference);
                 outcome.unread = Some(format!(
-                    "replica {i} did not finish a read of block {} (issued {issued}; {})",
+                    "replica {i} did not finish a read of block {} (issued {issued}; {}; live \
+                     copies {copies:?})",
                     reference.address,
                     replica.grid_state()
                 ));
-                let mut bytes = vec![0; BLOCK_SIZE];
-                let offset = (reference.address - 1) * BLOCK_SIZE as u64;
-                outcome.unread_elsewhere = live().filter(|&j| j != i).any(|j| {
-                    group_replicas[j].as_ref().is_some_and(|other| {
-                        let recorder = other.state_machine();
-                        nodes[j].disk.peek(Zone::Grid, offset, &mut bytes);
-                        recorder.blocks.iter().any(|&(_, r, _)| r == reference)
-                            && recorder.holds(reference, &bytes)
-                    })
-                });
+                outcome.unread_excused = beyond_repair(&copies);
             }
             let mut bytes = vec![0; BLOCK_SIZE];
             for &(_, reference, _) in &replica.state_machine().blocks {
                 let offset = (reference.address - 1) * BLOCK_SIZE as u64;
                 nodes[i].disk.peek(Zone::Grid, offset, &mut bytes);
-                if !replica.state_machine().holds(reference, &bytes) {
-                    outcome.grid_damaged.get_or_insert(format!(
-                        "replica {i}'s grid does not hold block {} as written",
-                        reference.address
-                    ));
+                // One that is not excused is the one reported.
+                let reported = outcome.grid_damaged.is_some() && !outcome.damaged_excused;
+                if reported || replica.state_machine().holds(reference, &bytes) {
+                    continue;
                 }
+                let copies = copies(reference);
+                outcome.grid_damaged = Some(format!(
+                    "replica {i}'s grid does not hold block {} as written (live copies \
+                     {copies:?})",
+                    reference.address
+                ));
+                outcome.damaged_excused = beyond_repair(&copies);
             }
         }
     }
@@ -2037,6 +2061,32 @@ fn damage_head(disk: &mut Disk, head: u64, entry: bool) {
 }
 
 /// The checker's verdict on a run with `faults`: `None` if it holds.
+/// How a live replica holds a block on its disk at the end of a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// Its state names no such block: it holds no state at that
+    /// checkpoint, as a replica that lags past the WALs and has not synced.
+    Absent,
+    /// As written.
+    Intact,
+    /// Not as written, in sectors an injected fault corrupted.
+    Damaged,
+    /// Not as written, where no injected fault reached: a bug.
+    Wrong,
+}
+
+/// Whether a block that a read did not finish, or that a replica's grid
+/// does not hold as written, was beyond repair, given how each live replica
+/// holds it: none holds it intact, and none holds bytes no injected fault
+/// explains. Its only intact copy is then on a replica that is down; a
+/// replica that lags past the WALs holds none of the state, so the bound of
+/// crate::storage no longer leaves a live copy.
+pub fn beyond_repair(copies: &[Held]) -> bool {
+    copies
+        .iter()
+        .all(|c| matches!(c, Held::Absent | Held::Damaged))
+}
+
 /// Whether a live replica was still syncing at the end with fewer than a
 /// replication quorum of the other replicas alive: it adopts a checkpoint
 /// only once that many peers named it (document 02 section 5; document 02a,
@@ -2066,13 +2116,11 @@ pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
     let quorum = outcome.executed.len() / 2 + 1;
     // A peer gives a block only once it has executed as far as the asker,
     // which no replica stuck before an unrepairable op does.
-    // A read is unfinished for want of a peer only if another live replica
-    // holds the block intact: a replica that lags past the WALs holds none
-    // of the state, so the only intact copy may be down.
-    let unread = outcome.unread.as_ref().filter(|_| outcome.unread_elsewhere);
+    let unread = outcome.unread.as_ref().filter(|_| !outcome.unread_excused);
+    let damaged = (outcome.grid_damaged.as_ref()).filter(|_| !outcome.damaged_excused);
     if outcome.live >= quorum
         && outcome.unrepairable.is_none()
-        && let Some(grid) = unread.or(outcome.grid_damaged.as_ref())
+        && let Some(grid) = unread.or(damaged)
     {
         return Some(grid.clone());
     }

@@ -513,23 +513,36 @@ impl<S: StateMachine> Replica<'_, S> {
         let g = &mut self.grid;
         if g.resend.fire(now) {
             g.resend.stop();
-            // A peer is silent, so not every peer can answer in this round:
-            // its "not available" answers may come from reads that failed
-            // only this once, and are asked again.
-            if let Some((reference, _)) = g.asked.take()
-                && let Some(i) = g.queued(reference)
-            {
-                g.queue[i].missing = 0;
-            }
-            g.attempt = g.attempt.wrapping_add(1);
-            // Another block gets its turn, in case this one's peers are gone.
-            g.queue.rotate_left(1.min(g.queue.len()));
+            self.grid_silent();
         }
         if self.grid.scrub.fire(now) {
             self.grid.scrub.start(now);
             self.scrub(io);
         }
         self.grid_pump(io);
+    }
+
+    /// The peer asked for a block did not answer within the resend timeout.
+    fn grid_silent(&mut self) {
+        let g = &mut self.grid;
+        // A peer is silent, so not every peer can answer in this round:
+        // its "not available" answers may come from reads that failed
+        // only this once, and are asked again. So may this replica's own
+        // read: the reads waiting for the block read it again, and queue
+        // it again if that fails, as a peer that is down may never answer.
+        if let Some((reference, _)) = g.asked.take()
+            && let Some(i) = g.queued(reference)
+        {
+            let waiting = (g.reads.iter()).any(|r| r.reference == reference && !r.submitted);
+            if waiting && !g.queue[i].installing {
+                g.queue.remove(i);
+            } else {
+                g.queue[i].missing = 0;
+            }
+        }
+        g.attempt = g.attempt.wrapping_add(1);
+        // Another block gets its turn, in case this one's peers are gone.
+        g.queue.rotate_left(1.min(g.queue.len()));
     }
 
     /// Reads the next block of the scrubber's tour.
@@ -913,6 +926,47 @@ mod tests {
         drain(&mut io, &mut r);
         assert!(r.take_read().is_none(), "the second read waits for repair");
         assert_eq!(r.grid.queue.len(), 1);
+    }
+
+    /// Writes `bytes` as block `address` straight to the disk of `io`.
+    fn put(io: &mut Memory, pool: &MessagePool, address: u64, bytes: &[u8]) {
+        use granite_io::Storage;
+        let mut buffer = pool.acquire().unwrap();
+        buffer.bytes_mut().unwrap()[..BLOCK_SIZE].copy_from_slice(bytes);
+        let offset = (address - 1) * BLOCK_SIZE as u64;
+        io.write(2, Zone::Grid, offset, BLOCK_SIZE as u32, buffer)
+            .unwrap();
+        while !matches!(
+            io.poll(),
+            Some(granite_io::Completion::Write { tag: 2, .. })
+        ) {}
+    }
+
+    /// A read that failed once waits for repair; the peer asked is down for
+    /// good and never answers. When the request times out, the read reads
+    /// the replica's own copy again, which is whole now, and finishes,
+    /// rather than wait on peers forever.
+    #[test]
+    fn a_read_that_failed_once_reads_its_own_copy_again_when_a_peer_is_silent() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(24));
+        let mut io = Memory::new(&hub, Peer(0), zones(), 64, 0);
+        let mut r = replica(&mut io, &pool, 3);
+        let (bytes, reference) = block(2, 0xa5);
+        r.read_block(&mut io, reference, BlockType::PartData)
+            .unwrap();
+        drain(&mut io, &mut r);
+        assert!(r.take_read().is_none(), "the read failed and waits");
+        assert!(r.run(&mut io, Class::Repair));
+        assert_eq!(r.grid.asked, Some((reference, 1)), "replica 1 is down");
+        put(&mut io, &pool, 2, &bytes);
+        // The clocks of `Memory` stand still: the request times out here.
+        r.grid_silent();
+        r.grid_pump(&mut io);
+        drain(&mut io, &mut r);
+        let (got, result) = r.take_read().expect("the read finished");
+        assert_eq!(got, reference);
+        assert_eq!(&result.unwrap().bytes()[..BLOCK_SIZE], bytes.as_slice());
+        assert!(r.grid.queue.is_empty());
     }
 
     /// A group of one has no peer to repair from: the read fails at once.

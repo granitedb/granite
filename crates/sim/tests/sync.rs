@@ -4,7 +4,9 @@
 use granite_base::constants::FORMAT;
 use granite_io::message_pool::MessagePool;
 use granite_sim::recovery::exclusions;
-use granite_sim::replica::{Faults, MILLISECOND, Outcome, POOL, Plan, ids, run_plan, violation};
+use granite_sim::replica::{
+    Faults, MILLISECOND, Outcome, POOL, Plan, beyond_repair, ids, run_plan, violation,
+};
 use granite_sim::runner::{Log, Scenario};
 use granite_sim::sync::{self, REQUESTS};
 
@@ -275,7 +277,9 @@ fn incomplete_logs_are_excused_only_for_a_sync_without_a_quorum_of_peers() {
 /// lagging replica with one peer alive (sync 1028); a block asked of a
 /// syncing replica, which stayed silent (sync-crash 415); a sync crash
 /// after the faults stopped (sync-crash 372); a block whose only intact
-/// copy went down with its replica (sync-crash 1461).
+/// copy went down with its replica (sync 853); a read
+/// that failed once, its block then asked only of peers, one of them down
+/// for good (sync-crash 1461, sync 1226).
 #[test]
 fn seeds_that_once_failed_pass() {
     let cases = [
@@ -286,6 +290,8 @@ fn seeds_that_once_failed_pass() {
         (sync::CRASH, 415),
         (sync::CRASH, 372),
         (sync::CRASH, 1461),
+        (sync::SCENARIO, 853),
+        (sync::SCENARIO, 1226),
     ];
     let pool = MessagePool::new(sync::SCENARIO.pool);
     for (scenario, seed) in cases {
@@ -314,11 +320,54 @@ fn an_unfinished_read_is_excused_only_when_no_live_peer_holds_the_block() {
         up: vec![true; 3],
         syncing: vec![false; 3],
         unread: Some("replica 0 did not finish a read of block 3".into()),
-        unread_elsewhere: true,
+        unread_excused: false,
         ..Outcome::default()
     };
     let reported = violation(&outcome, sync::FAULTS);
     assert!(reported.is_some_and(|m| m.contains("did not finish a read")));
-    outcome.unread_elsewhere = false;
+    outcome.unread_excused = true;
     assert_eq!(violation(&outcome, sync::FAULTS), None);
+}
+
+/// A block left damaged at the end is reported when another live replica
+/// holds it intact, as repair could have fixed it; only when no live
+/// replica does, the only intact copy being down, is it excused.
+#[test]
+fn a_damaged_block_is_excused_only_when_no_live_peer_holds_it() {
+    let mut outcome = Outcome {
+        executed: vec![Vec::new(); 3],
+        live: 3,
+        certain: 3,
+        recovered: Some(0),
+        complete: Some(0),
+        up: vec![true; 3],
+        syncing: vec![false; 3],
+        grid_damaged: Some("replica 1's grid does not hold block 62 as written".into()),
+        damaged_excused: false,
+        ..Outcome::default()
+    };
+    let reported = violation(&outcome, sync::FAULTS);
+    assert!(reported.is_some_and(|m| m.contains("does not hold block 62")));
+    outcome.damaged_excused = true;
+    assert_eq!(violation(&outcome, sync::FAULTS), None);
+}
+
+/// A block is beyond repair only when every live replica lacks it or holds
+/// it damaged where an injected fault hit: a live replica that holds it
+/// intact could give it, and bytes no fault explains are a bug, both
+/// reported.
+#[test]
+fn a_block_is_beyond_repair_only_when_faults_explain_every_live_copy() {
+    use granite_sim::replica::Held::{Absent, Damaged, Intact, Wrong};
+    assert!(beyond_repair(&[Damaged, Absent]));
+    assert!(beyond_repair(&[Damaged, Damaged, Absent]));
+    assert!(
+        !beyond_repair(&[Damaged, Intact, Absent]),
+        "a live peer holds it"
+    );
+    assert!(
+        !beyond_repair(&[Damaged, Wrong, Absent]),
+        "bytes no fault explains"
+    );
+    assert!(!beyond_repair(&[Wrong, Absent]), "the reader's own bytes");
 }

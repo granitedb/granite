@@ -5,7 +5,7 @@ use granite_base::constants::FORMAT;
 use granite_io::message_pool::MessagePool;
 use granite_sim::recovery::exclusions;
 use granite_sim::replica::{
-    Faults, MILLISECOND, Outcome, POOL, Plan, beyond_repair, ids, run_plan, violation,
+    Faults, MILLISECOND, Outcome, POOL, Plan, beyond_repair, held, ids, run_plan, violation,
 };
 use granite_sim::runner::{Log, Scenario};
 use granite_sim::sync::{self, REQUESTS};
@@ -275,6 +275,34 @@ fn incomplete_logs_are_excused_only_for_a_sync_without_a_quorum_of_peers() {
     assert!(exclusions(&outcome, sync::FAULTS).is_empty());
 }
 
+/// The liveness check excuses incomplete logs for a fetching replica only
+/// when a block it has still to fetch is beyond repair, its only intact
+/// copy down, under its own label; with an intact live copy of every block
+/// it still has to fetch, a stalled tour is reported.
+#[test]
+fn incomplete_logs_are_excused_for_a_fetch_only_when_a_block_is_beyond_repair() {
+    let mut outcome = Outcome {
+        executed: vec![Vec::new(); 3],
+        live: 2,
+        certain: 2,
+        recovered: Some(0),
+        complete: None,
+        up: vec![true, false, true],
+        asking: vec![false; 3],
+        fetch_blocked: true,
+        ..Outcome::default()
+    };
+    assert_eq!(violation(&outcome, sync::FAULTS), None);
+    assert_eq!(
+        exclusions(&outcome, sync::FAULTS),
+        ["a fetching replica's block whose only intact copy is down"]
+    );
+    outcome.fetch_blocked = false; // A live peer holds the block intact.
+    let reported = violation(&outcome, sync::FAULTS);
+    assert!(reported.is_some_and(|m| m.contains("not complete and identical")));
+    assert!(exclusions(&outcome, sync::FAULTS).is_empty());
+}
+
 /// Seeds the seed gates once failed, each through its scenario: a
 /// replica's checkpoint asked for while its superblock was opening (sync
 /// 1050); a resent prepare at the checkpoint op acknowledged again (sync
@@ -290,7 +318,11 @@ fn incomplete_logs_are_excused_only_for_a_sync_without_a_quorum_of_peers() {
 /// 1874); a block asked of a replica behind the asker that held it whole
 /// and stayed silent (sync-crash 1022); a lagging replica that became the
 /// new primary of a view change while it asked, then adopted a checkpoint
-/// past the log its view change selected (sync 253).
+/// past the log its view change selected (sync 253); a replica whose only
+/// intact copy of committed ops was a copy its WAL kept past an uncertain
+/// head, which it never took into its own log (sync 3210); a fetching
+/// replica whose tour waited on a block whose only intact copy was down
+/// (sync 2876, 3884).
 #[test]
 fn seeds_that_once_failed_pass() {
     let cases = [
@@ -307,6 +339,8 @@ fn seeds_that_once_failed_pass() {
         (sync::CRASH, 1022),
         (sync::SCENARIO, 253),
         (sync::SCENARIO, 3210),
+        (sync::SCENARIO, 2876),
+        (sync::SCENARIO, 3884),
     ];
     let pool = MessagePool::new(sync::SCENARIO.pool);
     for (scenario, seed) in cases {
@@ -385,4 +419,17 @@ fn a_block_is_beyond_repair_only_when_faults_explain_every_live_copy() {
         "bytes no fault explains"
     );
     assert!(!beyond_repair(&[Wrong, Absent]), "the reader's own bytes");
+}
+
+/// A fetching replica's copy of a block is absent only while its sync has
+/// still to fetch the block; one its state says it holds, with bytes no
+/// injected fault explains, is a bug, and stays reported as one.
+#[test]
+fn a_block_a_fetching_replica_holds_with_wrong_bytes_is_wrong() {
+    use granite_sim::replica::Held::{Absent, Damaged, Intact, Wrong};
+    assert_eq!(held(false, false, false), Wrong, "held, bytes unexplained");
+    assert_eq!(held(false, false, true), Absent, "still to fetch");
+    assert_eq!(held(false, true, false), Damaged);
+    assert_eq!(held(true, false, true), Intact);
+    assert!(!beyond_repair(&[Damaged, held(false, false, false)]));
 }

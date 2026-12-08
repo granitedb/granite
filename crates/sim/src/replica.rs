@@ -659,6 +659,9 @@ pub struct Outcome {
     pub damaged_excused: bool,
     /// A block a live replica's grid did not hold as written at the end.
     pub grid_damaged: Option<String>,
+    /// Whether a live replica was still fetching at the end, and a block
+    /// it had still to fetch was beyond repair: see [`beyond_repair`].
+    pub fetch_blocked: bool,
     /// Restarts that finished loading, those that took status
     /// recovering_head, and those whose WAL the checker, reading it with
     /// document 01's recovery just before the restart, found with an
@@ -1751,13 +1754,12 @@ pub fn run_plan(
                     }
                     let disk = &nodes[j].disk;
                     disk.peek(Zone::Grid, offset, &mut bytes);
-                    if recorder.holds(reference, &bytes) {
-                        Held::Intact
-                    } else if disk.damaged(Zone::Grid, offset, BLOCK_SIZE as u64) {
-                        Held::Damaged
-                    } else {
-                        Held::Wrong
-                    }
+                    let replica = group_replicas[j].as_ref().expect("live");
+                    held(
+                        recorder.holds(reference, &bytes),
+                        disk.damaged(Zone::Grid, offset, BLOCK_SIZE as u64),
+                        replica.unfetched(reference),
+                    )
                 })
                 .collect()
         };
@@ -1792,6 +1794,12 @@ pub fn run_plan(
                 ));
                 outcome.damaged_excused = beyond_repair(&copies);
             }
+            // A tour that waits on a block no live replica holds intact
+            // never ends, so the fetching replica never completes its log.
+            outcome.fetch_blocked |= replica.fetching()
+                && (replica.state_machine().blocks.iter()).any(|&(_, reference, _)| {
+                    replica.unfetched(reference) && beyond_repair(&copies(reference))
+                });
         }
     }
     // Invariant 2: the primary of the latest view in status normal holds
@@ -2193,7 +2201,8 @@ const ADOPT_BOUNDARIES: u64 = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Held {
     /// Its state names no such block: it holds no state at that
-    /// checkpoint, as a replica that lags past the WALs and has not synced.
+    /// checkpoint, as a replica that lags past the WALs and has not synced;
+    /// or its sync has still to fetch it.
     Absent,
     /// As written.
     Intact,
@@ -2201,6 +2210,19 @@ pub enum Held {
     Damaged,
     /// Not as written, where no injected fault reached: a bug.
     Wrong,
+}
+
+/// How a replica whose state names a block holds it: its bytes `intact`,
+/// in sectors a fault `damaged`, or `unfetched` by its sync
+/// (`Replica::unfetched`). One its sync went past, with bytes no fault
+/// explains, is a bug however the replica syncs.
+pub fn held(intact: bool, damaged: bool, unfetched: bool) -> Held {
+    match (intact, damaged, unfetched) {
+        (true, _, _) => Held::Intact,
+        (_, true, _) => Held::Damaged,
+        (_, _, true) => Held::Absent,
+        _ => Held::Wrong,
+    }
 }
 
 /// Whether a block that a read did not finish, or that a replica's grid
@@ -2267,7 +2289,8 @@ pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
                 RECOVERY / MILLISECOND
             ));
         }
-        let excluded = outcome.unrepairable.is_some() || sync_without_quorum(outcome);
+        let excluded =
+            outcome.unrepairable.is_some() || sync_without_quorum(outcome) || outcome.fetch_blocked;
         return (!excluded && outcome.complete.is_none_or(|at| at > COMPLETE)).then(|| {
             format!(
                 "with {live} replicas alive, the logs were not complete and identical within {} ms \

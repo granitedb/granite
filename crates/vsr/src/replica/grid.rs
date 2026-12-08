@@ -273,6 +273,27 @@ impl<S: StateMachine> Replica<'_, S> {
         format!("reads {reads:?}, damaged {queue:?}, asked {asked:?}")
     }
 
+    /// Whether a fetching replica has still to fetch `reference`, for a
+    /// checker: queued for repair, read by the tour now, not yet reached by
+    /// this pass of the tour, or any block before the root is read.
+    pub fn unfetched(&self, reference: Reference) -> bool {
+        let g = &self.grid;
+        if !self.fetching() {
+            return false;
+        }
+        if g.tour.is_none() || g.queued(reference).is_some() {
+            return true;
+        }
+        if g.scrubbing.is_some_and(|(r, _)| r == reference) {
+            return true;
+        }
+        let count = g.count.max(1);
+        (0..self.state_machine.blocks().min(g.count)).any(|i| {
+            self.state_machine.block(i).0 == reference
+                && (i + count - g.origin % count) % count >= g.position
+        })
+    }
+
     /// Submits read `i` of the caller's, unless its block is busy; returns
     /// whether it is in flight.
     fn submit_read<I: Io>(&mut self, io: &mut I, i: usize) -> bool {
@@ -1004,6 +1025,24 @@ mod tests {
         r.grid_pump(&mut io);
         assert!(r.grid.queue.is_empty() && r.grid.scrubbing.is_none());
         assert!(r.grid.tour.is_none() && r.sync.is_none(), "the sync ended");
+    }
+
+    /// A fetching replica has still to fetch a block before the root is
+    /// read and while repair has it; once the tour went past a block it
+    /// holds, it no longer does, nor does a replica not fetching.
+    #[test]
+    fn a_block_is_unfetched_only_while_the_sync_still_has_to_fetch_it() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(24));
+        let mut io = Memory::new(&hub, Peer(0), zones(), 64, 0);
+        let mut r = replica(&mut io, &pool, 3);
+        let (_, reference) = block(2, 0xa5);
+        assert!(!r.unfetched(reference), "not fetching");
+        r.sync = Some(super::super::Sync::Fetching);
+        assert!(r.unfetched(reference), "the root is not read yet");
+        r.grid.tour = Some(true);
+        assert!(!r.unfetched(reference), "the state does not name it");
+        r.queue_repair(reference, BlockType::PartData);
+        assert!(r.unfetched(reference), "repair has it");
     }
 
     /// A group of one has no peer to repair from: the read fails at once.

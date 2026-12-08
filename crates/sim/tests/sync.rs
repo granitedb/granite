@@ -306,6 +306,7 @@ fn seeds_that_once_failed_pass() {
         (sync::SCENARIO, 1874),
         (sync::CRASH, 1022),
         (sync::SCENARIO, 253),
+        (sync::SCENARIO, 3210),
     ];
     let pool = MessagePool::new(sync::SCENARIO.pool);
     for (scenario, seed) in cases {

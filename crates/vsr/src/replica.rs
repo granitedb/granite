@@ -3091,7 +3091,8 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                             self.send(io, to, &message);
                         } else if op > self.op {
                             // A kept copy: taken as a peer's answer is.
-                            self.receive(io, message.bytes());
+                            let size = Header::decode(message.bytes()).expect("read whole").size;
+                            self.receive(io, &message.bytes()[..size.get() as usize]);
                         } else {
                             self.loaded = Some((op, message.clone()));
                         }
@@ -4484,6 +4485,46 @@ mod tests {
         assert_eq!((r.status(), r.view(), r.log_view()), (Status::Normal, 1, 1));
         let vsr = &r.superblock.record().unwrap().vsr;
         assert_eq!((vsr.view, vsr.log_view), (1, 1));
+    }
+
+    /// A replica whose WAL kept prepares past its log, as a restart with an
+    /// uncertain head leaves them, repairs those ops from its own copies
+    /// when no peer answers: each read of a kept copy is taken into the log
+    /// as a peer's answer is, not dropped for the size of its buffer.
+    #[test]
+    fn a_replica_repairs_its_log_from_the_copies_its_wal_kept() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(16));
+        let mut io = Memory::new(&hub, Peer(2), zones(), 64, 2);
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 2,
+            peers: (0..3).map(Peer).collect(),
+        };
+        let mut r = Replica::new(&mut io, config, Noop, &pool);
+        drain(&mut io, &mut r);
+        let mut checksums = vec![checksum(&CLUSTER.to_le_bytes())];
+        let mut headers = Vec::new();
+        for op in 1..=3 {
+            let p = prepare(op, checksums[op as usize - 1], &[op as u8]);
+            headers.push(*Header::decode(&p).unwrap());
+            checksums.push(headers[op as usize - 1].checksum.get());
+            r.receive(&mut io, &p);
+            drain(&mut io, &mut r);
+        }
+        assert_eq!(r.op(), 3);
+        // The log ends at op 1; the WAL keeps ops 2 and 3 past it.
+        r.wal.rewind(1, checksums[1]);
+        r.pipeline.clear();
+        (r.op, r.appended, r.durable, r.parent) = (1, 1, 1, checksums[1]);
+        r.log_headers.extend(headers[1..].iter().copied());
+        assert!(r.kept(2, checksums[2]) && r.kept(3, checksums[3]));
+        for _ in 0..2 {
+            r.repair_sent = false;
+            assert!(r.repair(&mut io), "it asks a peer, and reads its copy");
+            drain(&mut io, &mut r);
+        }
+        assert_eq!((r.op(), r.dropped(Dropped::Invalid)), (3, 0));
     }
 
     /// A replica nacks a prepare it never wrote, or another one than it

@@ -2161,7 +2161,6 @@ fn damage_head(disk: &mut Disk, head: u64, entry: bool) {
     }
 }
 
-/// The checker's verdict on a run with `faults`: `None` if it holds.
 /// How a replica that crashed while it adopted a checkpoint went on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AfterCrash {
@@ -2228,6 +2227,7 @@ pub fn sync_without_quorum(outcome: &Outcome) -> bool {
     outcome.asking.iter().any(|&s| s) && others < n.div_ceil(2)
 }
 
+/// The checker's verdict on a run with `faults`: `None` if it holds.
 pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
     if let Some(lost) = &outcome.lost {
         return Some(lost.clone());

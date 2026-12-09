@@ -601,3 +601,71 @@ fn an_expired_scan_resumes_in_its_bucket() {
     let after = now.iter().position(|(k, _)| *k == last).unwrap();
     assert_eq!(rest, now[after + 1..]);
 }
+
+#[test]
+fn a_scan_expired_before_its_next_bucket_returns_a_row_resumes_that_bucket_whole() {
+    let mut table = Table::new(4, 4, 3);
+    // The later bucket's key sorts before the earlier one's: another partition.
+    let (a, b) = (key(1, 5, 0), key(0, WIDTH as i64 + 5, 0));
+    table.op(&[(a.clone(), vec![1; 9]), (b.clone(), vec![2; 9])]);
+    table.settle();
+    let mut scan = SegmentScan::new(&table.segments);
+    scan.start(
+        &table.segments,
+        &table.manifest,
+        ALL,
+        0..=2 * WIDTH as i64 - 1,
+    );
+    // The first bucket's row, then the second bucket's first block.
+    let mut rows = Found::new();
+    let reference = loop {
+        match scan.step(&table.segments, &table.manifest) {
+            Step::Row(key, value) => rows.push((key.to_vec(), value.to_vec())),
+            Step::Read(reference, _) if !rows.is_empty() => break reference,
+            Step::Read(reference, _) => {
+                let content = &table.disk[&reference.address].1[HEADER_SIZE..];
+                scan.read(&table.manifest, content).unwrap();
+            }
+            end => panic!("{end:?} before the second bucket's first block"),
+        }
+    };
+    assert_eq!(rows, [(a.clone(), vec![1; 9])]);
+    assert_eq!(scan.bucket(), Some(bucket(WIDTH as i64 + 5, WIDTH)));
+    table.checkpoint = true;
+    while table.checkpoint {
+        table.op(&[(key(0, 1, 7), b"new".to_vec())]);
+    }
+    let freed = vec![0; BLOCK_SIZE];
+    let block = table
+        .disk
+        .get(&reference.address)
+        .map_or(&freed, |(_, b)| b);
+    assert_eq!(
+        scan.read(&table.manifest, &block[HEADER_SIZE..]),
+        Err(Expired)
+    );
+    scan.resume(&table.segments, &table.manifest, &a);
+    let (rest, _, expired) = table.run(&mut scan);
+    assert!(!expired);
+    assert_eq!(rest, [(b, vec![2; 9])]);
+}
+
+#[test]
+fn a_new_bucket_leaves_room_for_a_flush_of_every_pool_tree() {
+    let rows = [
+        (key(0, 5, 0), vec![1; 9]),
+        (key(0, WIDTH as i64 + 5, 0), vec![2; 9]),
+    ];
+    // Two buckets would fill the manifest, leaving no room for their flushes.
+    let mut table = Table::new(4, 4, 3);
+    table.manifest = Manifest::new(2);
+    assert_eq!(table.op(&rows), [Err(Refused::ManifestFull); 2]);
+    table.settle();
+    // Room for one bucket and a part of each of the 4 pool trees.
+    let mut table = Table::new(4, 4, 3);
+    table.manifest = Manifest::new(5);
+    assert_eq!(table.op(&rows), [Ok(()), Err(Refused::ManifestFull)]);
+    table.settle();
+    let (found, _, _) = table.scan(ALL, 0..=2 * WIDTH as i64 - 1);
+    assert_eq!(found, rows[..1]);
+}

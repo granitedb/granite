@@ -59,7 +59,8 @@ pub enum Refused {
     Full,
     /// The bucket is not open and every tree of the pool is busy.
     Busy,
-    /// The bucket is new and the manifest has no room for it.
+    /// The bucket is new and the manifest has no room for it and a part of
+    /// every tree of the pool, which the next beat may flush.
     ManifestFull,
 }
 
@@ -77,6 +78,11 @@ impl Segments {
     /// The segments of table `table`, whose own tree id is below
     /// [`BUCKET_TREES`], in buckets `width` units of its time column wide,
     /// with a pool of `open_max` trees as `Tree::new` builds them.
+    // shortcut: an instance built at a checkpoint opens no bucket, so a bucket
+    // whose levels were over their targets there starts its compactions only
+    // at its next write, unlike on a replica that did not restart; the
+    // recovery that rebuilds a shard's trees from the manifest must reopen
+    // those buckets (at most `open_max`: a released tree is within them).
     pub fn new(
         table: u32,
         width: u64,
@@ -138,6 +144,11 @@ impl Segments {
                 let slot = (self.trees.iter().position(|t| t.id == CLOSED)).ok_or(Refused::Busy)?;
                 let tree = match manifest.bucket(self.table, b) {
                     Some(tree) => tree,
+                    // Buckets never take the room the pool's flushes need, so
+                    // a beat never finds the manifest full of them.
+                    None if manifest.free() <= self.trees.len() => {
+                        return Err(Refused::ManifestFull);
+                    }
                     None => (manifest.add_bucket(self.table, b))
                         .map_err(|Full| Refused::ManifestFull)?,
                 };
@@ -216,6 +227,8 @@ pub struct SegmentScan {
     /// The last bucket of the time range, and the one being read.
     last: u64,
     current: Option<u64>,
+    /// Whether the bucket being read has returned a row.
+    returned: bool,
     /// Trees started, and parts opened by the scans before the current one.
     trees: u64,
     parts: u64,
@@ -231,6 +244,7 @@ impl SegmentScan {
             high: Bound::Unbounded,
             last: 0,
             current: None,
+            returned: false,
             trees: 0,
             parts: 0,
         }
@@ -280,6 +294,7 @@ impl SegmentScan {
             buckets.first().filter(|b| b.bucket <= self.last).copied()
         });
         self.current = found.map(|b| b.bucket);
+        self.returned = after.is_some();
         let Some(b) = found else {
             return false;
         };
@@ -303,7 +318,9 @@ impl SegmentScan {
                 return Step::End;
             };
             if self.scan.expired(manifest) || !self.scan.finished() {
-                return self.scan.step(manifest);
+                let step = self.scan.step(manifest);
+                self.returned |= matches!(step, Step::Row(..));
+                return step;
             }
             self.next(segments, manifest, current.checked_add(1), None);
         }
@@ -317,10 +334,13 @@ impl SegmentScan {
 
     /// After [`Step::Expired`], starts again after `key`, the last key the
     /// scan returned, in the bucket it was reading: the rest of that bucket,
-    /// then the later buckets whole. Every later row comes back once.
+    /// or all of it if it returned no row (`key` is then of a bucket before,
+    /// and may sort after its rows), then the later buckets whole. Every
+    /// later row comes back once.
     pub fn resume(&mut self, segments: &Segments, manifest: &Manifest, key: &[u8]) {
         let current = self.current.expect("a bucket being read");
-        self.next(segments, manifest, Some(current), Some(key));
+        let after = self.returned.then_some(key);
+        self.next(segments, manifest, Some(current), after);
     }
 
     /// The bucket being read, if any.

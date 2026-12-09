@@ -254,9 +254,14 @@ impl Manifest {
         self.len
     }
 
+    /// The parts and buckets the manifest has room for.
+    pub fn free(&self) -> usize {
+        self.parts_max - self.len - self.buckets.len()
+    }
+
     /// Whether the manifest holds as many parts and buckets as it may.
     fn full(&self) -> bool {
-        self.len + self.buckets.len() == self.parts_max
+        self.free() == 0
     }
 
     /// The tree of `bucket` of `table`, if the bucket exists.

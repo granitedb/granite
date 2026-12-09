@@ -5,10 +5,11 @@ use granite_base::constants::FORMAT;
 use granite_io::message_pool::MessagePool;
 use granite_sim::recovery::exclusions;
 use granite_sim::replica::{
-    Faults, MILLISECOND, Outcome, POOL, Plan, beyond_repair, held, ids, run_plan, violation,
+    FAULT_DURATION, Faults, Lone, LoneFault, MILLISECOND, Outcome, POOL, Plan, beyond_repair, held,
+    ids, run_plan, violation,
 };
 use granite_sim::runner::{Log, Scenario};
-use granite_sim::sync::{self, REQUESTS};
+use granite_sim::sync::{self, LAG_UNTIL, REQUESTS};
 
 const INTERVAL: u64 = FORMAT.checkpoint_interval_ops;
 
@@ -308,15 +309,65 @@ fn incomplete_logs_are_excused_for_a_fetch_only_when_a_block_is_beyond_repair() 
 /// WAL still keeps ops 1 to 959, op 19's slot without it (a misdirected
 /// write); replica 2 lags at op 0, less than a WAL behind the head, and
 /// repairs. Ops 1 to 18, which replica 1's WAL keeps intact, are not beyond
-/// repair; op 19, whose only intact copy went down with replica 0, is, and
-/// excuses the incomplete logs under the liveness check's own clause.
+/// repair, and replica 2 takes them; op 19, whose only intact copy went down
+/// with replica 0, is, and excuses the incomplete logs under the liveness
+/// check's own clause.
 #[test]
 fn only_an_op_no_live_wal_keeps_intact_is_unrepairable() {
     let pool = MessagePool::new(sync::SCENARIO.pool);
     let outcome = run(6396, 3, sync::FAULTS, sync::plan(3, 0), &pool);
     assert_eq!(outcome.unrepairable, Some(19));
+    assert_eq!(
+        outcome.executed[2].len(),
+        18,
+        "replica 2 executed up to op 19"
+    );
     assert_eq!(exclusions(&outcome, sync::FAULTS), ["unrepairable"]);
     assert_eq!(violation(&outcome, sync::FAULTS), None);
+}
+
+/// Sync seed 6396 without its storage faults: of 3 replicas, replica 2
+/// lags from the start; replica 0 crashes for good at 200 ms, past op 960,
+/// and every replica crashes at 250 ms and restarts, so that replica 1's
+/// log starts at its checkpoint 960 and its WAL keeps ops 1 to 959 intact.
+/// Replica 2, less than a WAL behind the head, completes its log from
+/// replica 1 alone: the headers before the checkpoint that replica 1's WAL
+/// holds, chained to it, then their prepares by checksum. No check is
+/// excused, and the logs end complete and identical.
+#[test]
+fn a_lagging_replica_repairs_from_a_peer_wal_before_its_checkpoint() {
+    let faults = Faults {
+        grid: true,
+        restart: true,
+        lone: Some(Lone {
+            replica: 0,
+            fault: LoneFault::Crash,
+            at: 200 * MILLISECOND,
+            length: 0,
+        }),
+        crash_all: Some(250 * MILLISECOND),
+        ..Faults::NONE
+    };
+    let plan = Plan {
+        requests: REQUESTS,
+        burst_every: 2,
+        duration: FAULT_DURATION,
+        lag: Some((2, LAG_UNTIL)),
+        ..Plan::of(faults)
+    };
+    let pool = MessagePool::new(sync::SCENARIO.pool);
+    let outcome = run(1, 3, faults, plan, &pool);
+    let ops = outcome.executed[0].len() as u64;
+    assert!(
+        INTERVAL < ops && ops < FORMAT.wal_slot_count,
+        "replica 0 executed {ops}"
+    );
+    assert_eq!(outcome.up, [false, true, true]);
+    assert_eq!(outcome.unrepairable, None);
+    assert!(exclusions(&outcome, faults).is_empty());
+    assert_eq!(violation(&outcome, faults), None);
+    assert!(outcome.complete.is_some(), "the logs ended complete");
+    assert_eq!(outcome.executed[2], outcome.executed[1]);
 }
 
 /// Seeds the seed gates once failed, each through its scenario: a

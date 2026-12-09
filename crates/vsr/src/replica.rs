@@ -2407,7 +2407,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             at += 8;
         }
         for k in ops {
-            let h = self.log_header(k).expect("the log's headers are held");
+            // Before the log, a header of the WAL the caller chained to it.
+            let h = (self
+                .log_header(k)
+                .or_else(|| self.wal.header_of(k).copied()))
+            .expect("the log's headers are held");
             bytes[at..at + HEADER].copy_from_slice(h.as_bytes());
             at += HEADER;
         }
@@ -2876,7 +2880,10 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// Answers request_headers for ops `first` (the body, a little-endian
     /// u64) to `op` of the log: the headers it holds, consecutive and
     /// ending at `op`, at most [`VIEW_HEADERS`]; "not available" if `op` is
-    /// outside the WAL.
+    /// outside the WAL. Before the checkpoint its log starts from, the
+    /// headers its WAL still holds that chain back from that checkpoint's
+    /// header: a peer short of the checkpoint repairs from them, and from
+    /// the prepares served by checksum ([`Self::on_request_prepare`]).
     fn on_request_headers<I: Io>(&mut self, io: &mut I, header: &Header, body: &[u8]) {
         let Ok(bytes) = <[u8; 8]>::try_from(body) else {
             return; // Not a request this replica answers.
@@ -2885,12 +2892,24 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if to == self.config.replica || last == 0 || first > last || !self.view_durable() {
             return;
         }
-        if last < self.wal_first() {
-            return self.not_available(io, to, last);
-        }
         let low = first
             .max(last.saturating_sub(VIEW_HEADERS as u64 - 1))
             .max(1);
+        if last < self.log_start {
+            let from = self.chained_before_log(low);
+            if from > last {
+                return self.not_available(io, to, last);
+            }
+            let mut reply = self.header(Command::Headers);
+            reply.op = last.into();
+            if let Some(message) = self.headers_message(&mut reply, &[], from..=last) {
+                self.send(io, to, &message);
+            }
+            return;
+        }
+        if last < self.wal_first() {
+            return self.not_available(io, to, last);
+        }
         let mut from = last + 1;
         while from > low && self.log_header(from - 1).is_some() {
             from -= 1;
@@ -2903,6 +2922,25 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if let Some(message) = self.headers_message(&mut reply, &[], from..=last) {
             self.send(io, to, &message);
         }
+    }
+
+    /// The first op, down to `low`, from which the WAL's header ring holds
+    /// every header before the checkpoint the log starts from, each the
+    /// parent of the next and the last the parent of the checkpoint's: the
+    /// log start if none.
+    fn chained_before_log(&self, low: u64) -> u64 {
+        let mut parent = self.log_header(self.log_start).map(|h| h.parent.get());
+        let mut from = self.log_start;
+        while from > low {
+            let Some(h) =
+                (self.wal.header_of(from - 1)).filter(|h| Some(h.checksum.get()) == parent)
+            else {
+                break;
+            };
+            parent = Some(h.parent.get());
+            from -= 1;
+        }
+        from
     }
 
     /// Tells replica `to` that op `op` is outside this replica's WAL: a
@@ -4783,6 +4821,56 @@ mod tests {
         let prepares = peer.of(Command::Prepare);
         assert_eq!(prepares.len(), 1);
         assert_eq!((prepares[0].0, &prepares[0].1[..]), (150, &b"x"[..]));
+    }
+
+    /// A replica whose log starts at a checkpoint answers request_headers
+    /// for ops before it with the headers its WAL still holds, chained back
+    /// from the checkpoint's header; when they do not chain to it, "not
+    /// available".
+    #[test]
+    fn headers_before_the_log_are_served_from_the_wal_only_when_they_chain() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(32));
+        let mut peer = Listener::new(&hub, 1);
+        let mut io = Memory::new(&hub, Peer(0), zones(), 64, 0);
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 0,
+            peers: vec![Peer(0), Peer(1)],
+        };
+        let mut r = Replica::new(&mut io, config, Noop, &pool);
+        let (header, body) = request(b"x");
+        while r.op() < 120 {
+            if r.queued() == 0 {
+                r.request(&mut io, &header, &body).unwrap();
+            }
+            drain(&mut io, &mut r);
+            peer.pump(&pool);
+        }
+        drain(&mut io, &mut r);
+        let before: Vec<u8> = (91..=99)
+            .flat_map(|op| r.prepare_header(op).unwrap().as_bytes().to_vec())
+            .collect();
+        // The log starts at op 100 as if restarted from a checkpoint there.
+        (r.log_start, r.start_header) = (100, r.prepare_header(100));
+        assert_eq!(r.prepare_header(99), None, "before the log");
+        let ask = sent(1, Command::RequestHeaders, 0, 99, 0, &91u64.to_le_bytes());
+        peer.got.clear();
+        r.receive(&mut io, &ask);
+        drain(&mut io, &mut r);
+        peer.pump(&pool);
+        let served = peer.of(Command::Headers) == [(99, before)];
+        assert!(served, "the headers of ops 91 to 99, from the WAL");
+        // A start header whose parent no header of the WAL has.
+        let mut start = r.start_header.unwrap();
+        start.parent = 7.into();
+        r.start_header = Some(start);
+        peer.got.clear();
+        r.receive(&mut io, &ask);
+        drain(&mut io, &mut r);
+        peer.pump(&pool);
+        let unavailable = peer.of(Command::Headers) == [(99, Vec::new())];
+        assert!(unavailable, "not available: no header chains to the start");
     }
 
     /// Replica 2 of 3, a backup of view 0 with an empty log, once a commit

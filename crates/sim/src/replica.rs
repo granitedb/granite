@@ -1386,10 +1386,12 @@ pub fn run_plan(
             for i in 0..n {
                 if nodes[i].down() && group_replicas[i].is_some() {
                     // An op whose only intact copy goes down with it.
-                    let before = unrepairable(&group_replicas, faults);
+                    let before = unrepairable(&group_replicas, &nodes, &watch.committed, faults);
                     let replica = group_replicas[i].take().expect("live");
                     let adopting = replica.adopting();
-                    let sole = before.is_none() && unrepairable(&group_replicas, faults).is_some();
+                    let sole = before.is_none()
+                        && unrepairable(&group_replicas, &nodes, &watch.committed, faults)
+                            .is_some();
                     outcome.sole_copies += u64::from(sole);
                     reads[i].clear();
                     let storage = if quiet {
@@ -1719,7 +1721,7 @@ pub fn run_plan(
         .count();
     outcome.incomplete = complete(&group_replicas, faults).err();
     if outcome.incomplete.is_some() {
-        outcome.unrepairable = unrepairable(&group_replicas, faults);
+        outcome.unrepairable = unrepairable(&group_replicas, &nodes, &watch.committed, faults);
     }
     outcome.stuck = outcome.unrepairable.filter(|&op| {
         let live: Vec<_> = live().filter_map(|i| group_replicas[i].as_ref()).collect();
@@ -2060,24 +2062,53 @@ fn complete(replicas: &[Option<Replica<'_, Recorder>>], faults: Faults) -> Resul
 }
 
 /// An op that a live replica lacks, below the longest live log's head, or
-/// holds damaged, and that no other live replica holds undamaged.
-fn unrepairable(replicas: &[Option<Replica<'_, Recorder>>], faults: Faults) -> Option<u64> {
-    let live: Vec<&Replica<'_, Recorder>> = replicas
+/// holds damaged, and that no other live replica holds undamaged. A replica
+/// within a WAL of the head repairs every op after its log, in order, so the
+/// first op no peer holds is the one it stops at; one further behind syncs
+/// instead, which the sync checks see to. A peer holds an op before the
+/// checkpoint its log starts from only as its WAL kept it: the committed
+/// prepare (`committed`), in a slot no injected fault touched.
+fn unrepairable(
+    replicas: &[Option<Replica<'_, Recorder>>],
+    nodes: &[Node],
+    committed: &BTreeMap<(u64, u128), u32>,
+    faults: Faults,
+) -> Option<u64> {
+    let live: Vec<(usize, &Replica<'_, Recorder>)> = replicas
         .iter()
         .enumerate()
         .filter(|(i, _)| faults.cut_off & 1 << i == 0)
-        .filter_map(|(_, r)| r.as_ref())
+        .filter_map(|(i, r)| Some((i, r.as_ref()?)))
         .collect();
-    let head = live.iter().map(|r| r.op()).max()?;
-    let intact = |op: u64, other: usize| {
-        live.iter()
-            .enumerate()
-            .any(|(q, r)| q != other && r.op() >= op && !r.damaged(op))
+    let head = live.iter().map(|(_, r)| r.op()).max()?;
+    let kept = |q: usize, r: &Replica<'_, Recorder>, op: u64| {
+        let Some((&(_, checksum), _)) = committed.range((op, 0)..=(op, u128::MAX)).next() else {
+            return false;
+        };
+        r.wal_header(op).is_some_and(|h| {
+            let offset = op % FORMAT.wal_slot_count * FORMAT.message_size_max;
+            let len = u64::from(h.size.get());
+            h.checksum.get() == checksum && !nodes[q].disk.damaged(Zone::WalPrepares, offset, len)
+        })
     };
-    live.iter().enumerate().find_map(|(i, r)| {
-        let lacks = (r.op() < head).then_some(r.op() + 1);
+    let intact = |op: u64, other: usize| {
+        live.iter().any(|&(q, r)| {
+            let before = op <= r.checkpoint_op() && r.prepare_header(op).is_none();
+            q != other
+                && if before {
+                    kept(q, r, op)
+                } else {
+                    r.op() >= op && !r.damaged(op)
+                }
+        })
+    };
+    live.iter().find_map(|&(i, r)| {
+        let repairs = head <= r.op() + FORMAT.wal_slot_count;
+        let lacks = repairs
+            .then(|| (r.op() + 1..=head).find(|&op| !intact(op, i)))
+            .flatten();
         let damaged = (1..=r.op()).find(|&op| r.damaged(op) && !intact(op, i));
-        lacks.filter(|&op| !intact(op, i)).or(damaged)
+        lacks.or(damaged)
     })
 }
 

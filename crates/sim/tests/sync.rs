@@ -303,6 +303,22 @@ fn incomplete_logs_are_excused_for_a_fetch_only_when_a_block_is_beyond_repair() 
     assert!(exclusions(&outcome, sync::FAULTS).is_empty());
 }
 
+/// Sync seed 6396, 3 replicas: replica 0 is down for good; replica 1
+/// restarted from its checkpoint 960, so its log starts there, while its
+/// WAL still keeps ops 1 to 959, op 19's slot without it (a misdirected
+/// write); replica 2 lags at op 0, less than a WAL behind the head, and
+/// repairs. Ops 1 to 18, which replica 1's WAL keeps intact, are not beyond
+/// repair; op 19, whose only intact copy went down with replica 0, is, and
+/// excuses the incomplete logs under the liveness check's own clause.
+#[test]
+fn only_an_op_no_live_wal_keeps_intact_is_unrepairable() {
+    let pool = MessagePool::new(sync::SCENARIO.pool);
+    let outcome = run(6396, 3, sync::FAULTS, sync::plan(3, 0), &pool);
+    assert_eq!(outcome.unrepairable, Some(19));
+    assert_eq!(exclusions(&outcome, sync::FAULTS), ["unrepairable"]);
+    assert_eq!(violation(&outcome, sync::FAULTS), None);
+}
+
 /// Seeds the seed gates once failed, each through its scenario: a
 /// replica's checkpoint asked for while its superblock was opening (sync
 /// 1050); a resent prepare at the checkpoint op acknowledged again (sync
@@ -322,7 +338,9 @@ fn incomplete_logs_are_excused_for_a_fetch_only_when_a_block_is_beyond_repair() 
 /// intact copy of committed ops was a copy its WAL kept past an uncertain
 /// head, which it never took into its own log (sync 3210); a fetching
 /// replica whose tour waited on a block whose only intact copy was down
-/// (sync 2876, 3884).
+/// (sync 2876, 3884); a lagging replica of 3 within a WAL of the head whose
+/// only live peer's log starts at its checkpoint, with an op before it whose
+/// only intact copy was on the peer down for good (sync 6396).
 #[test]
 fn seeds_that_once_failed_pass() {
     let cases = [
@@ -341,6 +359,7 @@ fn seeds_that_once_failed_pass() {
         (sync::SCENARIO, 3210),
         (sync::SCENARIO, 2876),
         (sync::SCENARIO, 3884),
+        (sync::SCENARIO, 6396),
     ];
     let pool = MessagePool::new(sync::SCENARIO.pool);
     for (scenario, seed) in cases {

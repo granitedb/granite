@@ -1151,6 +1151,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         self.kept(op, checksum)
     }
 
+    /// The header the WAL's header ring holds for op `op`, in the log or
+    /// not: for a checker, of the prepares before the checkpoint a log
+    /// starts from, which the replica serves by checksum.
+    pub fn wal_header(&self, op: u64) -> Option<Header> {
+        self.wal.header_of(op).copied()
+    }
+
     /// The head of the log: its last op, prepare held or not.
     pub fn log_head(&self) -> u64 {
         self.log_op()

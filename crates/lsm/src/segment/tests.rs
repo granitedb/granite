@@ -433,8 +433,10 @@ fn a_time_range_scan_opens_only_its_buckets_trees_also_fully_compacted() {
 /// a scan across the reopened bucket give the model.
 #[test]
 fn more_buckets_than_the_pool_in_sequence_and_a_late_row() {
+    // Written in sequence, at most 2 buckets are open at once: a pool of 3
+    // is never full.
     let (open_max, buckets) = if cfg!(miri) {
-        (2, 4)
+        (3, 4)
     } else {
         let max = FORMAT.time_buckets_open_max;
         (max as usize, 2 * max as i64 + 8)

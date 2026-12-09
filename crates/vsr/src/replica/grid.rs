@@ -1136,4 +1136,60 @@ mod tests {
         assert_eq!((blocks, seconds), (8_388_608, 83_886));
         assert!(seconds < 24 * 3600);
     }
+
+    /// A state naming the blocks `0`, for the scrubber's tour.
+    struct Named(Vec<Reference>);
+
+    impl StateMachine for Named {
+        fn execute(&mut self, _: u64, _: u64, _: Operation, _: &[u8], _: &mut [u8]) -> u32 {
+            0
+        }
+
+        fn events(&self, _: Operation, _: &[u8]) -> u64 {
+            1
+        }
+
+        fn blocks(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn block(&self, index: u64) -> (Reference, BlockType) {
+            (self.0[index as usize], BlockType::PartData)
+        }
+    }
+
+    /// A fetching replica has still to fetch each block its tour has not
+    /// reached in this pass, and no longer one the tour went past: a block
+    /// passed with bytes no fault explains stays the checker's to report.
+    #[test]
+    fn a_block_the_tour_went_past_is_no_longer_unfetched() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(24));
+        let mut io = Memory::new(&hub, Peer(0), zones(), 64, 0);
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 0,
+            peers: (0..3).map(Peer).collect(),
+        };
+        let blocks: Vec<_> = (1..=4).map(|address| block(address, 1).1).collect();
+        let mut r = Replica::new(&mut io, config, Named(blocks.clone()), &pool);
+        while let Some(completion) = io.poll() {
+            r.complete(&mut io, completion);
+        }
+        r.sync = Some(super::super::Sync::Fetching);
+        (r.grid.tour, r.grid.count) = (Some(true), 4);
+        let first = r.grid.origin % 4;
+        for position in 0..=4 {
+            r.grid.position = position;
+            for (i, &reference) in blocks.iter().enumerate() {
+                // The tour reads index (origin + p) mod count at its p-th step.
+                let passed = (0..position).any(|p| (first + p) % 4 == i as u64);
+                assert_eq!(
+                    r.unfetched(reference),
+                    !passed,
+                    "block {i}, position {position}"
+                );
+            }
+        }
+    }
 }

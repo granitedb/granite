@@ -64,6 +64,9 @@ const ENTRY: usize = 40;
 pub const ENTRIES: usize = CONTENT_SIZE / ENTRY;
 
 const _: () = assert!(WIDTH_MAX <= CONTENT_SIZE && TARGET >= 2 + KEY_SIZE_MAX);
+// Every table the schema admits fits a part: its row limit counts what a part
+// adds, against the bound a part checks.
+const _: () = assert!(FORMAT.row_size_max as usize <= WIDTH_MAX);
 
 /// Rows as read: each its key and its values.
 pub type Rows = Vec<(Vec<u8>, Vec<u8>)>;

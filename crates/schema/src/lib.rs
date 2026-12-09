@@ -327,6 +327,9 @@ impl Table {
     /// Format): the hidden `_ts`, a `u64`; a group chunk's version byte; and
     /// a codec id per column, `_ts` included, two for a Nullable one. The
     /// row limit counts them, so that a chunk of one row fits a part.
+    // shortcut: no `_tombstone` (document 01 section 4) is counted, as no part
+    // carries one yet; the card that writes it into versioned tables' parts
+    // adds its byte and codec id here.
     fn part_overhead(&self) -> u64 {
         let nullable = |ty: &Type| match ty {
             Type::LowCardinality(inner) => matches!(**inner, Type::Nullable(_)),

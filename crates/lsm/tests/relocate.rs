@@ -386,8 +386,9 @@ fn a_block_of_another_part_fails_verification_even_with_the_same_index() {
 /// swapped fails verification at both.
 #[test]
 fn swapped_blocks_of_one_part_fail_verification() {
-    // Three rows of 60,000 bytes take two data blocks.
-    let mut tree = Tree::new(0, CAPACITY, 4, DATA_BLOCKS_MAX as u64);
+    // Three rows of 60,000 bytes take two data blocks, and a memtable of
+    // 200,000 bytes, more than CAPACITY under Miri.
+    let mut tree = Tree::new(0, 200_000, 4, DATA_BLOCKS_MAX as u64);
     let mut set = FreeSet::new(GridSize::new(0, FORMAT.grid_growth_step));
     set.grown();
     let mut manifest = Manifest::new(1);

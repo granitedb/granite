@@ -192,7 +192,13 @@ struct State {
     messages: u64,
     random: SplitMix64,
     clock: Clock,
+    /// A node whose messages are rewritten on receipt by the function, a
+    /// test's lying peer.
+    tamper: Option<(Peer, Rewrite)>,
 }
+
+/// A rewrite of a message's bytes in flight.
+pub type Rewrite = fn(&mut [u8]);
 
 /// The network of one run, shared by its [`Nic`]s.
 #[derive(Clone)]
@@ -233,6 +239,7 @@ impl Fabric {
             messages: 0,
             random: SplitMix64(sim.next_u64()),
             clock: sim.clock(),
+            tamper: None,
         })))
     }
 
@@ -248,6 +255,13 @@ impl Fabric {
     /// does, until [`Fabric::set_faults`] heals it.
     pub fn block(&self, from: Peer, to: Peer) {
         self.0.borrow_mut().blocked.insert((from, to));
+    }
+
+    /// Rewrites every message from `from`, as it is received, with
+    /// `rewrite`: the bytes of the whole message, which it may change and
+    /// seal again, so that `from` lies.
+    pub fn tamper(&self, from: Peer, rewrite: Rewrite) {
+        self.0.borrow_mut().tamper = Some((from, rewrite));
     }
 
     /// Draws the partition faults: heals the partition, or starts one. The
@@ -482,7 +496,12 @@ impl State {
     /// it, oldest first.
     fn deliver(&mut self) {
         let now = self.now();
-        let State { nodes, ends, .. } = self;
+        let State {
+            nodes,
+            ends,
+            tamper,
+            ..
+        } = self;
         // shortcut: scans every connection on every poll; keep a queue by
         // arrival time if runs with many connections get slow.
         for end in ends.values_mut() {
@@ -492,6 +511,11 @@ impl State {
                 let len = packet.len as usize;
                 let bytes = buffer.bytes_mut().expect("posted buffers are not shared");
                 bytes[..len].copy_from_slice(&packet.buffer.bytes()[..len]);
+                if let Some((from, rewrite)) = tamper
+                    && *from == packet.from
+                {
+                    rewrite(&mut bytes[..len]);
+                }
                 let result = Ok(packet.len);
                 push(
                     nodes,

@@ -98,8 +98,10 @@ pub fn check(outcome: &replica::Outcome) -> Option<String> {
 /// The liveness checks [`violation`] skipped in a run that would have
 /// failed them, each with the reason it skipped: too few replicas live,
 /// too few out of recovering_head, an op that blocks the view change by
-/// design ([`replica::Outcome::stuck`]), or one no repair can complete
-/// ([`replica::Outcome::unrepairable`]).
+/// design ([`replica::Outcome::stuck`]), one no repair can complete
+/// ([`replica::Outcome::unrepairable`]), a replica that cannot sync
+/// ([`replica::sync_without_quorum`]), or one whose fetch waits on a block
+/// beyond repair ([`replica::Outcome::fetch_blocked`]).
 pub fn exclusions(outcome: &replica::Outcome, faults: Faults) -> Vec<&'static str> {
     if !faults.active() {
         return Vec::new();
@@ -122,6 +124,12 @@ pub fn exclusions(outcome: &replica::Outcome, faults: Faults) -> Vec<&'static st
     }
     if incomplete && outcome.unrepairable.is_some() {
         skipped.push("unrepairable");
+    }
+    if incomplete && replica::sync_without_quorum(outcome) {
+        skipped.push("syncing with fewer than a replication quorum of peers live");
+    }
+    if incomplete && outcome.fetch_blocked {
+        skipped.push("a fetching replica's block whose only intact copy is down");
     }
     skipped
 }

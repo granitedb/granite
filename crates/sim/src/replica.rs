@@ -82,11 +82,12 @@ use granite_storage::layout::zone_sizes;
 use granite_storage::superblock::{self, Identity, OpenError, Superblock};
 use granite_storage::wal::recovery::Recovery;
 use granite_vsr::{Config, GridError, Replica, StateMachine, Status};
+use zerocopy::IntoBytes;
 
 use crate::network::{self, Fabric, Latency, Nic};
 use crate::node;
 use crate::node::Skew;
-use crate::runner::{Event as LogEvent, Failure, Log, Scenario};
+use crate::runner::{Event as LogEvent, Failure, HANG, Log, Scenario};
 use crate::scheduler::REALTIME_START;
 use crate::storage::{self, Disk, FaultKind, Group};
 use crate::{Node, Scheduler};
@@ -234,6 +235,8 @@ pub struct Faults {
     pub head_damage: u32,
     /// When every replica crashes at once, if ever.
     pub crash_all: Option<u64>,
+    /// With [`Faults::grid`]: the storage faults hit the WAL zones too.
+    pub grid_and_wal: bool,
 }
 
 impl Faults {
@@ -264,6 +267,7 @@ impl Faults {
         restart: false,
         head_damage: 0,
         crash_all: None,
+        grid_and_wal: false,
     };
 
     /// Message drop, delay, reordering and duplication.
@@ -369,31 +373,43 @@ impl Faults {
 /// Records a digest of each op it executes, and replies with the op. Each
 /// byte of a body is an event. With `grid`, every [`BLOCK_EVERY`]th op
 /// writes a block at the next address, whose content is drawn from the
-/// op's digest.
+/// op's digest. Each checkpoint writes a root block at the next address
+/// that holds the whole state, from which a replica restores it: every
+/// digest, the next timestamp and every block written before it.
 #[derive(Default)]
 pub struct Recorder {
     pub digests: Vec<u128>,
     /// The first timestamp the next op may take: past every event so far.
     next: u64,
     grid: bool,
-    /// The blocks written, in op order: the op that wrote each, and its
-    /// reference.
-    pub blocks: Vec<(u64, Reference)>,
+    /// The blocks written, in address order: the op that wrote each (a
+    /// root: its checkpoint op), its reference and its type.
+    pub blocks: Vec<(u64, Reference, BlockType)>,
+    /// The type of the block being written.
+    writing: Option<BlockType>,
+    /// The checkpoints restored: by sync, or after a restart.
+    pub restored: u64,
 }
+
+/// Bytes of a block's entry in a root block: op, address, checksum, type.
+const ENTRY: usize = 8 + 8 + 16 + 8;
 
 impl Recorder {
     /// Whether `block` holds what the block `reference` names was written
     /// with.
     pub fn holds(&self, reference: Reference, block: &[u8]) -> bool {
-        let (op, _) = *self
+        let (op, _, kind) = *self
             .blocks
             .iter()
-            .find(|(_, r)| *r == reference)
+            .find(|(_, r, _)| *r == reference)
             .expect("a block written");
+        let verified = grid::verify(reference, kind, &block[..BLOCK_SIZE]).is_ok();
+        if kind != BlockType::PartData {
+            return verified; // A root's checksum vouches for its content.
+        }
         let mut expected = vec![0; BLOCK_SIZE - HEADER_SIZE];
         content(self.digests[op as usize - 1], &mut expected);
-        grid::verify(reference, BlockType::PartData, &block[..BLOCK_SIZE]).is_ok()
-            && block[HEADER_SIZE..BLOCK_SIZE] == expected[..]
+        verified && block[HEADER_SIZE..BLOCK_SIZE] == expected[..]
     }
 }
 
@@ -447,13 +463,74 @@ impl StateMachine for Recorder {
             return None;
         }
         content(self.digests[op as usize - 1], &mut block[HEADER_SIZE..]);
-        Some((op / BLOCK_EVERY, BlockType::PartData))
+        self.writing = Some(BlockType::PartData);
+        Some((self.blocks.len() as u64 + 1, BlockType::PartData))
     }
 
     fn written(&mut self, reference: Reference) {
         let op = self.digests.len() as u64;
-        assert_eq!(reference.address, op / BLOCK_EVERY, "no op ran in between");
-        self.blocks.push((op, reference));
+        let kind = self.writing.take().expect("a block asked for");
+        assert_eq!(
+            reference.address,
+            self.blocks.len() as u64 + 1,
+            "no op ran in between"
+        );
+        self.blocks.push((op, reference, kind));
+    }
+
+    fn checkpoint(&mut self, block: &mut [u8]) -> Option<(u64, BlockType)> {
+        let out = &mut block[HEADER_SIZE..];
+        let (ops, blocks) = (self.digests.len(), self.blocks.len());
+        assert!(
+            24 + ops * 16 + blocks * ENTRY <= out.len(),
+            "the state fits a block"
+        );
+        for (i, word) in [ops as u64, self.next, blocks as u64]
+            .into_iter()
+            .enumerate()
+        {
+            out[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        for (i, digest) in self.digests.iter().enumerate() {
+            out[24 + i * 16..24 + i * 16 + 16].copy_from_slice(&digest.to_le_bytes());
+        }
+        for (i, &(op, reference, kind)) in self.blocks.iter().enumerate() {
+            let at = 24 + ops * 16 + i * ENTRY;
+            out[at..at + 8].copy_from_slice(&op.to_le_bytes());
+            out[at + 8..at + 16].copy_from_slice(&reference.address.to_le_bytes());
+            out[at + 16..at + 32].copy_from_slice(&reference.checksum.to_le_bytes());
+            out[at + 32] = kind as u8;
+        }
+        self.writing = Some(BlockType::Manifest);
+        Some((blocks as u64 + 1, BlockType::Manifest))
+    }
+
+    fn restore(&mut self, op: u64, root: Reference, content: &[u8]) {
+        let word = |at: usize| u64::from_le_bytes(content[at..at + 8].try_into().expect("8"));
+        let (ops, next, blocks) = (word(0) as usize, word(8), word(16) as usize);
+        assert_eq!(ops as u64, op, "the root of checkpoint {op}");
+        self.digests = (0..ops)
+            .map(|i| u128::from_le_bytes(content[24 + i * 16..][..16].try_into().expect("16")))
+            .collect();
+        self.next = next;
+        self.blocks = (0..blocks)
+            .map(|i| {
+                let at = 24 + ops * 16 + i * ENTRY;
+                let reference = Reference {
+                    address: word(at + 8),
+                    checksum: u128::from_le_bytes(
+                        content[at + 16..at + 32].try_into().expect("16"),
+                    ),
+                };
+                let kind = match content[at + 32] == BlockType::Manifest as u8 {
+                    true => BlockType::Manifest,
+                    false => BlockType::PartData,
+                };
+                (word(at), reference, kind)
+            })
+            .collect();
+        self.blocks.push((op, root, BlockType::Manifest));
+        self.restored += 1;
     }
 
     fn blocks(&self) -> u64 {
@@ -461,7 +538,8 @@ impl StateMachine for Recorder {
     }
 
     fn block(&self, index: u64) -> (Reference, BlockType) {
-        (self.blocks[index as usize].1, BlockType::PartData)
+        let (_, reference, kind) = self.blocks[index as usize];
+        (reference, kind)
     }
 }
 
@@ -573,8 +651,17 @@ pub struct Outcome {
     pub positions_differ: u64,
     /// A read a live replica had not finished at the end.
     pub unread: Option<String>,
+    /// Whether that read's block was beyond repair at the end: see
+    /// [`beyond_repair`].
+    pub unread_excused: bool,
+    /// Whether the block of `grid_damaged` was beyond repair at the end:
+    /// see [`beyond_repair`].
+    pub damaged_excused: bool,
     /// A block a live replica's grid did not hold as written at the end.
     pub grid_damaged: Option<String>,
+    /// Whether a live replica was still fetching at the end, and a block
+    /// it had still to fetch was beyond repair: see [`beyond_repair`].
+    pub fetch_blocked: bool,
     /// Restarts that finished loading, those that took status
     /// recovering_head, and those whose WAL the checker, reading it with
     /// document 01's recovery just before the restart, found with an
@@ -606,6 +693,44 @@ pub struct Outcome {
     /// Live replicas at the end not in status recovering_head: fewer than
     /// a view-change quorum can start no view, by design.
     pub certain: usize,
+    /// State syncs finished, and checkpoints adopted by them, summed over
+    /// the replicas (one whose superblock update was durable when the
+    /// replica crashed counts as adopted); crashes of a syncing replica
+    /// ([`Plan::sync_crash`]).
+    pub syncs: u64,
+    pub adopted: u64,
+    pub sync_crashes: u64,
+    /// Of those, the crashes while asking for a checkpoint, adopting one
+    /// (around the superblock update that is the commit point) and
+    /// fetching its blocks.
+    pub sync_crash_phases: [u64; 3],
+    /// The crash armed while the lagging replica adopted a checkpoint, in
+    /// [`Plan::sync_crash`] runs, if it fired: whether the checkpoint was
+    /// durable then (past the commit point), and how the replica went on.
+    pub adopt_crash: Option<(bool, AfterCrash)>,
+    /// Runs where that crash was armed and the sync went past adopting
+    /// first.
+    pub adopt_missed: u64,
+    /// Runs where that crash was armed and the replica crashed before it
+    /// adopted.
+    pub adopt_early: u64,
+    /// sync_checkpoint messages the replicas received.
+    pub sync_answers: u64,
+    /// Checkpoints each replica took or synced to, compared with the
+    /// others' at the same op (storage convergence); and the highest
+    /// checkpoint op of each replica at the end.
+    pub converged: u64,
+    pub checkpoint_ops: Vec<u64>,
+    /// When the lagging replica of [`Plan::lag`] was let back in, and
+    /// whether the others had then executed the op it waits for, or the
+    /// faults stopped first.
+    pub lag_ended: Option<u64>,
+    pub lagged_past: bool,
+    /// Whether each replica was up at the end.
+    pub up: Vec<bool>,
+    /// Whether each replica was alive at the end and still asking its peers
+    /// for a checkpoint to sync to (or adopting one), not loading one.
+    pub asking: Vec<bool>,
 }
 
 /// With [`Plan::corrupt`]: `block` of the state machines' blocks is
@@ -632,12 +757,18 @@ pub(crate) fn zones() -> [u64; 4] {
     zones
 }
 
-/// The zones of a data file of a run with `grid`: a grid of
-/// [`GRID_BLOCKS`] blocks.
-fn zones_of(grid: bool) -> [u64; 4] {
+/// The zones of a data file of a run of `requests` ops: with `grid`, a
+/// grid of at least [`GRID_BLOCKS`] blocks, room for every block the ops
+/// write; without, room for the root block of each checkpoint.
+fn zones_of(grid: bool, requests: u64) -> [u64; 4] {
     let mut zones = zones();
-    if grid {
-        zones[Zone::Grid as usize] = GRID_BLOCKS * BLOCK_SIZE as u64;
+    let roots = requests / FORMAT.checkpoint_interval_ops;
+    let blocks = match grid {
+        true => GRID_BLOCKS.max(requests / BLOCK_EVERY + roots),
+        false => roots,
+    };
+    if blocks > 0 {
+        zones[Zone::Grid as usize] = blocks * BLOCK_SIZE as u64;
     }
     zones
 }
@@ -707,12 +838,13 @@ fn recovered_head(disk: &mut Disk, pool: &MessagePool) -> (u64, bool) {
 }
 
 /// Opens the superblock on the disk of a crashed node and returns its view,
-/// its log_view, and the first op of the headers it names, or 0.
+/// its log_view, the first op of the headers it names, or 0, and its
+/// checkpoint op.
 fn durable_views(
     disk: &mut Disk,
     identity: Identity,
     pool: &MessagePool,
-) -> Result<(u32, u32, u64), OpenError> {
+) -> Result<(u32, u32, u64, u64), OpenError> {
     let buffer = pool.acquire().expect("a buffer for the superblock");
     let mut superblock = Superblock::new(identity, 0, buffer);
     superblock.open(disk);
@@ -728,7 +860,7 @@ fn durable_views(
                     .op
                     .get()
             });
-            return result.map(|()| (vsr.view, vsr.log_view, first));
+            return result.map(|()| (vsr.view, vsr.log_view, first, vsr.checkpoint_op));
         }
     }
     panic!("opening a crashed replica's superblock does not finish");
@@ -752,9 +884,11 @@ impl Watch {
     /// Takes the ops replica `i` executed since the last look.
     fn executed(&mut self, i: usize, replica: &Replica<'_, Recorder>) {
         for op in self.executed[i] + 1..=replica.commit_min() {
-            let header = replica
-                .prepare_header(op)
-                .expect("an op just executed is held");
+            let Some(header) = replica.prepare_header(op) else {
+                // Executed by the replicas whose checkpoint it loaded.
+                assert!(op <= replica.checkpoint_op(), "an op just executed is held");
+                continue;
+            };
             let view = self
                 .committed
                 .entry((op, header.checksum.get()))
@@ -817,7 +951,21 @@ pub struct Plan {
     /// damaged on purpose.
     pub reads: bool,
     pub corrupt: Option<Corrupt>,
+    /// A replica partitioned from the others, both ways, from the start
+    /// until one of them has executed the op, or the faults stop: one that
+    /// lags further than their WALs reach, and catches up by state sync.
+    pub lag: Option<(usize, u64)>,
+    /// Chance per tick, in millionths, that the lagging replica of `lag`
+    /// crashes while it syncs, up to [`SYNC_CRASHES`] times; it restarts as
+    /// any crashed replica does.
+    pub sync_crash: u32,
+    /// A replica whose sync_checkpoint messages are rewritten on receipt to
+    /// name a checkpoint one interval past its own: a lying peer.
+    pub liar: Option<usize>,
 }
+
+/// Most crashes of a syncing replica in a run with [`Plan::sync_crash`].
+pub const SYNC_CRASHES: u64 = 8;
 
 impl Plan {
     /// The plan of a seed's runs: [`REQUESTS`] for `DURATION`, or with
@@ -836,6 +984,9 @@ impl Plan {
             release: None,
             reads: true,
             corrupt: None,
+            lag: None,
+            sync_crash: 0,
+            liar: None,
         }
     }
 }
@@ -888,7 +1039,7 @@ pub fn run_plan(
         .map(|l| l.at);
     // Room for the wake-ups an earlier one superseded, still queued.
     let mut sim = Scheduler::new(seed, 1_000);
-    let storage = Group::new(n, n / 2 + 1, zones_of(faults.grid));
+    let storage = Group::new(n, n / 2 + 1, zones_of(faults.grid, requests));
     let fabric = Fabric::new(faults.network, Latency::DATA_CENTER, 64, &mut sim);
     let process = node::Faults {
         crash: faults.crash,
@@ -902,9 +1053,10 @@ pub fn run_plan(
     let mut nodes: Vec<Node> = (0..n)
         .map(|i| {
             let mut disk = Disk::new(&storage, i, DISK_CAPACITY, faults.storage, &mut sim);
-            disk.limit_faults(match faults.grid {
-                true => &[Zone::Grid],
-                false => &[Zone::WalHeaders, Zone::WalPrepares],
+            disk.limit_faults(match (faults.grid, faults.grid_and_wal) {
+                (true, false) => &[Zone::Grid],
+                (true, true) => &[Zone::Grid, Zone::WalHeaders, Zone::WalPrepares],
+                (false, _) => &[Zone::WalHeaders, Zone::WalPrepares],
             });
             format(&mut disk, identity(i as u8), pool);
             let nic = Nic::new(&fabric, Peer(i as u64), NIC_CAPACITY, &mut sim);
@@ -937,6 +1089,7 @@ pub fn run_plan(
         commits: vec![0; n],
         prepared: vec![0; n],
         heads: vec![0; n],
+        checkpoint_ops: vec![0; n],
         ..Outcome::default()
     };
     // Clock faults draw from their own generator, so that enabling them
@@ -985,7 +1138,7 @@ pub fn run_plan(
     let mut started = Vec::with_capacity(n);
     // The driver's reads at each replica: the block, and whether the read
     // is in flight, or failed as unrepairable and is to be issued again.
-    let mut reads: Vec<Vec<(Reference, bool)>> = vec![Vec::new(); n];
+    let mut reads: Vec<Vec<(Reference, BlockType, bool)>> = vec![Vec::new(); n];
     let mut choose = SplitMix64(seed ^ 0x4752_4944);
     let mut seen = vec![BTreeMap::new(); n];
     // Restarts, from their own generator: when each crashed replica
@@ -999,13 +1152,37 @@ pub fn run_plan(
     let mut status = vec![Status::Normal; n];
     let lone_crash =
         |i: usize| (faults.lone).is_some_and(|l| l.replica == i && l.fault == LoneFault::Crash);
+    if let Some(liar) = plan.liar {
+        fabric.tamper(Peer(liar as u64), lie);
+    }
+    // Storage convergence: each checkpoint as the first replica to reach it
+    // recorded it, and the last one each replica was compared at.
+    let mut converge = Converge {
+        first: BTreeMap::new(),
+        looked: vec![0; n],
+    };
+    let mut lagging = plan.lag;
+    let mut crashes = SplitMix64(seed ^ 0x5359_4e43);
+    // The targeted crash while adopting: armed once, with the checkpoint's
+    // op, then waiting for the restart to see how it went on.
+    let (mut adopt_armed, mut adopt_done, mut adopt_restart) = (false, false, None);
+    // The checkpoint the lagging replica adopted when it crashed, and
+    // whether that was the armed crash, until its disk is read.
+    let mut adopt_pending: Option<(u64, bool)> = None;
     sim.schedule(TICK, Event::Tick).expect("room");
     while sim.now() < duration && (active || crash_at.is_some() || outcome.left_normal.is_none()) {
         let now = sim.now();
         // Iterate every loop, then again while any node has a completion due.
-        let mut first = true;
+        let (mut first, mut rounds) = (true, 0);
         while first || ready(&nodes, faults).is_some_and(|at| at <= now) {
             first = false;
+            // Work that keeps coming due at one time, the clock never
+            // moving, fails the run as hung, as a stalled log does.
+            rounds += 1;
+            assert!(
+                rounds < ROUNDS_MAX,
+                "{HANG}: {rounds} rounds of the event loops at {now} ns without the clock moving"
+            );
             for i in 0..n {
                 let Some(replica) = group_replicas[i].as_mut() else {
                     continue;
@@ -1016,12 +1193,48 @@ pub fn run_plan(
                     continue;
                 }
                 loops[i].iterate(&mut nodes[i], replica);
+                if plan.sync_crash > 0 && plan.lag.is_some_and(|(r, _)| r == i) && !nodes[i].down()
+                {
+                    // Once per run, before quiet: a crash at a seed-drawn
+                    // write or fsync of the superblock update that adopts a
+                    // checkpoint. It is armed when the replica starts asking,
+                    // as an adoption runs its update within an iteration,
+                    // and an asking replica writes nothing else but a view
+                    // change's superblock update.
+                    let asking = replica.syncing() && !replica.fetching();
+                    match (asking, adopt_armed) {
+                        (true, false) if !adopt_done && !quiet => {
+                            (adopt_done, adopt_armed) = (true, true);
+                            let at = crashes.next_u64() % ADOPT_BOUNDARIES;
+                            nodes[i].crash_at_write(Some(u32::try_from(at).expect("small")));
+                            log.push(now, LogEvent::Note("adopt crash armed", at));
+                        }
+                        (false, true) => {
+                            nodes[i].crash_at_write(None);
+                            adopt_armed = false;
+                            outcome.adopt_missed += 1;
+                        }
+                        _ => {}
+                    }
+                }
                 if replica.status() != status[i] {
                     outcome.transitions[status[i] as usize][replica.status() as usize] += 1;
                     status[i] = replica.status();
                 }
                 if opening[i] && !replica.opening() {
                     opening[i] = false;
+                    // How the replica the armed crash hit while adopting
+                    // goes on: from the checkpoint it adopted, or not.
+                    if let Some(target) =
+                        adopt_restart.take_if(|_| plan.lag.is_some_and(|(r, _)| r == i))
+                        && let Some((_, after)) = outcome.adopt_crash.as_mut()
+                    {
+                        *after = if replica.checkpoint_op() >= target {
+                            AfterCrash::ResumedFetch
+                        } else {
+                            AfterCrash::RestartedSync
+                        };
+                    }
                     if !quiet {
                         nodes[i].disk.set_faults(faults.storage);
                     }
@@ -1036,7 +1249,7 @@ pub fn run_plan(
                 }
                 while let Some((reference, result)) = replica.take_read() {
                     let k = (reads[i].iter())
-                        .position(|&(r, issued)| r == reference && issued)
+                        .position(|&(r, _, issued)| r == reference && issued)
                         .expect("a read the driver issued");
                     match result {
                         Ok(block) => {
@@ -1050,7 +1263,7 @@ pub fn run_plan(
                             }
                         }
                         Err(GridError::Unrepairable) => {
-                            reads[i][k].1 = false;
+                            reads[i][k].2 = false;
                             outcome.unrepairable_reads += 1;
                         }
                     }
@@ -1169,12 +1382,16 @@ pub fn run_plan(
             if faults.grid && !active {
                 grid_checkpoint(&group_replicas, &nodes, &mut seen, &mut outcome);
             }
+            converge.check(&group_replicas, &nodes, &mut outcome);
             for i in 0..n {
                 if nodes[i].down() && group_replicas[i].is_some() {
                     // An op whose only intact copy goes down with it.
-                    let before = unrepairable(&group_replicas, faults);
+                    let before = unrepairable(&group_replicas, &nodes, &watch.committed, faults);
                     let replica = group_replicas[i].take().expect("live");
-                    let sole = before.is_none() && unrepairable(&group_replicas, faults).is_some();
+                    let adopting = replica.adopting();
+                    let sole = before.is_none()
+                        && unrepairable(&group_replicas, &nodes, &watch.committed, faults)
+                            .is_some();
                     outcome.sole_copies += u64::from(sole);
                     reads[i].clear();
                     let storage = if quiet {
@@ -1193,6 +1410,21 @@ pub fn run_plan(
                         storage,
                     );
                     log.push(now, LogEvent::Note("crash", i as u64));
+                    // A crash while adopting a checkpoint: once its superblock
+                    // update is durable, the checkpoint is adopted, though
+                    // the replica never got to load it. Writes it submitted
+                    // may still land, so the disk is read at its restart, or
+                    // at the end of the run.
+                    if let Some(target) = adopting
+                        && plan.lag.is_some_and(|(r, _)| r == i)
+                    {
+                        adopt_pending = Some((target, adopt_armed));
+                    }
+                    if plan.lag.is_some_and(|(r, _)| r == i) && adopt_armed {
+                        adopt_armed = false;
+                        // The armed crash, or another, came before the update.
+                        outcome.adopt_early += u64::from(adopting.is_none());
+                    }
                     if !faults.restart || lone_crash(i) || !restartable {
                         continue;
                     }
@@ -1246,7 +1478,8 @@ pub fn run_plan(
                 .filter(|_| live.len() >= view_quorum)
                 .find_map(|(i, r)| {
                     let lacks = |&&(op, c): &&(u64, u128)| {
-                        r.prepare_header(op).is_none_or(|h| h.checksum.get() != c)
+                        let covered = op <= r.checkpoint_op();
+                        !covered && r.prepare_header(op).is_none_or(|h| h.checksum.get() != c)
                     };
                     let (op, _) = watch.committed.keys().find(lacks)?;
                     Some(format!(
@@ -1294,6 +1527,49 @@ pub fn run_plan(
                 if let Some(lone) = faults.lone {
                     lone_fault(lone, sim.now(), &mut nodes, &fabric, faults, log);
                 }
+                if let Some((r, until)) = lagging {
+                    let executed = (0..n)
+                        .filter(|&j| j != r)
+                        .filter_map(|j| group_replicas[j].as_ref().map(Replica::commit_min))
+                        .max();
+                    let past = executed.is_some_and(|op| op >= until);
+                    // At the latest when the faults stop, as a partition; with
+                    // none, once the others are past.
+                    if past || quiet && active {
+                        lagging = None;
+                        outcome.lagged_past = past;
+                        fabric.set_faults(if quiet {
+                            network::Faults::default()
+                        } else {
+                            faults.network
+                        });
+                        outcome.lag_ended = Some(sim.now());
+                        log.push(sim.now(), LogEvent::Note("lag ends", r as u64));
+                    } else {
+                        // Again on every tick: a partition fault's heal
+                        // would end it.
+                        for j in (0..n).filter(|&j| j != r) {
+                            fabric.block(Peer(j as u64), Peer(r as u64));
+                            fabric.block(Peer(r as u64), Peer(j as u64));
+                        }
+                    }
+                }
+                if let Some((r, _)) = plan.lag
+                    && plan.sync_crash > 0
+                    && !quiet
+                    && outcome.sync_crashes < SYNC_CRASHES
+                    && group_replicas[r].as_ref().is_some_and(Replica::syncing)
+                    && !nodes[r].down()
+                    && crashes.next_u64() % u64::from(storage::MILLION) < u64::from(plan.sync_crash)
+                {
+                    let replica = group_replicas[r].as_ref().expect("syncing");
+                    let phase = usize::from(replica.adopting().is_some())
+                        + 2 * usize::from(replica.fetching());
+                    outcome.sync_crash_phases[phase] += 1;
+                    nodes[r].crash();
+                    outcome.sync_crashes += 1;
+                    log.push(sim.now(), LogEvent::Note("sync crash", r as u64));
+                }
                 if faults.crash_all == Some(sim.now()) {
                     for node in nodes.iter_mut().filter(|node| !node.down()) {
                         node.crash();
@@ -1312,7 +1588,16 @@ pub fn run_plan(
                         // before the headers its superblock names begin.
                         let (head, damaged) = recovered_head(&mut nodes[i].disk, pool);
                         let views = durable_views(&mut nodes[i].disk, identity(i as u8), pool);
-                        let gap = views.is_ok_and(|(_, _, first)| head + 1 < first);
+                        let gap = views.is_ok_and(|(_, _, first, checkpoint)| {
+                            head.max(checkpoint) + 1 < first
+                        });
+                        if plan.lag.is_some_and(|(r, _)| r == i)
+                            && let Some((target, armed)) = adopt_pending.take()
+                        {
+                            let durable = views.is_ok_and(|(.., checkpoint)| checkpoint >= target);
+                            settled(&mut outcome, durable, armed);
+                            adopt_restart = armed.then_some(target);
+                        }
                         uncertain[i] = damaged || gap;
                         outcome.gap_restarts += u64::from(gap && !damaged);
                         nodes[i].restart();
@@ -1331,7 +1616,7 @@ pub fn run_plan(
                         if let Some(replica) = replica
                             && corrupt.replicas & 1 << i != 0
                         {
-                            let (_, reference) =
+                            let (_, reference, _) =
                                 replica.state_machine().blocks[corrupt.block as usize];
                             let offset = (reference.address - 1) * BLOCK_SIZE as u64;
                             nodes[i]
@@ -1357,13 +1642,12 @@ pub fn run_plan(
                             && choose.next_u64().is_multiple_of(4)
                         {
                             let index = (choose.next_u64() % blocks) as usize;
-                            let reference = replica.state_machine().blocks[index].1;
-                            reads[i].push((reference, false));
+                            let (_, reference, kind) = replica.state_machine().blocks[index];
+                            reads[i].push((reference, kind, false));
                         }
-                        for read in reads[i].iter_mut().filter(|(_, issued)| !issued) {
-                            let issued =
-                                replica.read_block(&mut nodes[i], read.0, BlockType::PartData);
-                            read.1 = issued.is_ok();
+                        for read in reads[i].iter_mut().filter(|(_, _, issued)| !issued) {
+                            let issued = replica.read_block(&mut nodes[i], read.0, read.1);
+                            read.2 = issued.is_ok();
                         }
                     }
                 }
@@ -1411,8 +1695,23 @@ pub fn run_plan(
     }
     outcome.trace = sim.trace();
     outcome.firings = firings.next_u64();
+    if let Some((r, _)) = plan.lag
+        && let Some((target, armed)) = adopt_pending
+    {
+        // Kept down.
+        nodes[r].disk.set_faults(storage::Faults::default());
+        let views = durable_views(&mut nodes[r].disk, identity(r as u8), pool);
+        settled(&mut outcome, views.is_ok_and(|(.., c)| c >= target), armed);
+    }
     let live = || (0..n).filter(|&i| faults.cut_off & 1 << i == 0);
     outcome.live = live().filter(|&i| group_replicas[i].is_some()).count();
+    outcome.up = group_replicas.iter().map(Option::is_some).collect();
+    outcome.asking = (0..n)
+        .map(|i| {
+            let alive = faults.cut_off & 1 << i == 0;
+            alive && (group_replicas[i].as_ref()).is_some_and(|r| r.syncing() && !r.fetching())
+        })
+        .collect();
     outcome.certain = live()
         .filter(|&i| {
             group_replicas[i]
@@ -1422,7 +1721,7 @@ pub fn run_plan(
         .count();
     outcome.incomplete = complete(&group_replicas, faults).err();
     if outcome.incomplete.is_some() {
-        outcome.unrepairable = unrepairable(&group_replicas, faults);
+        outcome.unrepairable = unrepairable(&group_replicas, &nodes, &watch.committed, faults);
     }
     outcome.stuck = outcome.unrepairable.filter(|&op| {
         let live: Vec<_> = live().filter_map(|i| group_replicas[i].as_ref()).collect();
@@ -1445,26 +1744,64 @@ pub fn run_plan(
         }
     }
     if faults.grid {
+        // How each live replica holds `reference` on its disk.
+        let copies = |reference: Reference| -> Vec<Held> {
+            let mut bytes = vec![0; BLOCK_SIZE];
+            let offset = (reference.address - 1) * BLOCK_SIZE as u64;
+            live()
+                .filter_map(|j| group_replicas[j].as_ref().map(|r| (j, r.state_machine())))
+                .map(|(j, recorder)| {
+                    if !recorder.blocks.iter().any(|&(_, r, _)| r == reference) {
+                        return Held::Absent;
+                    }
+                    let disk = &nodes[j].disk;
+                    disk.peek(Zone::Grid, offset, &mut bytes);
+                    let replica = group_replicas[j].as_ref().expect("live");
+                    held(
+                        recorder.holds(reference, &bytes),
+                        disk.damaged(Zone::Grid, offset, BLOCK_SIZE as u64),
+                        replica.unfetched(reference),
+                    )
+                })
+                .collect()
+        };
         for i in live().filter(|&i| group_replicas[i].is_some()) {
             let replica = group_replicas[i].as_ref().expect("alive");
-            if let Some(&(reference, issued)) = reads[i].first() {
-                outcome.unread.get_or_insert(format!(
-                    "replica {i} did not finish a read of block {} (issued {issued}; {})",
+            if let Some(&(reference, _, issued)) = reads[i].first()
+                && outcome.unread.is_none()
+            {
+                let copies = copies(reference);
+                outcome.unread = Some(format!(
+                    "replica {i} did not finish a read of block {} (issued {issued}; {}; live \
+                     copies {copies:?})",
                     reference.address,
                     replica.grid_state()
                 ));
+                outcome.unread_excused = beyond_repair(&copies);
             }
             let mut bytes = vec![0; BLOCK_SIZE];
-            for &(_, reference) in &replica.state_machine().blocks {
+            for &(_, reference, _) in &replica.state_machine().blocks {
                 let offset = (reference.address - 1) * BLOCK_SIZE as u64;
                 nodes[i].disk.peek(Zone::Grid, offset, &mut bytes);
-                if !replica.state_machine().holds(reference, &bytes) {
-                    outcome.grid_damaged.get_or_insert(format!(
-                        "replica {i}'s grid does not hold block {} as written",
-                        reference.address
-                    ));
+                // One that is not excused is the one reported.
+                let reported = outcome.grid_damaged.is_some() && !outcome.damaged_excused;
+                if reported || replica.state_machine().holds(reference, &bytes) {
+                    continue;
                 }
+                let copies = copies(reference);
+                outcome.grid_damaged = Some(format!(
+                    "replica {i}'s grid does not hold block {} as written (live copies \
+                     {copies:?})",
+                    reference.address
+                ));
+                outcome.damaged_excused = beyond_repair(&copies);
             }
+            // A tour that waits on a block no live replica holds intact
+            // never ends, so the fetching replica never completes its log.
+            outcome.fetch_blocked |= replica.fetching()
+                && (replica.state_machine().blocks.iter()).any(|&(_, reference, _)| {
+                    replica.unfetched(reference) && beyond_repair(&copies(reference))
+                });
         }
     }
     // Invariant 2: the primary of the latest view in status normal holds
@@ -1498,7 +1835,8 @@ fn grid_checkpoint(
     for (i, replica) in replicas.iter().enumerate() {
         let Some(replica) = replica else { continue };
         let blocks = replica.state_machine().blocks.len();
-        if blocks > 0 && !seen[i].contains_key(&blocks) {
+        // A syncing replica's state names blocks it is still fetching.
+        if blocks > 0 && !seen[i].contains_key(&blocks) && !replica.syncing() {
             let grid = nodes[i].disk.zone_hash(Zone::Grid);
             seen[i].insert(blocks, (grid, replica.scrub_position()));
             if let Some(at) = seen
@@ -1514,6 +1852,115 @@ fn grid_checkpoint(
                 }
                 outcome.positions_differ += u64::from(at.iter().any(|&&(_, p)| p != at[0].1));
             }
+        }
+    }
+}
+
+/// A lying peer's rewrite of a message: a sync_checkpoint names a
+/// checkpoint one interval past the one it holds, with its header sealed
+/// again, and another manifest root.
+fn lie(bytes: &mut [u8]) {
+    let (head, body) = bytes.split_at_mut(HEADER);
+    let mut header = *Header::decode(head).expect("a message received whole");
+    if header.command() != Some(Command::SyncCheckpoint) {
+        return;
+    }
+    let mut checkpoint = *Header::decode(&body[..HEADER]).expect("a checkpoint header");
+    let op = checkpoint.op.get() + FORMAT.checkpoint_interval_ops;
+    checkpoint.op = op.into();
+    checkpoint.seal(&[]);
+    body[..HEADER].copy_from_slice(checkpoint.as_bytes());
+    body[HEADER] ^= 1; // The manifest's address.
+    header.op = op.into();
+    header.seal(body);
+    head.copy_from_slice(header.as_bytes());
+}
+
+/// Bytes of a message header.
+const HEADER: usize = FORMAT.header_size as usize;
+
+/// What a replica's grid holds at a checkpoint: the checkpoint op's header
+/// checksum, the root block, and each block the state names, with a hash
+/// of its bytes on disk, or `None` where an injected fault damaged it.
+#[derive(PartialEq, Eq)]
+struct Snapshot {
+    header: u128,
+    root: Reference,
+    blocks: Vec<(Reference, Option<u128>)>,
+}
+
+/// The storage convergence checker (document 06): at every checkpoint,
+/// all replicas of the group that reached it have the same superblock
+/// roots and byte-identical grids, compared block by block over every
+/// block the state names, except those an injected fault damaged that
+/// repair has not yet written back.
+struct Converge {
+    first: BTreeMap<u64, (usize, Snapshot)>,
+    looked: Vec<u64>,
+}
+
+impl Converge {
+    /// Records each replica that reached a new checkpoint, and is not
+    /// fetching it, and compares it with the first to reach that one.
+    fn check(
+        &mut self,
+        replicas: &[Option<Replica<'_, Recorder>>],
+        nodes: &[Node],
+        outcome: &mut Outcome,
+    ) {
+        for (i, replica) in replicas.iter().enumerate() {
+            let Some(replica) = replica else { continue };
+            let Some((header, roots)) = replica.checkpoint() else {
+                continue;
+            };
+            let op = header.op.get();
+            // An opening replica has not loaded its checkpoint yet.
+            if op <= self.looked[i] || replica.syncing() || replica.opening() {
+                continue;
+            }
+            self.looked[i] = op;
+            let disk = &nodes[i].disk;
+            let mut bytes = vec![0; BLOCK_SIZE];
+            let blocks = (replica.state_machine().blocks.iter())
+                .filter(|&&(at, ..)| at <= op)
+                .map(|&(_, reference, _)| {
+                    let offset = (reference.address - 1) * BLOCK_SIZE as u64;
+                    disk.peek(Zone::Grid, offset, &mut bytes);
+                    let damaged = disk.damaged(Zone::Grid, offset, BLOCK_SIZE as u64);
+                    (reference, (!damaged).then(|| checksum(&bytes)))
+                })
+                .collect();
+            let snapshot = Snapshot {
+                header: header.checksum.get(),
+                root: roots.manifest,
+                blocks,
+            };
+            outcome.converged += 1;
+            let Some((j, first)) = self.first.get(&op) else {
+                self.first.insert(op, (i, snapshot));
+                continue;
+            };
+            let differs = (first.blocks.iter().zip(&snapshot.blocks))
+                .position(|(a, b)| a.0 != b.0 || a.1.is_some() && b.1.is_some() && a.1 != b.1);
+            let what = if first.header != snapshot.header {
+                "the checkpoint op's header".to_string()
+            } else if first.root != snapshot.root {
+                "the root block".to_string()
+            } else if first.blocks.len() != snapshot.blocks.len() {
+                format!(
+                    "{} blocks, not {}",
+                    snapshot.blocks.len(),
+                    first.blocks.len()
+                )
+            } else if let Some(k) = differs {
+                format!("block {} (address {})", k, snapshot.blocks[k].0.address)
+            } else {
+                continue;
+            };
+            outcome.broken.get_or_insert(format!(
+                "storage convergence: replica {i}'s checkpoint {op} differs from replica {j}'s \
+                 in {what}"
+            ));
         }
     }
 }
@@ -1589,6 +2036,7 @@ fn complete(replicas: &[Option<Replica<'_, Recorder>>], faults: Faults) -> Resul
             && r.log_head() == r.op()
             && r.commit_min() == r.op()
             && r.faulty() == 0
+            && !r.syncing()
     };
     if live.len() < replicas.len() / 2 + 1 || live.iter().all(|(_, r)| whole(r)) {
         return Ok(());
@@ -1597,13 +2045,16 @@ fn complete(replicas: &[Option<Replica<'_, Recorder>>], faults: Faults) -> Resul
         .iter()
         .map(|(i, r)| {
             format!(
-                "replica {i}: {:?} in view {}, head {}, op {}, executed {}, {} damaged",
+                "replica {i}: {:?} in view {}, head {}, op {}, executed {}, {} damaged, \
+                 checkpoint {}, syncing {}",
                 r.status(),
                 r.view(),
                 r.log_head(),
                 r.op(),
                 r.commit_min(),
-                r.faulty()
+                r.faulty(),
+                r.checkpoint_op(),
+                r.syncing()
             )
         })
         .collect::<Vec<_>>()
@@ -1611,24 +2062,56 @@ fn complete(replicas: &[Option<Replica<'_, Recorder>>], faults: Faults) -> Resul
 }
 
 /// An op that a live replica lacks, below the longest live log's head, or
-/// holds damaged, and that no other live replica holds undamaged.
-fn unrepairable(replicas: &[Option<Replica<'_, Recorder>>], faults: Faults) -> Option<u64> {
-    let live: Vec<&Replica<'_, Recorder>> = replicas
+/// holds damaged, and that no other live replica holds undamaged. A replica
+/// within a WAL of the head repairs every op after its log, in order, so the
+/// first op no peer holds is the one it stops at; one further behind syncs
+/// instead, which the sync checks see to. A peer holds an op before the
+/// checkpoint its log starts from only as its WAL kept it: the committed
+/// prepare (`committed`), in a slot no injected fault touched.
+fn unrepairable(
+    replicas: &[Option<Replica<'_, Recorder>>],
+    nodes: &[Node],
+    committed: &BTreeMap<(u64, u128), u32>,
+    faults: Faults,
+) -> Option<u64> {
+    let live: Vec<(usize, &Replica<'_, Recorder>)> = replicas
         .iter()
         .enumerate()
         .filter(|(i, _)| faults.cut_off & 1 << i == 0)
-        .filter_map(|(_, r)| r.as_ref())
+        .filter_map(|(i, r)| Some((i, r.as_ref()?)))
         .collect();
-    let head = live.iter().map(|r| r.op()).max()?;
-    let intact = |op: u64, other: usize| {
-        live.iter()
-            .enumerate()
-            .any(|(q, r)| q != other && r.op() >= op && !r.damaged(op))
+    let head = live.iter().map(|(_, r)| r.op()).max()?;
+    // shortcut: checks only op's own WAL copy, not the header chain from it up to replica q's
+    // checkpoint that request_headers needs, so a broken chain is reported as a stall rather
+    // than excused (stricter, never hiding one); check the chain if such a seed turns up.
+    let kept = |q: usize, r: &Replica<'_, Recorder>, op: u64| {
+        let Some((&(_, checksum), _)) = committed.range((op, 0)..=(op, u128::MAX)).next() else {
+            return false;
+        };
+        r.wal_header(op).is_some_and(|h| {
+            let offset = op % FORMAT.wal_slot_count * FORMAT.message_size_max;
+            let len = u64::from(h.size.get());
+            h.checksum.get() == checksum && !nodes[q].disk.damaged(Zone::WalPrepares, offset, len)
+        })
     };
-    live.iter().enumerate().find_map(|(i, r)| {
-        let lacks = (r.op() < head).then_some(r.op() + 1);
+    let intact = |op: u64, other: usize| {
+        live.iter().any(|&(q, r)| {
+            let before = op <= r.checkpoint_op() && r.prepare_header(op).is_none();
+            q != other
+                && if before {
+                    kept(q, r, op)
+                } else {
+                    r.op() >= op && !r.damaged(op)
+                }
+        })
+    };
+    live.iter().find_map(|&(i, r)| {
+        let repairs = head <= r.op() + FORMAT.wal_slot_count;
+        let lacks = repairs
+            .then(|| (r.op() + 1..=head).find(|&op| !intact(op, i)))
+            .flatten();
         let damaged = (1..=r.op()).find(|&op| r.damaged(op) && !intact(op, i));
-        lacks.filter(|&op| !intact(op, i)).or(damaged)
+        lacks.or(damaged)
     })
 }
 
@@ -1648,6 +2131,11 @@ fn take(i: usize, replica: &Replica<'_, Recorder>, outcome: &mut Outcome) {
     outcome.grid_unrepairable += replica.grid_unrepairable();
     outcome.scrub_found += replica.scrub_found();
     outcome.scrub_cycles += replica.scrub_cycles();
+    let (syncs, adopted) = replica.syncs();
+    outcome.syncs += syncs;
+    outcome.adopted += adopted;
+    outcome.sync_answers += replica.received(Command::SyncCheckpoint);
+    outcome.checkpoint_ops[i] = replica.checkpoint_op();
     let head = replica.prepare_header(replica.op());
     outcome.heads[i] = head.map_or(0, |h| h.checksum.get());
     if i == 0 {
@@ -1679,8 +2167,11 @@ fn crashed(
     // The checker reads the disk as it is, with no fault of its own.
     node.disk.set_faults(storage::Faults::default());
     let (head, uncertain) = recovered_head(&mut node.disk, pool);
+    let views = durable_views(&mut node.disk, identity, pool);
     node.disk.set_faults(storage_faults);
-    let lost = head < claimed && !uncertain;
+    // The ops up to the durable checkpoint are in it, not in the WAL.
+    let checkpoint = views.as_ref().map_or(0, |&(.., checkpoint)| checkpoint);
+    let lost = head.max(checkpoint) < claimed && !uncertain;
     if header_faults {
         outcome.unchecked_crashes += 1;
     } else if lost && outcome.lost.is_none() {
@@ -1688,9 +2179,9 @@ fn crashed(
             "replica {i} acknowledged op {claimed}, but its WAL holds ops up to {head} after its crash"
         ));
     }
-    let broken = match durable_views(&mut node.disk, identity, pool) {
+    let broken = match views {
         Err(error) => Some(format!("replica {i}'s superblock does not open: {error:?}")),
-        Ok((view, log_view, _)) if view < sent_view || log_view < sent_log_view => Some(format!(
+        Ok((view, log_view, ..)) if view < sent_view || log_view < sent_log_view => Some(format!(
             "replica {i} sent messages of view {sent_view} and log_view {sent_log_view}, \
              but its superblock holds {view} and {log_view} after its crash"
         )),
@@ -1712,6 +2203,86 @@ fn damage_head(disk: &mut Disk, head: u64, entry: bool) {
     }
 }
 
+/// How a replica that crashed while it adopted a checkpoint went on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterCrash {
+    /// It was not restarted.
+    KeptDown,
+    /// It restarted from its old state, and syncs again.
+    RestartedSync,
+    /// It restarted from the adopted checkpoint, and fetches its blocks.
+    ResumedFetch,
+}
+
+/// A crash of the lagging replica while it adopted a checkpoint, `armed`
+/// or not, settled: the checkpoint was `durable` on its disk or not.
+fn settled(outcome: &mut Outcome, durable: bool, armed: bool) {
+    outcome.adopted += u64::from(durable);
+    if armed {
+        outcome.adopt_crash = Some((durable, AfterCrash::KeptDown));
+    }
+}
+
+/// Rounds of the event loops at one virtual time after which a run is hung:
+/// far more than the completions any instant brings.
+const ROUNDS_MAX: u64 = 100_000;
+
+/// Storage write and fsync boundaries of a superblock update: a write and
+/// an fsync of each of the four copies, each submitted and completed.
+const ADOPT_BOUNDARIES: u64 = 16;
+
+/// How a live replica holds a block on its disk at the end of a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// Its state names no such block: it holds no state at that
+    /// checkpoint, as a replica that lags past the WALs and has not synced;
+    /// or its sync has still to fetch it.
+    Absent,
+    /// As written.
+    Intact,
+    /// Not as written, in sectors an injected fault corrupted.
+    Damaged,
+    /// Not as written, where no injected fault reached: a bug.
+    Wrong,
+}
+
+/// How a replica whose state names a block holds it: its bytes `intact`,
+/// in sectors a fault `damaged`, or `unfetched` by its sync
+/// (`Replica::unfetched`). One its sync went past, with bytes no fault
+/// explains, is a bug however the replica syncs.
+pub fn held(intact: bool, damaged: bool, unfetched: bool) -> Held {
+    match (intact, damaged, unfetched) {
+        (true, _, _) => Held::Intact,
+        (_, true, _) => Held::Damaged,
+        (_, _, true) => Held::Absent,
+        _ => Held::Wrong,
+    }
+}
+
+/// Whether a block that a read did not finish, or that a replica's grid
+/// does not hold as written, was beyond repair, given how each live replica
+/// holds it: none holds it intact, and none holds bytes no injected fault
+/// explains. Its only intact copy is then on a replica that is down; a
+/// replica that lags past the WALs holds none of the state, so the bound of
+/// crate::storage no longer leaves a live copy.
+pub fn beyond_repair(copies: &[Held]) -> bool {
+    copies
+        .iter()
+        .all(|c| matches!(c, Held::Absent | Held::Damaged))
+}
+
+/// Whether a live replica was still asking for a checkpoint to sync to at
+/// the end with fewer than a replication quorum of the other replicas
+/// alive: it adopts a checkpoint only once that many peers named it
+/// (document 02 section 5; document 02a, C6: one peer alone is never
+/// enough), so its log cannot be completed. One that loads a checkpoint
+/// needs any one peer per block, and is not excused.
+pub fn sync_without_quorum(outcome: &Outcome) -> bool {
+    let n = outcome.executed.len();
+    let others = outcome.live.saturating_sub(1);
+    outcome.asking.iter().any(|&s| s) && others < n.div_ceil(2)
+}
+
 /// The checker's verdict on a run with `faults`: `None` if it holds.
 pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
     if let Some(lost) = &outcome.lost {
@@ -1730,8 +2301,13 @@ pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
         }
     }
     let quorum = outcome.executed.len() / 2 + 1;
+    // A peer gives a block only once it has executed as far as the asker,
+    // which no replica stuck before an unrepairable op does.
+    let unread = outcome.unread.as_ref().filter(|_| !outcome.unread_excused);
+    let damaged = (outcome.grid_damaged.as_ref()).filter(|_| !outcome.damaged_excused);
     if outcome.live >= quorum
-        && let Some(grid) = outcome.unread.as_ref().or(outcome.grid_damaged.as_ref())
+        && outcome.unrepairable.is_none()
+        && let Some(grid) = unread.or(damaged)
     {
         return Some(grid.clone());
     }
@@ -1747,7 +2323,8 @@ pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
                 RECOVERY / MILLISECOND
             ));
         }
-        let excluded = outcome.unrepairable.is_some();
+        let excluded =
+            outcome.unrepairable.is_some() || sync_without_quorum(outcome) || outcome.fetch_blocked;
         return (!excluded && outcome.complete.is_none_or(|at| at > COMPLETE)).then(|| {
             format!(
                 "with {live} replicas alive, the logs were not complete and identical within {} ms \

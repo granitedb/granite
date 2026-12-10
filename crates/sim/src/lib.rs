@@ -19,6 +19,7 @@ pub mod replica;
 pub mod runner;
 pub mod scheduler;
 pub mod storage;
+pub mod sync;
 
 pub use node::Node;
 pub use scheduler::{Clock, Scheduler};

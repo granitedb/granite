@@ -476,6 +476,16 @@ impl Disk {
         self.zones[zone as usize].read(offset, out);
     }
 
+    /// Whether any byte of `len` at `offset` of `zone` holds what the
+    /// process did not write, by an injected fault: for a checker.
+    pub fn damaged(&self, zone: Zone, offset: u64, len: u64) -> bool {
+        let state = self.group.0.borrow();
+        let flags = &state.corrupt[self.replica][zone as usize];
+        let sectors = offset / SECTOR..(offset + len).div_ceil(SECTOR);
+        flags[usize::try_from(sectors.start).unwrap()..usize::try_from(sectors.end).unwrap()]
+            .contains(&true)
+    }
+
     /// Flips a bit of the byte at `offset` of `zone`, outside the faults
     /// and their bound: a test's damage.
     pub fn damage(&mut self, zone: Zone, offset: u64) {

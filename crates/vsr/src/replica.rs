@@ -2408,10 +2408,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         }
         for k in ops {
             // Before the log, a header of the WAL the caller chained to it.
-            let h = (self
-                .log_header(k)
-                .or_else(|| self.wal.header_of(k).copied()))
-            .expect("the log's headers are held");
+            let wal = || (k < self.log_start).then(|| self.wal.header_of(k).copied());
+            let h = (self.log_header(k).or_else(|| wal().flatten()))
+                .expect("the log's headers are held");
             bytes[at..at + HEADER].copy_from_slice(h.as_bytes());
             at += HEADER;
         }
@@ -4871,6 +4870,38 @@ mod tests {
         peer.pump(&pool);
         let unavailable = peer.of(Command::Headers) == [(99, Vec::new())];
         assert!(unavailable, "not available: no header chains to the start");
+    }
+
+    /// A header of the WAL stands in for one of the log only before the
+    /// log's start: an op after it that the log lacks stops the replica,
+    /// though the WAL holds a header for it.
+    #[test]
+    #[should_panic(expected = "the log's headers are held")]
+    fn a_gap_in_the_log_after_its_start_stops_the_replica() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(32));
+        let mut peer = Listener::new(&hub, 1);
+        let mut io = Memory::new(&hub, Peer(0), zones(), 64, 0);
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 0,
+            peers: vec![Peer(0), Peer(1)],
+        };
+        let mut r = Replica::new(&mut io, config, Noop, &pool);
+        let (header, body) = request(b"x");
+        while r.op() < 120 {
+            if r.queued() == 0 {
+                r.request(&mut io, &header, &body).unwrap();
+            }
+            drain(&mut io, &mut r);
+            peer.pump(&pool);
+        }
+        drain(&mut io, &mut r);
+        // The log ends at op 110 with no headers after it; the WAL holds 115.
+        (r.op, r.log_headers) = (110, Default::default());
+        assert!(r.wal.header_of(115).is_some());
+        let mut header = r.header(Command::StartView);
+        r.headers_message(&mut header, &[], 111..=115);
     }
 
     /// Replica 2 of 3, a backup of view 0 with an empty log, once a commit

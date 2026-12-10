@@ -2081,6 +2081,9 @@ fn unrepairable(
         .filter_map(|(i, r)| Some((i, r.as_ref()?)))
         .collect();
     let head = live.iter().map(|(_, r)| r.op()).max()?;
+    // shortcut: checks only op's own WAL copy, not the header chain from it up to replica q's
+    // checkpoint that request_headers needs, so a broken chain is reported as a stall rather
+    // than excused (stricter, never hiding one); check the chain if such a seed turns up.
     let kept = |q: usize, r: &Replica<'_, Recorder>, op: u64| {
         let Some((&(_, checksum), _)) = committed.range((op, 0)..=(op, u128::MAX)).next() else {
             return false;

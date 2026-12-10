@@ -1738,6 +1738,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
 
     /// Writes again the prepare of a slot a read found damaged.
     fn rewrite<I: Io>(&mut self, io: &mut I, header: &Header, body: &[u8]) {
+        // A sync adopting a checkpoint drops the slot with the log, and
+        // moves the WAL's head once nothing is in flight.
+        if matches!(self.sync, Some(Sync::Adopting(_))) {
+            return;
+        }
         let Some(mut message) = self.pool.acquire() else {
             return;
         };
@@ -1766,9 +1771,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     }
 
     /// Hands the prepares not yet in the WAL to it, in op order, as far as
-    /// it takes them.
+    /// it takes them; none while a sync adopts a checkpoint, which drops
+    /// them.
     fn append<I: Io>(&mut self, io: &mut I) {
-        while self.appended < self.op {
+        let adopting = matches!(self.sync, Some(Sync::Adopting(_)));
+        while self.appended < self.op && !adopting {
             let i = self.index(self.appended + 1).expect("held until appended");
             let message = self.pipeline[i].message.clone();
             if self.wal.append(io, message).is_err() {
@@ -4954,6 +4961,52 @@ mod tests {
         body.resize(SYNC_BODY, 0);
         let op = Header::decode(checkpoint).unwrap().op.get();
         sent(from, Command::SyncCheckpoint, 0, op, 0, &body)
+    }
+
+    /// While a lagging replica makes the checkpoint a quorum named durable,
+    /// it starts no WAL write: not a peer's copy of a prepare whose slot is
+    /// damaged, nor a prepare it holds that the WAL has not taken yet. The
+    /// adoption then moves the WAL's head, which needs nothing in flight.
+    #[test]
+    fn a_replica_adopting_a_checkpoint_starts_no_wal_write() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(32));
+        let mut io = Memory::new(&hub, Peer(2), zones(), 64, 2);
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 2,
+            peers: (0..3).map(Peer).collect(),
+        };
+        let mut r = Replica::new(&mut io, config, Noop, &pool);
+        drain(&mut io, &mut r);
+        let mut checksums = vec![checksum(&CLUSTER.to_le_bytes())];
+        let mut prepares = Vec::new();
+        for op in 1..=3 {
+            let p = prepare(op, checksums[op as usize - 1], &[op as u8]);
+            checksums.push(Header::decode(&p).unwrap().checksum.get());
+            r.receive(&mut io, &p);
+            drain(&mut io, &mut r);
+            prepares.push(p);
+        }
+        r.set_faulty(2, true);
+        r.receive(&mut io, &sent(0, Command::Commit, 0, 0, SLOTS + 10, &[]));
+        drain(&mut io, &mut r);
+        // Op 3 is held, and not yet in the WAL.
+        r.wal.rewind(2, checksums[2]);
+        r.appended = 2;
+        let checkpoint = prepare(CHECKPOINT_INTERVAL, 5, b"c");
+        for from in [0, 1] {
+            r.receive(&mut io, &sync_checkpoint(from, &checkpoint));
+        }
+        assert!(r.persisting && matches!(r.sync, Some(Sync::Adopting(_))));
+        r.receive(&mut io, &prepares[1]);
+        r.append(&mut io);
+        assert!(r.wal.idle(), "no write of op 2 or op 3 is in flight");
+        drain(&mut io, &mut r);
+        assert_eq!(
+            (r.checkpoint_op(), r.syncs()),
+            (CHECKPOINT_INTERVAL, (1, 1))
+        );
     }
 
     /// A lagging replica that becomes the new primary of a view change while

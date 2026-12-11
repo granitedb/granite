@@ -2,7 +2,7 @@
 
 The design is in document 02 section 5 (Checkpoints, State sync) and the message table of section 2; the superblock's checkpoint header is in document 01 section 2, and the replica's checkpoint in document 01 section 7. The code is in `crates/vsr/src/replica.rs` (taking a checkpoint, the write hold, restarting from one), `crates/vsr/src/replica/sync.rs` (state sync), `crates/vsr/src/replica/grid.rs` (loading a checkpoint's blocks) and `crates/storage/src/superblock.rs` and `wal.rs`. The simulator scenarios are `sync`, `sync-crash` and `sync-exclusions` in `crates/sim/src/sync.rs`; the tests are in `crates/sim/tests/sync.rs` and `granite_vsr::replica`.
 
-The seed runs below are of commit 20dbee7f, from a copy of the tree without its git directory, so the runner prints "commit unknown". The machine is an Apple M4 Pro laptop (14 cores) shared with other work, so no timing here is a real-hardware number.
+The seed runs below are of commit 20dbee7f, the card's last code commit, and of 790dadf0, the card merged with main plus one fix from the review before merging: a WAL write started while a sync adopted a checkpoint, still in flight when the adoption moved the WAL's head, stopped the replica on the assertion of `Wal::reset`; a replica now starts no WAL write while it adopts (`a_replica_adopting_a_checkpoint_starts_no_wal_write`). `sync` and `sync-crash` ran again on 790dadf0; `grid` and `sync-exclusions` ran on 20dbee7f only, as the fix changes nothing outside an adoption. Each ran from a copy of the tree without its git directory, so the runner prints "commit unknown". The machine is an Apple M4 Pro laptop (14 cores) shared with other work, so no timing here is a real-hardware number.
 
 ## The scenarios
 
@@ -17,23 +17,25 @@ The checkers, besides those of the `replica` and `grid` scenarios (invariants 1,
 
 Each seed gate ran the `sim` binary built with `--profile sim` from that tree, in steps of `sim --scenario SCENARIO --jobs 4 --range FIRST COUNT`; together these are `cargo run --profile sim --locked -p granite-sim --bin sim -- --scenario SCENARIO --range 0 N`. Every fault was on and every checker active:
 
-| Scenario | Seeds | Failed | Steps | Seconds per step |
-|---|---|---:|---|---|
-| `sync` | 0 to 9,999 | 0 | 10 of 1,000 | 148 to 195 |
-| `sync-crash` | 0 to 9,999 | 0 | 10 of 1,000 | 147 to 205 |
-| `grid` (T2.2.6, again on this commit) | 0 to 99,999 | 0 | 40 of 2,500 | 259 to 349 |
-| `sync-exclusions` | 0 to 9,999 | all, by design | 100 of 100 | 30 to 47 |
+| Scenario | Commit | Seeds | Failed | Steps | Seconds per step |
+|---|---|---|---:|---|---|
+| `sync` | 790dadf0 | 0 to 9,999 | 0 | 10 of 1,000 | 147 to 295 |
+| `sync-crash` | 790dadf0 | 0 to 9,999 | 0 | 10 of 1,000 | 153 to 265 |
+| `sync` | 20dbee7f | 0 to 9,999 | 0 | 10 of 1,000 | 148 to 195 |
+| `sync-crash` | 20dbee7f | 0 to 9,999 | 0 | 10 of 1,000 | 147 to 205 |
+| `grid` (T2.2.6, again) | 20dbee7f | 0 to 99,999 | 0 | 40 of 2,500 | 259 to 349 |
+| `sync-exclusions` | 20dbee7f | 0 to 9,999 | all, by design | 100 of 100 | 30 to 47 |
 
 The gates of the card:
-- A replica partitioned for longer than the WAL covers rejoins and reaches a byte-identical grid at the next checkpoint: `sync`, 10,000 seeds, 0 failed. Its checkers require two things: that a lagging replica that passed the WALs adopted a checkpoint and then took the second, 1,920, or synced to it; and that its superblock roots and blocks equal those of the first replica to reach each checkpoint. `a_replica_behind_the_wals_syncs_and_takes_the_next_checkpoint` checks the same for four seeds.
+- A replica partitioned for longer than the WAL covers rejoins and reaches a byte-identical grid at the next checkpoint: `sync`, 10,000 seeds, 0 failed on each commit. Its checkers require two things: that a lagging replica that passed the WALs adopted a checkpoint and then took the second, 1,920, or synced to it; and that its superblock roots and blocks equal those of the first replica to reach each checkpoint. `a_replica_behind_the_wals_syncs_and_takes_the_next_checkpoint` checks the same for four seeds.
 - A replica never adopts a checkpoint that a quorum has not confirmed: the assertion "a checkpoint that a replication quorum of peers did not name is never adopted" in `adopt_checkpoint` (`crates/vsr/src/replica/sync.rs`). `a_single_lying_peer_never_has_its_checkpoint_adopted` runs a single lying peer in the simulator, in groups of 3 and 5. `a_lagging_backup_adopts_only_a_checkpoint_a_replication_quorum_names` tests the rule, and `a_checkpoint_one_peer_names_is_never_adopted` the assertion.
-- A crash at any point during sync leaves the replica able to restart or resume, never with a mix of two checkpoints that it treats as valid: `sync-crash`, 10,000 seeds, 0 failed, with the same checkers. A mix of two checkpoints would fail storage convergence and the executed-ops check. The phases its crashes hit are counted below.
-- During sync the replica serves no reads and acknowledges no prepares beyond what it holds durably. For prepares, two assertions hold this: "a sync adopts a checkpoint past every op the replica may have acknowledged" and "at or before the checkpoint the log starts from"; `a_synced_replica_that_acknowledges_the_checkpoint_op_stops` tests the second. For reads, `read_block` (`crates/vsr/src/replica/grid.rs`) refuses every read with `Busy` while a sync runs, so there is no read for an assertion to catch; `a_syncing_replica_refuses_reads` tests the refusal.
-- Storage convergence holds at every checkpoint for all replicas that reached it: the checker of `sync` and `sync-crash`, above, held in all 20,000 seeds.
+- A crash at any point during sync leaves the replica able to restart or resume, never with a mix of two checkpoints that it treats as valid: `sync-crash`, 10,000 seeds, 0 failed on each commit, with the same checkers. A mix of two checkpoints would fail storage convergence and the executed-ops check. The phases its crashes hit are counted below.
+- During sync the replica serves no reads and acknowledges no prepares beyond what it holds durably. For prepares, two assertions hold this: "a sync adopts a checkpoint past every op the replica may have acknowledged" and "at or before the checkpoint the log starts from"; `a_synced_replica_that_acknowledges_the_checkpoint_op_stops` tests the second. For reads, `read_block` (`crates/vsr/src/replica/grid.rs`) refuses every read with `Busy` while a sync runs, and the assertion "a syncing replica serves no reads" stops the replica if a read of its caller's completes while it loads a checkpoint (the adoption waits until no read is outstanding); `a_syncing_replica_refuses_reads` tests the refusal.
+- Storage convergence holds at every checkpoint for all replicas that reached it: the checker of `sync` and `sync-crash`, above, held in all 20,000 seeds on each commit.
 - Sync time for a 100 GiB data file over a 10 Gbit link, measured on real hardware: open. No real hardware was available, and no laptop number closes this gate.
-- Commit latency on the healthy replicas during a peer's sync stays within 10% of baseline: `commit_latency_while_a_peer_syncs_stays_within_ten_percent` runs 16 seeds twice, in the simulator's data-center latency model, and compares the commit latency at the primary over the ops prepared after the lagging replica is let in. The baseline runs never let it in. On 20dbee7f the p99 was 2.60 ms over 14,308 ops with the replica out, and 2.12 ms over 14,249 ops while it synced and wrote back 976 blocks. That is 18% lower, within the 10% bound, which the test asserts. It is a simulator number, not a real-hardware one.
+- Commit latency on the healthy replicas during a peer's sync stays within 10% of baseline: `commit_latency_while_a_peer_syncs_stays_within_ten_percent` runs 16 seeds twice, in the simulator's data-center latency model, and compares the commit latency at the primary over the ops prepared after the lagging replica is let in. The baseline runs never let it in. On 20dbee7f the p99 was 2.60 ms over 14,308 ops with the replica out, and 2.12 ms over 14,249 ops while it synced and wrote back 976 blocks. That is 18% lower, within the 10% bound, which the test asserts; it passed again on 790dadf0 with the rest of the repository checks. It is a simulator number, not a real-hardware one.
 
-`just check` passes on 20dbee7f except `cargo deny`. Deny fails only on RUSTSEC-2026-0649, -0650 and -0659, for serde_json in `gateway/Cargo.lock`. Main fixes them in 053abd1f, and this branch leaves that lock file alone so that it does not clash with that fix.
+`just check` passes on 790dadf0. On 20dbee7f it passed except `cargo deny`, which failed only on RUSTSEC-2026-0649, -0650 and -0659, for serde_json in `gateway/Cargo.lock`, which main fixes in 053abd1f.
 
 ## Runs excused from a liveness check
 

@@ -5,6 +5,7 @@
 
 use granite_base::checksum::checksum;
 use granite_columnar::codec::{Kind, Type, encode_values};
+use granite_columnar::filter::{self, LINES_PER_BLOCK};
 use granite_columnar::part::{
     BLOCKS_MAX, CHUNK_ROWS_MAX, CONTENT_SIZE, ENTRIES, Entry, Error, Header, Layout, Part, Refused,
     Rows, Schema, TARGET, WIDTH_MAX, write,
@@ -437,9 +438,9 @@ fn every_chunk_decodes_alone() {
     }
 }
 
-/// A part of format version 4 built by hand, field by field as document 01
+/// A part of format version 5 built by hand, field by field as document 01
 /// section 4 gives them: schema version 1, a table of one `u32` column,
-/// `row` layout, two rows. Read after the table gained a `u16` column with
+/// `row` layout, two rows, and a filter of one line. Read after the table gained a `u16` column with
 /// default 42, its rows get the default.
 #[test]
 fn a_hand_built_older_part_reads_after_a_column_is_added() {
@@ -474,13 +475,24 @@ fn a_hand_built_older_part_reads_after_a_column_is_added() {
         .collect::<Vec<u8>>()
     };
     let mut ordinal = [entry(0, &key_chunk), entry(6, &group_chunk)].concat();
+    // One line, after 32 zero bytes: each key sets 6 bits, the top 9 bits of
+    // the low 32 bits of its checksum, multiplied by 0x9e3779b9 after each.
+    let mut filter = vec![0u8; 32 + 64];
+    for key in [b"a", b"b"] {
+        let mut x = checksum(key) as u32;
+        for _ in 0..6 {
+            let bit = (x >> 23) as usize;
+            filter[32 + bit / 8] |= 1 << (bit % 8);
+            x = x.wrapping_mul(0x9e37_79b9);
+        }
+    }
     let mut key_index = key_index;
-    for b in [&mut data, &mut key_index, &mut ordinal] {
+    for b in [&mut data, &mut key_index, &mut ordinal, &mut filter] {
         b.resize(CONTENT_SIZE, 0);
     }
-    let blocks = vec![data, key_index, ordinal];
+    let blocks = vec![data, key_index, ordinal, filter];
     let mut header = [
-        le(4, 2),   // format version
+        le(5, 2),   // format version
         vec![0, 0], // level, zero
         le(2, 2),   // columns
         le(1, 2),   // groups
@@ -494,7 +506,7 @@ fn a_hand_built_older_part_reads_after_a_column_is_added() {
         le(1, 4),   // key chunks
         le(1, 2),   // key min length
         le(1, 2),   // key max length
-        vec![0; 4], // zero
+        le(1, 4),   // filter blocks
         keys,       // key min, key max
         vec![0],    // _ts: fixed width, not nullable; width; bytes
         le(8, 4),
@@ -558,9 +570,9 @@ fn an_unknown_version_is_refused() {
     let rows = golden_rows();
     let mut part = write(&golden_schema(Layout::Row), 0, &borrow(&rows)).unwrap();
     let mut header = seal(&mut part);
-    // Version 2 parts have address-bound blocks and version 3 parts no
-    // column kinds; they are refused too.
-    for version in [0u16, 1, 2, 3, 5, u16::MAX] {
+    // Version 2 parts have address-bound blocks, version 3 parts no column
+    // kinds and version 4 parts no filter; they are refused too.
+    for version in [0u16, 1, 2, 3, 4, 6, u16::MAX] {
         header[..2].copy_from_slice(&version.to_le_bytes());
         assert_eq!(Header::decode(&header), Err(Error::Version(version)));
     }
@@ -604,7 +616,11 @@ fn chunks_beyond_the_data_blocks_are_refused() {
         header.chunks[0] = chunks as u32;
         header.rows = chunks * (CONTENT_SIZE / width) as u64;
         header.ordinal_index_blocks = header.entries().div_ceil(ENTRIES as u64) as u32;
-        let blocks = header.data_blocks + header.key_index_blocks + header.ordinal_index_blocks;
+        header.filter_blocks = filter::lines(header.rows).div_ceil(LINES_PER_BLOCK as u64) as u32;
+        let blocks = header.data_blocks
+            + header.key_index_blocks
+            + header.ordinal_index_blocks
+            + header.filter_blocks;
         header.blocks = vec![part.header.blocks[0]; blocks as usize];
         let decoded = Header::decode(&header.encode());
         assert_eq!(decoded.is_ok(), decodes, "{chunks} chunks: {decoded:?}");

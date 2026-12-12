@@ -1,4 +1,4 @@
-//! The part format (document 01 section 4, Part format), version 4: the
+//! The part format (document 01 section 4, Part format), version 5: the
 //! rows of a part in key order, their keys in key chunks and their columns
 //! in column groups, each group cut into chunks of consecutive rows, and a
 //! header block that describes the part and lists its blocks.
@@ -6,16 +6,17 @@
 //! A part's blocks, after the header, are numbered from 0 in this order:
 //! the data blocks, which hold every chunk (the key chunks, then each
 //! group's chunks in group order) packed in that order, a chunk never split;
-//! the key index blocks, which hold the first key of each key chunk; and the
+//! the key index blocks, which hold the first key of each key chunk; the
 //! ordinal index blocks, which hold one fixed-size entry per chunk in the
 //! same order: its first row ordinal, its rows, and its block, offset,
-//! length and checksum. Blocks refer to each other by these numbers; only
-//! the header holds grid references, the extent map from number to address.
-//! Each of these blocks is a part block of the grid, whose header holds the
-//! part's id and the block's number instead of its address, so the part
-//! moves to other addresses with only its header rewritten (Relocatable
-//! parts). Every field is little-endian and every
-//! unused byte is zero. A group's chunk is a header version byte, then each
+//! length and checksum; and the filter blocks, which hold the lines of the
+//! part's primary-key filter ([`crate::filter`]). Blocks refer to each
+//! other by these numbers; only the header holds grid references, the
+//! extent map from number to address. Each of these blocks is a part block
+//! of the grid, whose header holds the part's id and the block's number
+//! instead of its address, so the part moves to other addresses with only
+//! its header rewritten (Relocatable parts). Every field is little-endian
+//! and every unused byte is zero. A group's chunk is a header version byte, then each
 //! column of the group in the group's order, its values for the chunk's
 //! rows encoded by [`crate::codec`]: for a fixed-width column a codec id,
 //! its parameters, its data; a nullable column's validity chunk before
@@ -26,13 +27,14 @@
 //! checked, and a part that breaks a rule is refused with an [`Error`].
 
 use crate::codec::{self, Kind, Type, Values};
+use crate::filter::{self, LINE, LINES_PER_BLOCK, LINES_START};
 use granite_base::checksum::checksum;
 use granite_base::constants::FORMAT;
 use granite_lsm::manifest::{KEY_SIZE_MAX, LEVELS};
 use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
 
 /// The part format version this code writes and reads.
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 /// The version of a group chunk's header, its first byte.
 pub const CHUNK_VERSION: u8 = 1;
 /// Bytes of a block's content, after the grid header.
@@ -249,6 +251,8 @@ pub struct Header {
     pub data_blocks: u32,
     pub key_index_blocks: u32,
     pub ordinal_index_blocks: u32,
+    /// Filter blocks: as many as the filter's lines need.
+    pub filter_blocks: u32,
     /// The grid references of blocks 0 on, in order.
     pub blocks: Vec<Reference>,
 }
@@ -450,6 +454,14 @@ pub fn write<'r>(
         }
         blocks.push(block);
     }
+    let ordinal_index_blocks = blocks.len() - data_blocks - key_index_blocks;
+    let lines = filter::build(
+        rows.iter().map(|(key, _)| filter::hash(key)),
+        filter::lines(rows.len() as u64),
+    );
+    for lines in lines.chunks(LINES_PER_BLOCK) {
+        blocks.push([&[0; LINES_START], lines.as_flattened()].concat());
+    }
     if blocks.len() > BLOCKS_MAX {
         return Err(Refused::TooLarge);
     }
@@ -471,7 +483,9 @@ pub fn write<'r>(
         chunks,
         data_blocks: data_blocks as u32,
         key_index_blocks: key_index_blocks as u32,
-        ordinal_index_blocks: (blocks.len() - data_blocks - key_index_blocks) as u32,
+        ordinal_index_blocks: ordinal_index_blocks as u32,
+        filter_blocks: (blocks.len() - data_blocks - key_index_blocks - ordinal_index_blocks)
+            as u32,
         blocks: Vec::new(),
     };
     Ok(Part { header, blocks })
@@ -483,6 +497,7 @@ impl Header {
         u64::from(self.data_blocks)
             + u64::from(self.key_index_blocks)
             + u64::from(self.ordinal_index_blocks)
+            + u64::from(self.filter_blocks)
     }
 
     /// Entries of the ordinal index: one per chunk.
@@ -512,7 +527,7 @@ impl Header {
         }
         out.extend_from_slice(&(self.key_min.len() as u16).to_le_bytes());
         out.extend_from_slice(&(self.key_max.len() as u16).to_le_bytes());
-        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&self.filter_blocks.to_le_bytes());
         assert_eq!(out.len(), FIXED);
         out.extend_from_slice(&self.key_min);
         out.extend_from_slice(&self.key_max);
@@ -559,7 +574,8 @@ impl Header {
         let (data_blocks, key_index_blocks) = (c.u32()?, c.u32()?);
         let (ordinal_index_blocks, key_chunks) = (c.u32()?, c.u32()?);
         let (key_min, key_max) = (usize::from(c.u16()?), usize::from(c.u16()?));
-        if reserved != 0 || c.take(4)? != [0; 4] {
+        let filter_blocks = c.u32()?;
+        if reserved != 0 {
             return Err(Error::Corrupt("reserved bytes are zero"));
         }
         if level >= LEVELS || rows == 0 || ts_min > ts_max || key_chunks == 0 {
@@ -618,6 +634,7 @@ impl Header {
             data_blocks,
             key_index_blocks,
             ordinal_index_blocks,
+            filter_blocks,
             blocks: Vec::new(),
         };
         let blocks = header.block_count();
@@ -626,6 +643,7 @@ impl Header {
             || blocks > BLOCKS_MAX as u64
             || header.chunks.contains(&0)
             || u64::from(ordinal_index_blocks) != header.entries().div_ceil(ENTRIES as u64)
+            || u64::from(filter_blocks) != filter::lines(rows).div_ceil(LINES_PER_BLOCK as u64)
             // A group chunk decodes to at most a block's content, so a
             // reader never allocates more for the rows than that per chunk.
             || header.schema.groups.iter().zip(&header.chunks).any(|(g, &n)| {
@@ -657,6 +675,19 @@ impl Header {
         assert!(k < self.entries());
         let block = u64::from(self.data_blocks + self.key_index_blocks) + k / ENTRIES as u64;
         (block as usize, (k % ENTRIES as u64) as usize * ENTRY)
+    }
+
+    /// The filter block holding the line of a key's `hash` ([`filter::hash`]),
+    /// and where the line starts in it: one cache line of the block, which
+    /// [`filter::contains`] reads to tell whether the part may hold the key.
+    pub fn filter(&self, hash: u128) -> (usize, usize) {
+        let line = filter::line(hash, filter::lines(self.rows));
+        let first = self.data_blocks + self.key_index_blocks + self.ordinal_index_blocks;
+        let block = u64::from(first) + line / LINES_PER_BLOCK as u64;
+        (
+            block as usize,
+            LINES_START + LINE * (line % LINES_PER_BLOCK as u64) as usize,
+        )
     }
 
     /// Entry `k` of the ordinal index, from the content of the block
@@ -794,6 +825,16 @@ impl Header {
         }
         if out.len() as u64 != self.rows {
             return Err(Error::Corrupt("the part's rows"));
+        }
+        for (key, _) in &out {
+            let hash = filter::hash(key);
+            let (block, at) = self.filter(hash);
+            let line = blocks[block]
+                .get(at..at + LINE)
+                .and_then(|l| l.try_into().ok());
+            if !line.is_some_and(|l| filter::contains(l, hash)) {
+                return Err(Error::Corrupt("the filter holds every key"));
+            }
         }
 
         let width = s.width();

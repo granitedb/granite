@@ -312,7 +312,7 @@ A part is an immutable run of rows sorted by the sort key, stored in PAX layout.
 part
  ├─ part header block: schema version, row count, key range, timestamp range,
  │                     level, per-column stats, references to the blocks below
- ├─ filter blocks:     split-block bloom (or ribbon) over primary keys
+ ├─ filter blocks:     blocked bloom filter over primary keys
  ├─ key index blocks:  sparse: first key of each key chunk; the chunk's
  │                     ordinal index entry gives its first row ordinal
  ├─ ordinal index blocks: per key chunk and per chunk of each column group:
@@ -321,7 +321,7 @@ part
  └─ data blocks:       encoded chunks, several per block, packed in order
 ```
 
-Version 4 of the format (T1.3.2, T1.3.10, then T1.3.3) has the header, key index, ordinal index and data blocks, with the lightweight codecs inside the chunks of column groups and nullable, String and Bytes columns among them; filters (T1.3.4) and skip indexes (T6.1.3) come later. Its field-by-field layout is under Format, version 4, below.
+Version 5 of the format (T1.3.2, T1.3.10, T1.3.3, then T1.3.4) has the header, key index, ordinal index, filter and data blocks, with the lightweight codecs inside the chunks of column groups and nullable, String and Bytes columns among them; skip indexes (T6.1.3) come later. Its field-by-field layout is under Format, version 5, below, and the filter's under Primary-key filter, version 1.
 
 ### Column groups and layout (revised 2026-11-17)
 
@@ -352,9 +352,9 @@ Expected device reads for a point read that misses the caches, per level that pa
 - **Nullable columns:** a validity chunk next to the value chunk (Nullable and variable-length column chunks, below).
 - **Variable-length columns:** an offsets chunk plus a bytes chunk (the same).
 
-### Format, version 4
+### Format, version 5
 
-`granite_columnar::part`. A part is written from rows in strictly ascending key order, each a key of at most 528 bytes (section 3, Manifest) and its values in the row encoding of document 03 section 2.4 with `_ts` in front: every column in order, then the heap of the String and Bytes values. Column 0 is `_ts`, a `u64`; the table's columns follow in declaration order (document 03 section 1). Each column has a type: a fixed width in bytes, at least 1, which holds every fixed-width type of document 03 section 2.2 as its storage representation; Bytes(max) or String(max), a value of at most `max` bytes; and either may be Nullable. In the row a column takes its width, a String or Bytes column a slot of 8 bytes (the value's offset in the heap and its length, `u32` each), after a flag byte if Nullable. The largest row, `_ts` and every String and Bytes value at its maximum included, plus 1 plus the codec ids of all columns (one per column, two for a Nullable one), may be at most 65,536 bytes, so that a chunk of one row, its header included, stays within twice the 32 KiB target. A part has 1 to 1,025 columns: the table's at most 1,024 and `_ts`. Its groups follow the table's layout: `row` is one group of every column, `_ts` first; `columnar` is one group per column, `_ts` the first; `groups(...)` is the declared groups in order, `_ts` added at the head of the first. The codecs of the deeper levels (T6.1.1) are not in version 4.
+`granite_columnar::part`. A part is written from rows in strictly ascending key order, each a key of at most 528 bytes (section 3, Manifest) and its values in the row encoding of document 03 section 2.4 with `_ts` in front: every column in order, then the heap of the String and Bytes values. Column 0 is `_ts`, a `u64`; the table's columns follow in declaration order (document 03 section 1). Each column has a type: a fixed width in bytes, at least 1, which holds every fixed-width type of document 03 section 2.2 as its storage representation; Bytes(max) or String(max), a value of at most `max` bytes; and either may be Nullable. In the row a column takes its width, a String or Bytes column a slot of 8 bytes (the value's offset in the heap and its length, `u32` each), after a flag byte if Nullable. The largest row, `_ts` and every String and Bytes value at its maximum included, plus 1 plus the codec ids of all columns (one per column, two for a Nullable one), may be at most 65,536 bytes, so that a chunk of one row, its header included, stays within twice the 32 KiB target. A part has 1 to 1,025 columns: the table's at most 1,024 and `_ts`. Its groups follow the table's layout: `row` is one group of every column, `_ts` first; `columnar` is one group per column, `_ts` the first; `groups(...)` is the declared groups in order, `_ts` added at the head of the first. The codecs of the deeper levels (T6.1.1) are not in version 5.
 
 The writer refuses rows, with a typed error and no part, that hold a String or Bytes value longer than its maximum or a String value that is not UTF-8 (Nullable and variable-length column chunks, below). It ignores the bytes of a null's slot and any heap bytes no slot names; the reader gives the rows back with the heap in column order, each slot's offset the heap's length before its value, and a null's flag and slot zero.
 
@@ -380,11 +380,13 @@ The part's blocks besides its header are numbered from 0, in this order. Every b
    | 20 | Length of the chunk, `u32`, at least 1 |
    | 24 | Checksum of the chunk's bytes, `u128` |
 
+4. **Filter blocks.** The lines of the part's primary-key filter (Primary-key filter, version 1, below), as many blocks as its lines need: line j is at byte 32 + 64 (j mod 2,047) of filter block j div 2,047. The first 32 bytes of a filter block's content are zero, so that with the 32-byte grid header every line starts at a multiple of 64 bytes from the block's start and is one cache line of a block read into a buffer aligned to 64 bytes.
+
 The header block, which the manifest names. A part has at most 4,516 blocks besides it, as many references as the largest header has room for.
 
 | Offset | Field |
 |---|---|
-| 0 | Format version, `u16`: 4 |
+| 0 | Format version, `u16`: 5 |
 | 2 | Level the part was written for, `u8`, 0 to 6 |
 | 3 | Zero, 1 byte |
 | 4 | Columns C, `u16`, 1 to 1,025 |
@@ -399,7 +401,7 @@ The header block, which the manifest names. A part has at most 4,516 blocks besi
 | 52 | Key chunks, `u32`, at least 1 |
 | 56 | Length of the first key, `u16` |
 | 58 | Length of the last key, `u16` |
-| 60 | Zero, 4 bytes |
+| 60 | Filter blocks, `u32`: the filter's lines divided by 2,047, rounded up |
 | 64 | The first key, then the last |
 | then | C columns in order, each: its kind, `u8` (0 a fixed width, 1 Bytes, 2 String, plus 128 if Nullable); its size, `u32` (the width in bytes, 1 to 65,535, or the maximum length); then its statistic: the bytes of its column chunks in the part's chunks, codec ids, parameters and contents included, `u64` |
 | then | G groups in order, each: its column count `u16`, its chunk count `u32` (at least 1), its columns (`u16` each) in the order stored |
@@ -407,20 +409,33 @@ The header block, which the manifest names. A part has at most 4,516 blocks besi
 
 Every column is in exactly one group, and the columns' types obey the row bound above. The format version comes first so that a reader refuses a part of a version it does not know before it reads anything else.
 
-Reading. A reader is given the header block's content and the contents of the blocks it names, verified by the grid against their references, and still trusts nothing in them: every count, offset and length is checked before it is used, every chunk against the checksum of its entry before it is decoded, a column's kind must be known, a group chunk's version byte must be 1 and its column chunks must fill it exactly, the header's rows times a group's row width (the widths its columns take in a row) may not exceed that group's chunks times 131,040 bytes, the chunks, each at least its version byte and the least of each column chunk (an id and one value; 4 bytes of offset for a String or Bytes column; 2 bytes more for a validity chunk), must fit the data blocks, and a chunk's rows times its group's width may not exceed 131,040 bytes, so that no chunk decodes to more than a block's content and the contents it holds, and a part that breaks a rule the reader relies on is refused with a typed error, never a panic. The rules that only the writer keeps (where chunks are cut and packed, which codec the rule picks, and the zero bytes outside the header and in the last byte of packed data) are not checked by the reader; the block checksums cover them. Reading the whole part also checks that the chunks of each sequence follow each other from ordinal 0 to the part's rows, that the keys ascend and the key index matches the key chunks, and that the header's key range, timestamp range and statistics are those of the rows. A chunk is decoded from its entry, its block's bytes and the header's schema alone, so a chunk is read without reading any other.
+Reading. A reader is given the header block's content and the contents of the blocks it names, verified by the grid against their references, and still trusts nothing in them: every count, offset and length is checked before it is used, every chunk against the checksum of its entry before it is decoded, a column's kind must be known, a group chunk's version byte must be 1 and its column chunks must fill it exactly, the header's rows times a group's row width (the widths its columns take in a row) may not exceed that group's chunks times 131,040 bytes, the chunks, each at least its version byte and the least of each column chunk (an id and one value; 4 bytes of offset for a String or Bytes column; 2 bytes more for a validity chunk), must fit the data blocks, and a chunk's rows times its group's width may not exceed 131,040 bytes, so that no chunk decodes to more than a block's content and the contents it holds, and a part that breaks a rule the reader relies on is refused with a typed error, never a panic. The rules that only the writer keeps (where chunks are cut and packed, which codec the rule picks, and the zero bytes outside the header and in the last byte of packed data) are not checked by the reader; the block checksums cover them. Reading the whole part also checks that the chunks of each sequence follow each other from ordinal 0 to the part's rows, that the keys ascend and the key index matches the key chunks, that the filter passes every key, and that the header's key range, timestamp range and statistics are those of the rows. A chunk is decoded from its entry, its block's bytes and the header's schema alone, so a chunk is read without reading any other.
 
 Schema changes. The header records the schema version and the columns the part was written with. After a column is added (document 03 section 1), a part written before it is read with the new column taking its default in every row, between the row's columns and its heap; the columns are matched by position, so a part's columns are a prefix of the table's. The reader takes only fixed-width defaults so far: a String or Bytes column added later needs its default's contents put in each row's heap, which waits for the tree to read this format.
 
 Writing the same rows with the same schema and level gives the same bytes, and the same blocks give the same references once written with the same part id; only the header's reference depends on the addresses. Rows that would need more than 4,516 blocks are refused with a typed error. Writing parts into the tree, in place of the minimal part of section 3, is not yet done: the flush and compaction still write the minimal part.
 
-Version 2 replaced version 1 before any part was written into a tree (the flush and compaction still write the minimal part of section 3), so a reader refuses version 1 with the same typed error as any version it does not know. Version 3 (T1.3.10) replaced version 2 the same way: its fields are those of version 2, but its blocks after the header are bound to the part's id and their number instead of their address, so a reader refuses version 2 with the same typed error. Version 4 (T1.3.3) replaced version 3 the same way: it adds a kind and a 4-byte size to each column of the header in place of its 2-byte width, which takes the most blocks of a part from 4,644 to 4,516, and the column chunks of Nullable, String and Bytes columns; a reader refuses version 3 with the same typed error. No version needs a superblock format bump: no file of format version 2 held a part block of any before it was defined.
+Version 2 replaced version 1 before any part was written into a tree (the flush and compaction still write the minimal part of section 3), so a reader refuses version 1 with the same typed error as any version it does not know. Version 3 (T1.3.10) replaced version 2 the same way: its fields are those of version 2, but its blocks after the header are bound to the part's id and their number instead of their address, so a reader refuses version 2 with the same typed error. Version 4 (T1.3.3) replaced version 3 the same way: it adds a kind and a 4-byte size to each column of the header in place of its 2-byte width, which takes the most blocks of a part from 4,644 to 4,516, and the column chunks of Nullable, String and Bytes columns; a reader refuses version 3 with the same typed error. Version 5 (T1.3.4) replaced version 4 the same way: it adds the filter blocks after the ordinal index, and their count in the header's 4 zero bytes at offset 60; a reader refuses version 4 with the same typed error. No version needs a superblock format bump: no file of format version 2 held a part block of any before it was defined.
+
+### Primary-key filter, version 1
+
+`granite_columnar::filter`, part of format version 5: a blocked bloom filter over the part's keys, its bits in lines of 64 bytes, each key's bits in one line, so a query reads one cache line of one filter block and allocates nothing (decision record [t1-3-4-primary-key-filter](decisions/t1-3-4-primary-key-filter.md) says why this kind; the comparison is `bench/results/t1-3-4-filter.md`).
+
+- Size: the format constant Filter bits per key (section 2, 10) per row, rounded up to whole lines: L = ceil(10 · rows / 512) lines, at least 1. The header's rows give L, and L gives the filter blocks.
+- Hash: h is the format's checksum of the key bytes alone (XXH3-128 with the default secret and seed 0, decision [0002](decisions/0002-checksum.md)), a `u128`. A filter of a later version may change the hash or its seed only with a new part format version.
+- Line: the key's line is (h div 2^64) · L div 2^64, the high 64 bits of h multiplied by L, keeping the high 64 bits of the 128-bit product.
+- Bits: x starts as h mod 2^32. Six times: bit x div 2^23 (0 to 511) of the line is set, then x becomes x · 0x9e3779b9 mod 2^32. Bit b of a line is bit b mod 8 (the bit of value 2^(b mod 8)) of the line's byte b div 8. A key may set the same bit twice.
+- Query: a key may be in the part if all six of its bits are set in its line, and is not if any is clear. There are no false negatives; at 10 bits a key the measured rate of false positives is 0.96% to 0.97% (the report).
+- Nothing depends on the platform's byte order or word size: the same keys give the same bytes everywhere (`crates/columnar/tests/golden/filter.hex`).
+
+The writer builds the filter from the keys of the rows it writes, in any order, so the bytes depend only on the keys. A reader of the whole part checks that every key passes it (Format, version 5, above). `Header::filter` gives a key's filter block and the line's offset in it, and `filter::contains` answers from those 64 bytes.
 
 ### Read paths
 
 Point read by primary key:
 1. Memtables.
 2. Row cache (below).
-3. For each level, newest first: skip parts whose key range excludes the key, check the filter, binary-search the key index, read and decode the key chunk to find the row ordinal, then read the chunk of each requested group and decode the single row.
+3. For each level, newest first: skip parts whose key range excludes the key, check the key's line of the filter (one cache line of one filter block), binary-search the key index, read and decode the key chunk to find the row ordinal, then read the chunk of each requested group and decode the single row.
 4. Stop at the first hit (`immutable`) or first version with `_ts <= snapshot` (`versioned`).
 
 Because point reads hit data of any age uniformly, deep levels matter as much as shallow ones:
@@ -469,7 +484,7 @@ The choice rule. The writer encodes each column chunk with the codec whose encod
 
 ### Nullable and variable-length column chunks
 
-`granite_columnar::codec::{encode_values, Values}`, part of format version 4. A Nullable, String or Bytes column's chunk is made of the column chunks above, one after another, each with its own codec, picked by the rule:
+`granite_columnar::codec::{encode_values, Values}`, part of format versions 4 and 5. A Nullable, String or Bytes column's chunk is made of the column chunks above, one after another, each with its own codec, picked by the rule:
 
 - Nullable: first the validity chunk, each row's flag (width 1: 1 present, 0 null), then the chunk of the inner type's values. A null's value is zero bytes in a fixed-width values chunk and empty in a String or Bytes chunk, so the same values always give the same bytes, whatever the row held in a null's slot. The rule makes the validity chunk 1 bit a row (codec 2) when a chunk of 4 rows or more mixes nulls and values, and no data bytes at all (codec 2 with 0 bits, 3 bytes in all) when every row of a chunk of 3 rows or more is null or none is.
 - String(max) and Bytes(max): the offsets chunk, each value's end in the contents (width 4, `u32`, the first value starting at 0), then the contents, the values one after another. The contents' length is the last end, and 0 for a chunk of no rows.
@@ -534,5 +549,5 @@ All pools sized at startup from configuration: block cache, memtable arenas, com
 - TigerBeetle's free-set reservation scheme and compaction pacing ("beats" and "bars"), as a reference for deterministic allocation.
 - Gate G1 experiment, redefined: for tables of 20, 50 and 100 columns at about 1 KiB per row, with point reads uniformly distributed over data of all ages, measure point-read latency, write amplification, space and scan speed for the `row`, `columnar` and a two-group layout. The outcome sets the recommended layout per workload and the chunk byte targets, and tells us whether the columnar projection is needed earlier than phase 6.
 - Filter memory at scale: bits per key against cache budget for a shard holding billions of rows.
-- The row limit and `_ts` (T1.3.3): **answered**. A part's largest row, `_ts` and every String and Bytes value at its maximum included, plus 1 plus its codec ids (one per column, two for a Nullable one) is at most 65,536 bytes (section 4, Format, version 4), but document 03 section 8 allowed a table row of 64 KiB without `_ts`, so the widest table row did not fit a part. The row limit of document 03 section 8 now counts `_ts` and this overhead, and `Table::validate` refuses a table whose largest row with them passes 64 KiB, so every table the schema admits fits a part; a chunk of one row keeps the bound of twice the chunk target.
+- The row limit and `_ts` (T1.3.3): **answered**. A part's largest row, `_ts` and every String and Bytes value at its maximum included, plus 1 plus its codec ids (one per column, two for a Nullable one) is at most 65,536 bytes (section 4, Format, version 5), but document 03 section 8 allowed a table row of 64 KiB without `_ts`, so the widest table row did not fit a part. The row limit of document 03 section 8 now counts `_ts` and this overhead, and `Table::validate` refuses a table whose largest row with them passes 64 KiB, so every table the schema admits fits a part; a chunk of one row keeps the bound of twice the chunk target.
 - Relocatable parts (T1.3.10) against the grid block header: **answered**. A part block's header holds (part id, index) instead of its address, under its checksum, and a read checks the reference's checksum instead of the address, so moving a part rewrites only its header block (section 2, Grid; section 4, Relocatable parts).

@@ -95,7 +95,7 @@ use crate::{Node, Scheduler};
 // The group's environment, shared with crate::clients, which drives the
 // same group.
 pub const MILLISECOND: u64 = 1_000_000;
-pub(crate) const TICK: u64 = MILLISECOND;
+pub const TICK: u64 = MILLISECOND;
 /// Virtual time each group runs: a hundred heartbeats, and more than ten
 /// suspicion timeouts.
 pub(crate) const DURATION: u64 = 1_000 * MILLISECOND;
@@ -237,6 +237,9 @@ pub struct Faults {
     pub crash_all: Option<u64>,
     /// With [`Faults::grid`]: the storage faults hit the WAL zones too.
     pub grid_and_wal: bool,
+    /// Not a fault: the primary replicates directly to every backup instead
+    /// of by the ring (`Replica::set_ring`).
+    pub direct: bool,
 }
 
 impl Faults {
@@ -268,6 +271,7 @@ impl Faults {
         head_damage: 0,
         crash_all: None,
         grid_and_wal: false,
+        direct: false,
     };
 
     /// Message drop, delay, reordering and duplication.
@@ -621,6 +625,10 @@ pub struct Outcome {
     pub commit_latencies: Vec<(u64, u64)>,
     /// Ops each replica prepared as a primary.
     pub prepared: Vec<u64>,
+    /// Prepare messages replica 0 sent, at the end of the run, since its
+    /// last restart: with no faults it is the primary throughout, and in
+    /// ring replication sends each prepare to one replica only.
+    pub primary_prepares: u64,
     /// The largest distance, in nanoseconds, from an op's timestamp to true
     /// time when its primary prepared it.
     pub timestamp_error: u64,
@@ -1081,7 +1089,11 @@ pub fn run_plan(
         ..Recorder::default()
     };
     let mut group_replicas: Vec<Option<Replica<'_, Recorder>>> = (0..n)
-        .map(|i| Some(Replica::new(&mut nodes[i], config(i), recorder(), pool)))
+        .map(|i| {
+            let mut replica = Replica::new(&mut nodes[i], config(i), recorder(), pool);
+            replica.set_ring(!faults.direct);
+            Some(replica)
+        })
         .collect();
     let mut outcome = Outcome {
         fired: vec![[0; 2]; n],
@@ -1601,7 +1613,8 @@ pub fn run_plan(
                         uncertain[i] = damaged || gap;
                         outcome.gap_restarts += u64::from(gap && !damaged);
                         nodes[i].restart();
-                        let replica = Replica::open(&mut nodes[i], config(i), recorder(), pool);
+                        let mut replica = Replica::open(&mut nodes[i], config(i), recorder(), pool);
+                        replica.set_ring(!faults.direct);
                         group_replicas[i] = Some(replica);
                         (watch.executed[i], watch.truncations[i], stamped[i]) = (0, 0, 0);
                         (outcome.fired[i], deadlines[i]) = ([0; 2], [None; 2]);
@@ -2140,6 +2153,7 @@ fn take(i: usize, replica: &Replica<'_, Recorder>, outcome: &mut Outcome) {
     outcome.heads[i] = head.map_or(0, |h| h.checksum.get());
     if i == 0 {
         outcome.busy = replica.busy();
+        outcome.primary_prepares = replica.sent(Command::Prepare);
     }
 }
 
@@ -2360,6 +2374,14 @@ pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
                 "replica {r} executed {executed} of {REQUESTS} requests"
             ));
         }
+    }
+    // Ring replication: the primary sends each prepare to one replica.
+    let sent = outcome.primary_prepares;
+    if !faults.direct && sent != outcome.prepared[primary] {
+        return Some(format!(
+            "the primary sent {sent} prepares for the {} ops it prepared",
+            outcome.prepared[primary]
+        ));
     }
     let heartbeats = outcome.fired[primary][0];
     (heartbeats < DURATION / MILLISECOND / 20)

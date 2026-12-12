@@ -12,7 +12,16 @@
 //!   uncommitted and its clock is synchronised, it turns the oldest queued
 //!   request into the next prepare (op, timestamp, and the parent checksum
 //!   that chains it to the previous one), and hands it to its WAL and to
-//!   every backup at once.
+//!   the next replica of the ring at once.
+//! - Ring replication: the ring of a view starts at its primary and goes
+//!   up by replica index, wrapping around, to the last backup before the
+//!   primary. A backup in status normal hands each prepare of its primary
+//!   that it did not hold to the next replica of the ring, taken or not.
+//!   A prepare not committed [`RING_FALLBACK_TICKS`] ticks after it was
+//!   prepared goes from the primary directly to each backup that has not
+//!   acknowledged it. Ring replication changes no quorum: it is transport
+//!   only. Without it ([`Replica::set_ring`]), the primary sends each
+//!   prepare to every backup.
 //! - A backup accepts a prepare, in status normal, only if it is the next op
 //!   and its parent is the checksum of the backup's last prepare, and it
 //!   comes from the primary of its view or is the one the log installed with
@@ -27,7 +36,8 @@
 //!   and executes, in op order, every committed op it holds.
 //! - On its heartbeat the primary sends commit_max, and sends each
 //!   uncommitted prepare again to every backup that has not acknowledged it
-//!   and has nothing queued still on its way.
+//!   and has nothing queued still on its way; in ring replication, only a
+//!   prepare past its fallback.
 //!
 //! Clocks and timestamps (section 6): every replica pings the others, and
 //! [`Clock`] finds from the pongs the interval of wall-clock offsets a
@@ -157,6 +167,19 @@ const REQUESTS_MAX: usize = PIPELINE;
 /// Messages queued per peer, and sends in flight per peer: a pipeline of
 /// prepares and their resends, or as many acknowledgements.
 const OUTBOX: usize = 2 * PIPELINE;
+/// Ticks of the event loop after which the primary of ring replication
+/// sends a prepare still uncommitted directly to each backup that has not
+/// acknowledged it (document 02 section 3). Counted in ticks, so that the
+/// fallback waits at most this many tick periods after the prepare.
+// shortcut: two ticks suit the simulator's 1 ms tick and its disk without
+// latency; calibrate against the backups' write latency on real hardware.
+pub const RING_FALLBACK_TICKS: u32 = 2;
+
+/// Whether a replica replicates by ring (document 02 section 3) unless
+/// [`Replica::set_ring`] says otherwise. T2.2.10 makes direct replication
+/// the default if, on real hardware, the ring's median commit latency at
+/// replication factor 3 is more than 10% above direct replication's.
+pub const RING: bool = true;
 /// Accepted connections kept per replica of the group: a peer's old
 /// connection may linger until its error completes.
 const INBOUND_PER_REPLICA: usize = 2;
@@ -359,6 +382,10 @@ struct Entry {
     acks: u64,
     /// At the primary: the connection the request came on.
     client: Option<Connection>,
+    /// At the primary of ring replication: ticks left before it falls back
+    /// to sending the prepare directly; zero once it has, and for a prepare
+    /// sent to every backup at once.
+    fallback: u32,
 }
 
 /// A do_view_change the new primary holds (document 02 section 4, step 2).
@@ -482,6 +509,11 @@ pub struct Replica<'a, S> {
     /// The prepares from the oldest not yet both executed and appended to
     /// op `op`, in op order.
     pipeline: VecDeque<Entry>,
+    /// Ring replication (document 02 section 3): the primary sends each
+    /// prepare to the next replica only, and each backup hands on to the
+    /// next one a prepare of its primary that it did not hold; otherwise the
+    /// primary sends it to every backup.
+    ring: bool,
     /// At the primary: requests waiting for room in the pipeline, each with
     /// the connection it came on.
     requests: VecDeque<(Message, Option<Connection>)>,
@@ -692,6 +724,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             clock: Clock::new(replica, u8::try_from(count).expect("at most 64")),
             ping: Timeout::new(PING_INTERVAL, 0, group, replica, 3),
             pipeline: VecDeque::with_capacity(PIPELINE),
+            ring: RING,
             requests: VecDeque::with_capacity(REQUESTS_MAX),
             wal: Wal::new(tag(T_WAL, 0), buffer, 0, root),
             state_machine,
@@ -1017,6 +1050,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// Prepares held: at the primary, those not yet committed.
     pub fn pipeline(&self) -> usize {
         self.pipeline.len()
+    }
+
+    /// Replicates by the ring, the default, or with `false` directly from
+    /// the primary to every backup. Every replica of a group replicates the
+    /// same way.
+    pub fn set_ring(&mut self, ring: bool) {
+        self.ring = ring;
     }
 
     /// Requests waiting at the primary for room in the pipeline.
@@ -1423,9 +1463,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             C::Commit => {
                 self.heard(io, header);
                 if self.is_from_primary(header) {
+                    // In ring replication the heartbeat outruns the ring:
+                    // the commit known since the last one must lag too.
+                    let known = self.commit_max;
                     self.commit_max = self.commit_max.max(header.commit.get());
                     // Committed ops past the log's headers: ask for them.
-                    self.stale |= self.commit_max > self.log_op();
+                    let seen = if self.ring { known } else { self.commit_max };
+                    self.stale |= seen > self.log_op();
                     self.lags(self.commit_max);
                     self.execute(io);
                 } else {
@@ -1574,7 +1618,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             bytes[size..size.next_multiple_of(SECTOR)].fill(0);
             assert!(self.commit_max + (PIPELINE as u64) > self.op);
             self.push(&header, message.clone(), client);
-            self.broadcast(io, &message);
+            match self.ring_next() {
+                Some(next) if self.ring => {
+                    self.pipeline.back_mut().expect("pushed").fallback = RING_FALLBACK_TICKS;
+                    self.send(io, next, &message);
+                }
+                _ => self.broadcast(io, &message),
+            }
         }
         self.append(io);
     }
@@ -1608,6 +1658,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             message,
             acks: 0,
             client,
+            fallback: 0,
         });
         // Headers of ops held are read from the prepares.
         while self.log_headers.front().is_some_and(|h| h.op.get() <= op) {
@@ -1680,6 +1731,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             .log_header(op)
             .filter(|_| op > self.op)
             .map(|h| h.checksum.get() == checksum);
+        let forward = current && op > self.op && named != Some(false);
         if op <= self.op {
             // A resend or a duplicate: acknowledge again what is durable.
             // This log is a prefix of the primary's, so whoever sent it, a
@@ -1706,6 +1758,42 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         } else {
             self.take(io, header, body);
         }
+        if forward {
+            self.forward(io, header, body);
+        }
+    }
+
+    /// The next replica of the ring of this view, which starts at its
+    /// primary and goes up by index; none after the last backup.
+    fn ring_next(&self) -> Option<u8> {
+        let next = (self.config.replica + 1) % self.replica_count();
+        (next != self.primary()).then_some(next)
+    }
+
+    /// In ring replication: hands a prepare of the primary that this backup
+    /// did not hold to the next replica of the ring, whether it took it or
+    /// not, so that the replicas after it still receive it.
+    fn forward<I: Io>(&mut self, io: &mut I, header: &Header, body: &[u8]) {
+        let Some(next) = self.ring_next().filter(|_| self.ring) else {
+            return;
+        };
+        // The pipeline holds the prepare once taken.
+        let taken = (self.index(header.op.get())).map(|i| self.pipeline[i].message.clone());
+        if let Some(message) = taken.or_else(|| self.copy(header, body)) {
+            self.send(io, next, &message);
+        }
+    }
+
+    /// The prepare `header` and `body` in a buffer of the pool, with zeros
+    /// to the end of its sector, if one is free.
+    fn copy(&self, header: &Header, body: &[u8]) -> Option<Message> {
+        let mut message = self.pool.acquire()?;
+        let size = header.size.get() as usize;
+        let bytes = message.bytes_mut().expect("only handle");
+        bytes[..HEADER].copy_from_slice(header.as_bytes());
+        bytes[HEADER..size].copy_from_slice(body);
+        bytes[size..size.next_multiple_of(SECTOR)].fill(0);
+        Some(message)
     }
 
     /// Adds the prepare `header` and `body` to the log, if the pipeline and
@@ -1717,14 +1805,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if self.pipeline.len() == PIPELINE || !self.room(header.op.get()) || asking {
             return;
         }
-        let Some(mut message) = self.pool.acquire() else {
+        let Some(message) = self.copy(header, body) else {
             return;
         };
-        let size = header.size.get() as usize;
-        let bytes = message.bytes_mut().expect("only handle");
-        bytes[..HEADER].copy_from_slice(header.as_bytes());
-        bytes[HEADER..size].copy_from_slice(body);
-        bytes[size..size.next_multiple_of(SECTOR)].fill(0);
         let op = header.op.get();
         self.push(header, message, None);
         self.append(io);
@@ -1743,14 +1826,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if matches!(self.sync, Some(Sync::Adopting(_))) {
             return;
         }
-        let Some(mut message) = self.pool.acquire() else {
+        let Some(message) = self.copy(header, body) else {
             return;
         };
-        let size = header.size.get() as usize;
-        let bytes = message.bytes_mut().expect("only handle");
-        bytes[..HEADER].copy_from_slice(header.as_bytes());
-        bytes[HEADER..size].copy_from_slice(body);
-        bytes[size..size.next_multiple_of(SECTOR)].fill(0);
         // A rewrite or an append in flight refuses it; repair asks again.
         if self.wal.rewrite(io, message).is_ok() {
             self.progress();
@@ -1982,6 +2060,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             message,
             acks: 0,
             client: None,
+            fallback: 0,
         });
     }
 
@@ -2075,8 +2154,12 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             self.broadcast(io, &message);
         }
         // Prepares lost on the way, or refused for lack of room, go again,
-        // to each backup that has nothing queued still on its way.
+        // to each backup that has nothing queued still on its way; in ring
+        // replication, once the ring had its time.
         for i in 0..self.pipeline.len() {
+            if self.pipeline[i].fallback > 0 {
+                continue;
+            }
             let (message, acks) = (self.pipeline[i].message.clone(), self.pipeline[i].acks);
             for r in 0..self.replica_count() {
                 let idle = self.links[usize::from(r)].queue.is_empty();
@@ -2087,6 +2170,35 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         }
         // Periodic, so no backoff.
         self.heartbeat.start(now);
+    }
+
+    /// At the primary of ring replication, on each tick: a prepare that the
+    /// ring did not bring to a replication quorum within
+    /// [`RING_FALLBACK_TICKS`] goes directly to each backup that has not
+    /// acknowledged it. A primary whose clock is outside the interval stays
+    /// silent, as on its heartbeat.
+    fn fall_back<I: Io>(&mut self, io: &mut I) {
+        if !self.is_primary()
+            || self.clock.realtime_synchronized(&*io, self.quorum()) == Err(Unsynchronized::Outside)
+        {
+            return;
+        }
+        for i in 0..self.pipeline.len() {
+            let entry = &mut self.pipeline[i];
+            if entry.fallback == 0 {
+                continue;
+            }
+            entry.fallback -= 1;
+            if entry.fallback > 0 || entry.op <= self.commit_max {
+                continue;
+            }
+            let (message, acks) = (entry.message.clone(), entry.acks);
+            for r in 0..self.replica_count() {
+                if acks & 1 << r == 0 && r != self.config.replica {
+                    self.send(io, r, &message);
+                }
+            }
+        }
     }
 
     /// A backup heard nothing from its primary, or a view change did not
@@ -3661,6 +3773,7 @@ impl<I: Io, S: StateMachine> Tasks<I> for Replica<'_, S> {
         self.adopt_checkpoint(io);
         self.execute(io);
         self.advance(io);
+        self.fall_back(io);
         let now = io.monotonic();
         if self.heartbeat.fire(now) {
             if self.is_primary() {
@@ -3813,6 +3926,25 @@ mod tests {
             (1, 9, 8, 7)
         );
         assert_eq!(r.replies(), 1);
+    }
+
+    /// The ring of each view starts at its primary and reaches every backup
+    /// once, so a change of view recomputes it.
+    #[test]
+    fn the_ring_of_each_view_starts_at_its_primary_and_reaches_every_backup() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(8));
+        let mut io = Memory::new(&hub, Peer(0), zones(), 64, 0);
+        let mut r = replica(&mut io, &pool);
+        for (view, primary) in (0..6).zip([0, 1, 2, 0, 1, 2]) {
+            r.view = view;
+            let mut ring = vec![r.primary()];
+            r.config.replica = r.primary();
+            while let Some(next) = r.ring_next() {
+                ring.push(next);
+                r.config.replica = next;
+            }
+            assert_eq!(ring, [primary, (primary + 1) % 3, (primary + 2) % 3]);
+        }
     }
 
     #[test]

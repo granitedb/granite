@@ -69,6 +69,9 @@ pub fn runs(seed: u64) -> [Run; 4] {
             release: None,
             reads: true,
             corrupt: None,
+            lag: None,
+            sync_crash: 0,
+            liar: None,
         };
         let faults = Faults {
             lone: Some(lone),
@@ -92,6 +95,9 @@ pub fn runs(seed: u64) -> [Run; 4] {
             release: None,
             reads: true,
             corrupt: None,
+            lag: None,
+            sync_crash: 0,
+            liar: None,
         };
         let faults = Faults {
             lone: Some(lone),

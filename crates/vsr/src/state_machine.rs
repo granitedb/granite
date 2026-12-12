@@ -46,6 +46,27 @@ pub trait StateMachine {
     /// The block [`StateMachine::write`] asked for is written: `reference`.
     fn written(&mut self, _reference: Reference) {}
 
+    /// At a checkpoint op, once the op's own block is written: the block
+    /// that roots the state, its content into `block` after the block
+    /// header; returns its address and type. The replica writes it, hands
+    /// its reference to [`StateMachine::written`], and names it in the
+    /// superblock as the checkpoint's manifest reference (document 01
+    /// section 7). `None` for a state with nothing to restore.
+    // shortcut: one root block, which the state fills whole; the forest's
+    // checkpoint (T2.3.1) writes its manifest log and free set in steps.
+    fn checkpoint(&mut self, _block: &mut [u8]) -> Option<(u64, BlockType)> {
+        None
+    }
+
+    /// Replaces the state with that of the checkpoint at op `op`, whose root
+    /// block is `root` with `content` after the block header: the state as
+    /// after executing every op up to `op`. A replica restarted from that
+    /// checkpoint, or one that adopted it by state sync, calls it before it
+    /// executes op `op + 1`; the blocks the state then names may still be
+    /// missing from the grid, and the replica reads them all, repairing
+    /// those it lacks, before it executes again.
+    fn restore(&mut self, _op: u64, _root: Reference, _content: &[u8]) {}
+
     /// Blocks the state holds in the grid, for the scrubber (T2.2.6).
     // shortcut: a flat list of the state's blocks; the forest's (T2.3.1)
     // is a tour of its manifest that reads part headers to find the rest.

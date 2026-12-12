@@ -669,6 +669,38 @@ fn a_rewound_log_keeps_its_later_ops_until_appends_overwrite_them() {
     );
 }
 
+/// A reset moves the head forward past every op the log holds, to a
+/// checkpoint's op: the next append goes on from it, and the ops after it
+/// read back.
+#[test]
+fn a_reset_log_appends_after_its_new_head() {
+    let mut sim = sim(13);
+    let disk = disk(&mut sim, 8, Faults::default());
+    let mut rig = Rig::new(sim, disk);
+    for _ in 0..5 {
+        rig.append();
+    }
+    rig.settle();
+    assert!(rig.wal.idle());
+    let (head, checksum) = (2 * SLOTS + 7, 0xC4EC);
+    rig.wal.reset(head, checksum);
+    assert!(rig.wal.header_of(head + 1).is_none() && rig.read(head + 1).is_err());
+    let (message, sum) = prepare(&rig.pool, head + 1, checksum, body_len(head + 1));
+    rig.wal.append(&mut rig.io, message).expect("room");
+    rig.appended.resize(head as usize + 2, true);
+    rig.appended[head as usize + 1] = false;
+    rig.checksums.resize(head as usize + 1, 0);
+    rig.checksums[head as usize] = checksum;
+    rig.checksums.push(sum);
+    rig.settle();
+    assert_eq!(
+        rig.wal.header_of(head + 1).map(|h| h.checksum.get()),
+        Some(sum)
+    );
+    let buffer = rig.read(head + 1).unwrap().expect("a clean read");
+    rig.assert_holds(head + 1, &buffer);
+}
+
 /// A damaged header, a damaged body, another prepare in the slot and a
 /// failed read each give their typed error and no bytes.
 #[test]

@@ -114,6 +114,9 @@ pub struct Node {
     held: Option<Completion>,
     /// One entry per site in the code, so bounded by the program.
     sites: BTreeMap<Site, Visits>,
+    /// Storage write and fsync boundaries to pass before a crash armed by
+    /// [`Node::crash_at_write`].
+    armed: Option<u32>,
 }
 
 impl Node {
@@ -144,6 +147,7 @@ impl Node {
             awake_at: 0,
             held: None,
             sites: BTreeMap::new(),
+            armed: None,
         }
     }
 
@@ -163,6 +167,14 @@ impl Node {
         self.held = None;
         self.awake_at = 0;
         self.down = true;
+        self.armed = None;
+    }
+
+    /// Arms a crash at the storage write or fsync boundary (a submission or
+    /// a completion) `after` such boundaries from now, or ends one armed
+    /// with `None`.
+    pub fn crash_at_write(&mut self, after: Option<u32>) {
+        self.armed = after;
     }
 
     /// The process crashed, at an injected boundary or by [`Node::crash`]:
@@ -216,7 +228,18 @@ impl Node {
 
     /// Counts `site` and draws whether the process crashes there.
     fn boundary(&mut self, site: Site) {
-        let crash = self.roll(self.faults.crash);
+        let write = matches!(
+            site,
+            Site::Submit(Op::Write | Op::Fsync, _) | Site::Complete(Op::Write | Op::Fsync)
+        );
+        let armed = match self.armed {
+            Some(n) if write => {
+                self.armed = n.checked_sub(1);
+                n == 0
+            }
+            _ => false,
+        };
+        let crash = self.roll(self.faults.crash) || armed;
         let visits = self.sites.entry(site).or_default();
         visits.reached += 1;
         if crash {

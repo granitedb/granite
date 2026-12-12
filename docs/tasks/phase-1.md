@@ -451,10 +451,10 @@ Design reference for the whole phase: `docs/01-storage.md`.
 **Work.**
 - Implement a split-block bloom filter and evaluate a ribbon filter as the alternative.
 - About 10 bits per key; the hash is fixed and part of the format.
-- Build during flush and compaction, deterministically.
+- Build deterministically when a part is written.
 - Query without allocation.
 
-**Not in this card.** Caching of filter blocks (T1.3.6).
+**Not in this card.** Caching of filter blocks (T1.3.6). Building the filter during flush and compaction, and checking it on a lookup: the tree still writes the minimal part of document 01 section 3, not this card's part format (moved to T1.3.5).
 
 **Depends on.** T1.3.1.
 
@@ -472,6 +472,7 @@ Design reference for the whole phase: `docs/01-storage.md`.
 
 **Work.**
 - The read path of document 01 section 4: memtables, row cache, then each level newest first: key-range check, filter, key index, key chunk, then the chunk of each requested group.
+- The primary-key filter of each part that flush and compaction write, built deterministically, and checked on a lookup (from T1.3.4).
 - All chunk reads of one lookup, and all lookups of one batch, submitted to the device together.
 - Stop at the first hit.
 - Uniqueness check for inserts as a special case that prunes on key range for time-ordered ids.

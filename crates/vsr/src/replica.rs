@@ -16,7 +16,8 @@
 //! - Ring replication: the ring of a view starts at its primary and goes
 //!   up by replica index, wrapping around, to the last backup before the
 //!   primary. A backup in status normal hands each prepare of its primary
-//!   that it did not hold to the next replica of the ring, taken or not.
+//!   that it did not hold, other than an answer to its own repair, to the
+//!   next replica of the ring, taken or not.
 //!   A prepare not committed [`RING_FALLBACK_TICKS`] ticks after it was
 //!   prepared goes from the primary directly to each backup that has not
 //!   acknowledged it. Ring replication changes no quorum: it is transport
@@ -1457,7 +1458,12 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                 }
             }
             C::Prepare => {
-                self.heard(io, header);
+                // An answer to this replica's repair is the primary's
+                // prepare from whichever replica held it: no sign that the
+                // primary lives, so it ends no suspicion.
+                if header.op.get() > self.asked {
+                    self.heard(io, header);
+                }
                 self.on_prepare(io, header, body);
             }
             C::Commit => {
@@ -1731,7 +1737,8 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             .log_header(op)
             .filter(|_| op > self.op)
             .map(|h| h.checksum.get() == checksum);
-        let forward = current && op > self.op && named != Some(false);
+        // A repair answer is not forwarded: it is no prepare of the ring's.
+        let forward = current && op > self.op && op > self.asked && named != Some(false);
         if op <= self.op {
             // A resend or a duplicate: acknowledge again what is durable.
             // This log is a prefix of the primary's, so whoever sent it, a
@@ -4795,6 +4802,49 @@ mod tests {
             (r.op(), r.durable(), r.commit_min(), r.need()),
             (3, 3, 1, None)
         );
+    }
+
+    /// A prepare that answers the backup's repair ends neither its
+    /// suspicion nor its vote, and the ring does not carry it on: another
+    /// replica may serve it long after the primary failed. A commit or a
+    /// newer prepare of the primary ends them, and the newer prepare goes on
+    /// to the next replica of the ring.
+    #[test]
+    fn a_repair_answer_does_not_end_the_suspicion_of_the_primary() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(16));
+        let mut io = Memory::new(&hub, Peer(1), zones(), 64, 1);
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 1,
+            peers: (0..3).map(Peer).collect(),
+        };
+        let mut r = Replica::new(&mut io, config, Noop, &pool);
+        drain(&mut io, &mut r);
+        let p1 = prepare(1, checksum(&CLUSTER.to_le_bytes()), b"a");
+        let c1 = Header::decode(&p1).unwrap().checksum.get();
+        let p2 = prepare(2, c1, b"b");
+        let c2 = Header::decode(&p2).unwrap().checksum.get();
+        let p3 = prepare(3, c2, b"c");
+        r.receive(&mut io, &p1);
+        drain(&mut io, &mut r);
+        r.asked = 2; // The request_prepare for op 2 is out.
+        let suspects = |r: &mut Replica<'_, Noop>| {
+            r.suspicion.stop();
+            r.voting = true;
+        };
+        suspects(&mut r);
+        let forwarded = r.sent(Command::Prepare);
+        r.receive(&mut io, &p2);
+        assert_eq!(r.op(), 2, "the answer repairs");
+        assert_eq!((r.suspicion.deadline(), r.voting), (None, true));
+        assert_eq!(r.sent(Command::Prepare), forwarded);
+        for message in [sent(0, Command::Commit, 0, 0, 1, &[]), p3] {
+            suspects(&mut r);
+            r.receive(&mut io, &message);
+            assert!(r.suspicion.deadline().is_some() && !r.voting);
+        }
+        assert_eq!(r.sent(Command::Prepare), forwarded + 1, "p3 goes on");
     }
 
     /// A new primary that cuts its log keeps none of its headers past it

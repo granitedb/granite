@@ -585,10 +585,13 @@ pub struct Replica<'a, S> {
     /// damaged, and how many there are. Such a slot never nacks.
     faulty: Vec<bool>,
     faulty_count: u32,
-    /// Per peer: the op being read from the WAL to answer its
-    /// request_prepare; in this replica's own entry, a faulty slot read
-    /// again, which a transient read fault may have marked.
-    serving: Vec<Option<u64>>,
+    /// Per peer: the ops it asked for that are read from the WAL, up to
+    /// [`PIPELINE`] for a backup catching up, in the order asked, each
+    /// with its prepare once read: a backup takes only the op after its
+    /// log's end, so the answers go out in that order. In this replica's
+    /// own entry, at most one, a faulty slot read again, which a transient
+    /// read fault may have marked.
+    serving: Vec<VecDeque<(u64, Option<Message>)>>,
     /// At a new primary: the replicas that sent nack_prepare for op
     /// `nack.0` with checksum `nack.1`, a bit each.
     nack: (u64, u128, u64),
@@ -777,7 +780,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             repair_attempt: 0,
             faulty: vec![false; SLOTS as usize],
             faulty_count: 0,
-            serving: vec![None; count],
+            serving: (0..count)
+                .map(|_| VecDeque::with_capacity(PIPELINE))
+                .collect(),
             nack: (0, 0, 0),
             asked: 0,
             repaired: 0,
@@ -1822,6 +1827,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if op == self.asked {
             self.repaired += 1;
             self.progress();
+        } else if op < self.asked && self.repair_sent {
+            // An answer to a catch-up with more in flight: the peer
+            // answers, so it keeps its time.
+            self.repaired += 1;
+            self.repair.start(io.monotonic());
         }
         self.execute(io);
     }
@@ -2026,12 +2036,12 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// faulty, and repair writes it again from a peer's copy.
     fn load<I: Io>(&mut self, io: &mut I, op: u64) {
         let me = usize::from(self.config.replica);
-        if self.serving[me].is_none() && op <= self.op {
+        if self.serving[me].is_empty() && op <= self.op {
             self.loaded = None;
             if let Some(buffer) = self.pool.acquire()
                 && self.wal.read(io, op, buffer).is_ok()
             {
-                self.serving[me] = Some(op);
+                self.serving[me].push_back((op, None));
             }
         }
     }
@@ -3170,20 +3180,24 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         }
         let held = old || op <= self.op && self.checksum_at(op) == Some(checksum);
         if self.kept(op, checksum) || held {
-            if let Some(i) = self.index(op) {
-                let message = self.pipeline[i].message.clone();
-                return self.send(io, to, &message);
-            }
-            // One read per peer, and none while a sync waits for the WAL
-            // to be idle; it asks again.
+            // Up to a pipeline of reads per peer, as many as a backup
+            // catching up asks for, and none while a sync waits for the
+            // WAL to be idle; it asks again.
             let syncing = matches!(self.sync, Some(Sync::Asking | Sync::Adopting(_)));
-            if self.serving[usize::from(to)].is_some() || syncing {
+            let serving = &self.serving[usize::from(to)];
+            if serving.len() == PIPELINE || serving.iter().any(|&(o, _)| o == op) {
                 return;
             }
-            if let Some(buffer) = self.pool.acquire()
+            if let Some(i) = self.index(op) {
+                let message = self.pipeline[i].message.clone();
+                self.serving[usize::from(to)].push_back((op, Some(message)));
+                return self.answer(io, to);
+            }
+            if !syncing
+                && let Some(buffer) = self.pool.acquire()
                 && self.wal.read(io, op, buffer).is_ok()
             {
-                self.serving[usize::from(to)] = Some(op);
+                self.serving[usize::from(to)].push_back((op, None));
             }
             return;
         }
@@ -3255,11 +3269,16 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         match result {
             Ok(message) => {
                 for to in 0..self.replica_count() {
-                    if self.serving[usize::from(to)] == Some(op) {
-                        self.serving[usize::from(to)] = None;
-                        if to != self.config.replica {
-                            self.send(io, to, &message);
-                        } else if op > self.op {
+                    let serving = &self.serving[usize::from(to)];
+                    let Some(i) = serving.iter().position(|(o, m)| *o == op && m.is_none()) else {
+                        continue;
+                    };
+                    if to != self.config.replica {
+                        self.serving[usize::from(to)][i].1 = Some(message.clone());
+                        self.answer(io, to);
+                    } else {
+                        self.serving[usize::from(to)].remove(i);
+                        if op > self.op {
                             // A kept copy: taken as a peer's answer is.
                             let size = Header::decode(message.bytes()).expect("read whole").size;
                             self.receive(io, &message.bytes()[..size.get() as usize]);
@@ -3280,8 +3299,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             }
             Err(_) => {
                 for serving in &mut self.serving {
-                    if *serving == Some(op) {
-                        *serving = None;
+                    serving.retain(|(o, m)| *o != op || m.is_some());
+                }
+                for to in 0..self.replica_count() {
+                    if to != self.config.replica {
+                        self.answer(io, to);
                     }
                 }
                 if (self.wal_first()..=self.op).contains(&op) && op <= self.appended {
@@ -3296,11 +3318,20 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// failed read marks a slot faulty that holds its prepare whole.
     fn read_again<I: Io>(&mut self, io: &mut I, op: u64) {
         let me = usize::from(self.config.replica);
-        if self.serving[me].is_none()
+        if self.serving[me].is_empty()
             && let Some(buffer) = self.pool.acquire()
             && self.wal.read(io, op, buffer).is_ok()
         {
-            self.serving[me] = Some(op);
+            self.serving[me].push_back((op, None));
+        }
+    }
+
+    /// Sends peer `to` the prepares it asked for that are read, in the
+    /// order it asked, up to the first still being read.
+    fn answer<I: Io>(&mut self, io: &mut I, to: u8) {
+        while let Some((_, Some(_))) = self.serving[usize::from(to)].front() {
+            let (_, message) = self.serving[usize::from(to)].pop_front().expect("front");
+            self.send(io, to, &message.expect("read"));
         }
     }
 
@@ -3371,13 +3402,8 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                     last: front.op.get() - 1,
                 });
             }
-            let room = self.pipeline.len() < PIPELINE && self.room(self.op + 1);
-            if self.log_op() > self.op && room {
-                let checksum = self.log_checksum(self.op + 1)?;
-                return Some(Need::Prepare {
-                    op: self.op + 1,
-                    checksum,
-                });
+            if let Some(need) = self.catch_up(self.op) {
+                return Some(need);
             }
         }
         if self.faulty_count == 0 {
@@ -3390,15 +3416,44 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         })
     }
 
-    /// The repair task (`Class::Repair`): sends the request repair needs
-    /// next, unless one is in flight. One at a time bounds the rate of
-    /// repair, and with it what it costs the commit path. Returns whether
-    /// it sent one.
-    fn repair<I: Io>(&mut self, io: &mut I) -> bool {
-        if self.repair_sent {
-            return false;
+    /// The prepare after op `after` that a backup in status normal asks
+    /// for, if its headers go past its log's end and its pipeline has room
+    /// for it and for every prepare asked for before it.
+    fn catch_up(&self, after: u64) -> Option<Need> {
+        let op = after + 1;
+        let free = (PIPELINE - self.pipeline.len()) as u64;
+        if op > self.log_op() || op > self.op + free || !self.room(op) {
+            return None;
         }
-        let Some(need) = self.need() else {
+        let checksum = self.log_checksum(op)?;
+        Some(Need::Prepare { op, checksum })
+    }
+
+    /// The repair task (`Class::Repair`): sends the request repair needs
+    /// next. One request is in flight at a time, which bounds what repair
+    /// costs the commit path, except while a backup in status normal
+    /// catches up with its primary's log: one prepare at a time is slower
+    /// than a primary prepares under load, so it keeps a request in flight
+    /// for each free slot of its pipeline, up to [`PIPELINE`]. Returns
+    /// whether it sent one.
+    fn repair<I: Io>(&mut self, io: &mut I) -> bool {
+        let need = if !self.repair_sent {
+            self.need()
+        } else if self.status == Status::Normal
+            && !self.is_primary()
+            && self.asked > self.op
+            && self
+                .need()
+                .is_some_and(|n| Some(n) == self.catch_up(self.op))
+        {
+            match self.catch_up(self.asked) {
+                Some(need) => Some(need),
+                None => return false,
+            }
+        } else {
+            return false;
+        };
+        let Some(need) = need else {
             self.repair.stop();
             return false;
         };
@@ -4801,6 +4856,77 @@ mod tests {
         assert_eq!(
             (r.op(), r.durable(), r.commit_min(), r.need()),
             (3, 3, 1, None)
+        );
+    }
+
+    /// A backup far behind its primary's log keeps a request_prepare in
+    /// flight for each free slot of its pipeline, asks for the next op as
+    /// each answer is taken, and asks for no op twice; a replica serving a
+    /// peer that catches up answers each of its requests.
+    #[test]
+    fn a_backup_catching_up_keeps_a_pipeline_of_repairs_in_flight() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(64));
+        let mut io = Memory::new(&hub, Peer(1), zones(), 64, 1);
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 1,
+            peers: (0..3).map(Peer).collect(),
+        };
+        let mut r = Replica::new(&mut io, config, Noop, &pool);
+        drain(&mut io, &mut r);
+        let n = PIPELINE as u64 + 4;
+        let mut parent = checksum(&CLUSTER.to_le_bytes());
+        let log: Vec<Vec<u8>> = (1..=n)
+            .map(|op| {
+                let p = prepare(op, parent, &[op as u8]);
+                parent = Header::decode(&p).unwrap().checksum.get();
+                p
+            })
+            .collect();
+        let headers: Vec<u8> = log.iter().flat_map(|p| p[..HEADER].to_vec()).collect();
+        r.receive(&mut io, &log[0]);
+        drain(&mut io, &mut r);
+        r.receive(&mut io, &sent(0, Command::StartView, 0, n, n, &headers));
+        drain(&mut io, &mut r);
+        let asks = |r: &mut Replica<'_, Noop>, io: &mut Memory| {
+            while r.run(io, Class::Repair) {}
+            r.sent(Command::RequestPrepare)
+        };
+        assert_eq!((r.op(), r.pipeline()), (1, 0));
+        assert_eq!(
+            asks(&mut r, &mut io),
+            PIPELINE as u64,
+            "a pipeline in flight"
+        );
+        r.receive(&mut io, &log[1]);
+        drain(&mut io, &mut r);
+        assert_eq!(
+            asks(&mut r, &mut io),
+            PIPELINE as u64 + 1,
+            "one more per answer"
+        );
+        for p in &log[2..] {
+            r.receive(&mut io, p);
+            drain(&mut io, &mut r);
+            asks(&mut r, &mut io);
+        }
+        assert_eq!(r.op(), n);
+        assert_eq!(asks(&mut r, &mut io), n - 1, "no op asked for twice");
+        // Serving a peer that catches up in turn: a read per op asked for.
+        let answers = r.sent(Command::Prepare);
+        for (op, p) in (1..=4).zip(&log) {
+            let c = Header::decode(p).unwrap().checksum.get();
+            r.receive(
+                &mut io,
+                &sent(2, Command::RequestPrepare, 0, op, 0, &c.to_le_bytes()),
+            );
+        }
+        drain(&mut io, &mut r);
+        assert_eq!(
+            r.sent(Command::Prepare),
+            answers + 4,
+            "all four are answered"
         );
     }
 

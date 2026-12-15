@@ -1,7 +1,8 @@
 //! Gates of T2.2.10, ring replication with fallback, on the simulator. The
 //! seed gates of T2.2.2, T2.2.3 and T2.2.4 run with it too: it is the
 //! replica's default, and the `replica` scenario checks in each run with no
-//! faults that the primary sent each prepare to one replica only.
+//! faults in which no backup refused a prepare for lack of room that the
+//! primary sent each prepare to one replica only.
 
 use granite_io::message_pool::MessagePool;
 use granite_sim::replica::{Faults, Outcome, POOL, REQUESTS, TICK, ids, run, violation};
@@ -32,8 +33,9 @@ fn quantile(latencies: &mut [u64], q: usize) -> u64 {
     latencies[(latencies.len() * q).div_ceil(100) - 1]
 }
 
-/// Gate: with no faults, the primary sends each prepare to exactly one
-/// replica (its count of prepare messages sent), and every replica still
+/// Gate: with no faults, and no backup refusing a prepare for lack of
+/// room, the primary sends each prepare to exactly one replica (its count
+/// of prepare messages sent), and every replica still
 /// executes every request. Directly, it sends each to every backup at least
 /// once. The
 /// commit latency at the median and the p99 of both are printed: the
@@ -55,7 +57,7 @@ fn with_no_faults_the_primary_sends_each_prepare_to_one_replica() {
                 // Directly, a heartbeat also resends a prepare still on its way.
                 if direct {
                     assert!(outcome.primary_prepares >= (u64::from(replicas) - 1) * prepared);
-                } else {
+                } else if outcome.refused == 0 {
                     assert_eq!(outcome.primary_prepares, prepared, "seed {seed}");
                 }
                 for (r, executed) in outcome.executed.iter().enumerate() {
@@ -122,6 +124,51 @@ fn with_one_ring_member_down_commits_go_on_within_the_fallback() {
             assert!(
                 p99 <= healthy + fallback,
                 "{replicas} replicas, member {member} down: p99 {p99} ns, healthy {healthy} ns"
+            );
+        }
+    }
+}
+
+/// Gate 1's count: in fault-free runs, with the grid and without, the runs
+/// in which a backup refused a prepare for lack of room, and in those the
+/// primary's prepare sends per op, by ring and directly on the same seeds.
+/// A refused prepare comes again by repair or by the fallback (T2.2.2's
+/// backpressure). `GATE1_SEEDS` sets the seeds per configuration (16 by
+/// default).
+#[test]
+fn fault_free_runs_with_a_refusal_are_counted() {
+    let pool = MessagePool::new(2 * POOL);
+    let seeds = std::env::var("GATE1_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(SEEDS);
+    for grid in [false, true] {
+        for replicas in [3u8, 5] {
+            let (mut refusing, mut prepared, mut ring, mut direct) = (0u64, 0, 0, 0);
+            for seed in 0..seeds {
+                let faults = Faults {
+                    grid,
+                    ..Faults::NONE
+                };
+                let outcome = group(seed, replicas, faults, &pool);
+                if outcome.refused == 0 {
+                    continue;
+                }
+                refusing += 1;
+                prepared += outcome.prepared[0];
+                ring += outcome.primary_prepares;
+                let faults = Faults {
+                    direct: true,
+                    ..faults
+                };
+                direct += group(seed, replicas, faults, &pool).primary_prepares;
+            }
+            let per_op = |sent: u64| sent as f64 / prepared.max(1) as f64;
+            eprintln!(
+                "{replicas} replicas, grid {grid}: {refusing} of {seeds} fault-free runs had a \
+                 refusal; in those the primary sent {:.3} prepares per op by ring, {:.3} directly",
+                per_op(ring),
+                per_op(direct),
             );
         }
     }

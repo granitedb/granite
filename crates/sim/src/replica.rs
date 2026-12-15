@@ -627,8 +627,12 @@ pub struct Outcome {
     pub prepared: Vec<u64>,
     /// Prepare messages replica 0 sent, at the end of the run, since its
     /// last restart: with no faults it is the primary throughout, and in
-    /// ring replication sends each prepare to one replica only.
+    /// ring replication sends each prepare to one replica only, unless a
+    /// backup refused one for lack of room.
     pub primary_prepares: u64,
+    /// Prepares the backups refused for lack of room, since their last
+    /// restart (`Replica::refused`).
+    pub refused: u64,
     /// The largest distance, in nanoseconds, from an op's timestamp to true
     /// time when its primary prepared it.
     pub timestamp_error: u64,
@@ -2140,6 +2144,7 @@ fn take(i: usize, replica: &Replica<'_, Recorder>, outcome: &mut Outcome) {
     outcome.unavailable += replica.unavailable();
     outcome.view_max = outcome.view_max.max(replica.view());
     outcome.grid_repaired += replica.grid_repaired();
+    outcome.refused += replica.refused();
     outcome.grid_refused += replica.grid_refused();
     outcome.grid_unrepairable += replica.grid_unrepairable();
     outcome.scrub_found += replica.scrub_found();
@@ -2375,9 +2380,11 @@ pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
             ));
         }
     }
-    // Ring replication: the primary sends each prepare to one replica.
+    // Ring replication: the primary sends each prepare to one replica,
+    // unless a backup refused one for lack of room: then repair and the
+    // fallback send it again (T2.2.2's backpressure).
     let sent = outcome.primary_prepares;
-    if !faults.direct && sent != outcome.prepared[primary] {
+    if !faults.direct && outcome.refused == 0 && sent != outcome.prepared[primary] {
         return Some(format!(
             "the primary sent {sent} prepares for the {} ops it prepared",
             outcome.prepared[primary]

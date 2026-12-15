@@ -537,6 +537,7 @@ pub struct Replica<'a, S> {
     dropped: [u64; Dropped::ALL.len()],
     busy: u64,
     gaps: u64,
+    refused: u64,
     replies: u64,
     /// The checksum of op 0, the root of the hash chain.
     root: u128,
@@ -753,6 +754,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             dropped: [0; Dropped::ALL.len()],
             busy: 0,
             gaps: 0,
+            refused: 0,
             replies: 0,
             root,
             superblock,
@@ -1079,6 +1081,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// before them, or another parent. Repair (T2.2.4) starts from them.
     pub fn gaps(&self) -> u64 {
         self.gaps
+    }
+
+    /// Prepares a backup in status normal did not take for lack of room:
+    /// its pipeline full, or its WAL holding ops its checkpoint still
+    /// needs. The primary sends them again, or repair brings them.
+    pub fn refused(&self) -> u64 {
+        self.refused
     }
 
     /// Replies made by the primary, sent or not.
@@ -1814,7 +1823,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// again.
     fn take<I: Io>(&mut self, io: &mut I, header: &Header, body: &[u8]) {
         let asking = matches!(self.sync, Some(Sync::Asking | Sync::Adopting(_)));
-        if self.pipeline.len() == PIPELINE || !self.room(header.op.get()) || asking {
+        let full = self.pipeline.len() == PIPELINE || !self.room(header.op.get());
+        if full || asking {
+            if full && self.status == Status::Normal && !self.is_primary() {
+                self.refused += 1;
+            }
             return;
         }
         let Some(message) = self.copy(header, body) else {

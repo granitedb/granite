@@ -133,19 +133,21 @@ fn with_one_ring_member_down_commits_go_on_within_the_fallback() {
 /// in which a backup refused a prepare for lack of room, and in those the
 /// primary's prepare sends per op, by ring and directly on the same seeds.
 /// A refused prepare comes again by repair or by the fallback (T2.2.2's
-/// backpressure). `GATE1_SEEDS` sets the seeds per configuration (16 by
-/// default).
+/// backpressure). `GATE1_SEEDS` sets the seeds per configuration, as a
+/// count or as a range `a..b` so long counts can run in parts (16 by
+/// default); the raw sums printed add up across parts.
 #[test]
 fn fault_free_runs_with_a_refusal_are_counted() {
     let pool = MessagePool::new(2 * POOL);
-    let seeds = std::env::var("GATE1_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(SEEDS);
+    let var = std::env::var("GATE1_SEEDS").unwrap_or_default();
+    let seeds = match var.split_once("..") {
+        Some((a, b)) => a.parse().expect("GATE1_SEEDS")..b.parse().expect("GATE1_SEEDS"),
+        None => 0..var.parse().unwrap_or(SEEDS),
+    };
     for grid in [false, true] {
         for replicas in [3u8, 5] {
             let (mut refusing, mut prepared, mut ring, mut direct) = (0u64, 0, 0, 0);
-            for seed in 0..seeds {
+            for seed in seeds.clone() {
                 let faults = Faults {
                     grid,
                     ..Faults::NONE
@@ -165,8 +167,10 @@ fn fault_free_runs_with_a_refusal_are_counted() {
             }
             let per_op = |sent: u64| sent as f64 / prepared.max(1) as f64;
             eprintln!(
-                "{replicas} replicas, grid {grid}: {refusing} of {seeds} fault-free runs had a \
-                 refusal; in those the primary sent {:.3} prepares per op by ring, {:.3} directly",
+                "{replicas} replicas, grid {grid}: {refusing} of {} fault-free runs had a \
+                 refusal; in those the primary sent {:.3} prepares per op by ring, {:.3} directly \
+                 (seeds {seeds:?}: {ring} and {direct} sends for {prepared} ops)",
+                seeds.end - seeds.start,
                 per_op(ring),
                 per_op(direct),
             );

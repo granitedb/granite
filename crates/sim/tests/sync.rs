@@ -5,8 +5,8 @@ use granite_base::constants::FORMAT;
 use granite_io::message_pool::MessagePool;
 use granite_sim::recovery::exclusions;
 use granite_sim::replica::{
-    FAULT_DURATION, Faults, Lone, LoneFault, MILLISECOND, Outcome, POOL, Plan, beyond_repair, held,
-    ids, run_plan, unservable, violation,
+    FAULT_DURATION, Faults, Lone, LoneFault, MILLISECOND, Outcome, POOL, Plan, beyond_repair,
+    grid_reports, held, ids, run_plan, unservable, violation,
 };
 use granite_sim::runner::{Log, Scenario};
 use granite_sim::sync::{self, LAG_UNTIL, REQUESTS};
@@ -303,6 +303,37 @@ fn incomplete_logs_are_excused_only_for_a_sync_without_a_quorum_of_peers() {
     assert!(exclusions(&outcome, sync::FAULTS).is_empty());
 }
 
+/// A fetching replica's grid check skips a block its tour has not brought
+/// yet (`Replica::unfetched`), damaged or not, which the completeness check
+/// covers, and reports a block the tour went past that it does not hold as
+/// written: missing, damaged by a fault, or wrong. In sync seed 1644 the
+/// tour waits on a block beyond repair, and one it has not reached yet is
+/// not reported.
+#[test]
+fn a_fetching_replica_skips_only_the_blocks_its_tour_has_not_brought() {
+    assert!(!grid_reports(false, true), "not brought yet");
+    assert!(grid_reports(false, false), "brought, not as written");
+    assert!(!grid_reports(true, false), "brought, as written");
+}
+
+/// Sync seed 3972, 3 replicas: replica 0 is down for good; replicas 1 and 2
+/// end in a view change, both with ops 1 to 570 committed and executed.
+/// Replica 1's log names ops to 578 by headers alone, and it wrote op 571
+/// before a restart, not durably since, so may have acknowledged it and
+/// never nacks it (`Replica::nacks`); replica 2's log ends at op 570 and
+/// nacks it. No live replica holds op 571's prepare, so it is unrepairable,
+/// and with 1 nack against a nack quorum of 2 no new primary truncates it:
+/// the view change is stuck by design (`Outcome::stuck`). The checker finds
+/// it as it scans to the highest head a live log names, past every prepare
+/// a live replica holds.
+#[test]
+fn an_op_named_by_headers_alone_is_stuck_by_design() {
+    let pool = MessagePool::new(sync::SCENARIO.pool);
+    let outcome = run(3972, 3, sync::FAULTS, sync::plan(3, 0), &pool);
+    assert_eq!(outcome.stuck, Some(571));
+    assert_eq!(violation(&outcome, sync::FAULTS), None);
+}
+
 /// The liveness check excuses incomplete logs for a fetching replica only
 /// when a block it has still to fetch is beyond repair, its only intact
 /// copy down, under its own label; with an intact live copy of every block
@@ -462,6 +493,9 @@ fn seeds_that_once_failed_pass() {
         (sync::CRASH, 1800),
         (sync::SCENARIO, 3529),
         (sync::CRASH, 3529),
+        (sync::SCENARIO, 1644),
+        (sync::SCENARIO, 3972),
+        (sync::CRASH, 3972),
     ];
     let pool = MessagePool::new(sync::SCENARIO.pool);
     for (scenario, seed) in cases {

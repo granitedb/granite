@@ -600,9 +600,11 @@ pub struct Outcome {
     /// slots.
     pub incomplete: Option<String>,
     /// When they were not, an op some live replica lacks or holds damaged
-    /// that no other live replica holds undamaged: the only intact copies
-    /// were on crashed replicas, so no repair can complete the log, and
-    /// the completeness check does not apply.
+    /// that no other live replica holds undamaged, up to the highest head a
+    /// live replica's log names, so an op whose header alone a live replica
+    /// holds too: the only intact copies were on crashed replicas, so no
+    /// repair can complete the log, and the completeness check does not
+    /// apply.
     pub unrepairable: Option<u64>,
     /// Of an unrepairable op, when too few live replicas may nack it for a
     /// nack quorum, as those in recovering_head and those whose
@@ -1759,13 +1761,14 @@ pub fn run_plan(
         });
         // A replica nacks the op if its do_view_change would; one whose head
         // is uncertain sends none.
-        // The prepare committed at the op, else one a live replica holds;
-        // with neither, it never committed, and a header of it is nacked.
+        // The prepare committed at the op, else the one a live replica's log
+        // names, by its prepare or its header alone; with neither, a header
+        // of it, which no live log holds, is nacked.
         let committed = watch.committed.range((op, 0)..=(op, u128::MAX)).next();
         let checksum = (committed.map(|(&(_, c), _)| c))
             .or_else(|| {
                 live.iter()
-                    .find_map(|r| r.prepare_header(op))
+                    .find_map(|r| r.log_header(op))
                     .map(|h| h.checksum.get())
             })
             .unwrap_or(0);
@@ -1824,7 +1827,8 @@ pub fn run_plan(
                 nodes[i].disk.peek(Zone::Grid, offset, &mut bytes);
                 // One that is not excused is the one reported.
                 let reported = outcome.grid_damaged.is_some() && !outcome.damaged_excused;
-                if skip || reported || replica.state_machine().holds(reference, &bytes) {
+                let holds = replica.state_machine().holds(reference, &bytes);
+                if skip || reported || !grid_reports(holds, replica.unfetched(reference)) {
                     continue;
                 }
                 let copies = copies(reference);
@@ -2100,7 +2104,8 @@ fn complete(replicas: &[Option<Replica<'_, Recorder>>], faults: Faults) -> Resul
         .join("; "))
 }
 
-/// An op that a live replica lacks, below the longest live log's head, or
+/// An op that a live replica lacks, up to the highest head a live log
+/// names (`Replica::log_head`), an op named by headers alone included, or
 /// holds damaged, and that no other live replica holds undamaged. A replica
 /// within a WAL of the head repairs every op after its log, in order, so the
 /// first op no peer holds is the one it stops at; one further behind syncs
@@ -2119,7 +2124,7 @@ fn unrepairable(
         .filter(|(i, _)| faults.cut_off & 1 << i == 0)
         .filter_map(|(i, r)| Some((i, r.as_ref()?)))
         .collect();
-    let head = live.iter().map(|(_, r)| r.op()).max()?;
+    let head = live.iter().map(|(_, r)| r.log_head()).max()?;
     // shortcut: checks only op's own WAL copy, not the header chain from it up to replica q's
     // checkpoint that request_headers needs, so a broken chain is reported as a stall rather
     // than excused (stricter, never hiding one); check the chain if such a seed turns up.
@@ -2298,6 +2303,15 @@ pub fn held(intact: bool, damaged: bool, unfetched: bool) -> Held {
         (_, _, true) => Held::Absent,
         _ => Held::Wrong,
     }
+}
+
+/// Whether a replica's grid check reports a block: it does not hold it as
+/// written, and it is not one its sync has still to fetch
+/// (`Replica::unfetched`, the tour's own state), whose fetch the
+/// completeness check covers instead, damaged or not. A block the tour went
+/// past is reported however it is missing or wrong.
+pub fn grid_reports(holds: bool, unfetched: bool) -> bool {
+    !holds && !unfetched
 }
 
 /// Whether a block that a read did not finish, or that a replica's grid

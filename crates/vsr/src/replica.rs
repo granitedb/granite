@@ -1329,7 +1329,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     }
 
     /// The header of op `op` of the log, prepare held or not.
-    fn log_header(&self, op: u64) -> Option<Header> {
+    pub fn log_header(&self, op: u64) -> Option<Header> {
         if op <= self.op {
             return self.prepare_header(op);
         }

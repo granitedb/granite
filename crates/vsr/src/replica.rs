@@ -1199,6 +1199,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         self.is_faulty(op)
     }
 
+    /// Whether this replica may have written op `op` before a restart and
+    /// not durably since, so may have acknowledged it: its do_view_change
+    /// never nacks it, and a checker counts it among no nack quorum.
+    pub fn wrote_before_restart(&self, op: u64) -> bool {
+        self.durable < op && op <= self.written
+    }
+
     /// Whether the WAL keeps op `op`, past the log, with checksum
     /// `checksum`: a copy from before a restart with an uncertain head,
     /// which the replica serves to its peers.
@@ -2524,7 +2531,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         let first = *self.window(self.log_op()).start();
         let faulty = self
             .window(self.log_op())
-            .filter(|&op| self.is_faulty(op) || self.durable < op && op <= self.written)
+            .filter(|&op| self.is_faulty(op) || self.wrote_before_restart(op))
             .fold(0, |bits, op| bits | 1 << (op - first));
         let prefix = [u64::from(self.log_view), self.durable, faulty];
         let ops = self.window(self.log_op());

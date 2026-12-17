@@ -605,10 +605,9 @@ pub struct Outcome {
     /// the completeness check does not apply.
     pub unrepairable: Option<u64>,
     /// Of an unrepairable op, when too few live replicas may nack it for a
-    /// nack quorum, as those in recovering_head, those whose slot of it is
-    /// damaged and those that may have written it before a restart
-    /// (`Replica::wrote_before_restart`) never do, and no replica kept a
-    /// copy of it past its log:
+    /// nack quorum, as those in recovering_head and those whose
+    /// do_view_change would not nack it (`Replica::nacks`) never do, and no
+    /// replica kept a copy of it past its log:
     /// it may have committed, so by design it blocks the view change
     /// (document 02 section 4) and the recovery check does not apply.
     pub stuck: Option<u64>,
@@ -745,8 +744,9 @@ pub struct Outcome {
     /// Whether each replica was alive at the end and still asking its peers
     /// for a checkpoint to sync to (or adopting one), not loading one.
     pub asking: Vec<bool>,
-    /// Live replicas at the end that would name their checkpoint to one
-    /// asking: those not syncing themselves (`Replica::syncing`).
+    /// Live replicas at the end that name, or will name once their fetch
+    /// ends, their checkpoint to one asking: those not syncing
+    /// (`Replica::syncing`) and those fetching (`Replica::fetching`).
     pub naming: usize,
 }
 
@@ -1735,7 +1735,7 @@ pub fn run_plan(
         })
         .collect();
     outcome.naming = live()
-        .filter(|&i| group_replicas[i].as_ref().is_some_and(|r| !r.syncing()))
+        .filter(|&i| (group_replicas[i].as_ref()).is_some_and(|r| !r.syncing() || r.fetching()))
         .count();
     outcome.certain = live()
         .filter(|&i| {
@@ -1757,15 +1757,21 @@ pub fn run_plan(
                 .filter_map(|s| s.prepare_header(op))
                 .any(|h| r.keeps(op, h.checksum.get()))
         });
-        // A replica nacks the op unless its head is uncertain, its slot is
-        // damaged, or it may have written the op before a restart.
+        // A replica nacks the op if its do_view_change would; one whose head
+        // is uncertain sends none.
+        // The prepare committed at the op, else one a live replica holds;
+        // with neither, it never committed, and a header of it is nacked.
+        let committed = watch.committed.range((op, 0)..=(op, u128::MAX)).next();
+        let checksum = (committed.map(|(&(_, c), _)| c))
+            .or_else(|| {
+                live.iter()
+                    .find_map(|r| r.prepare_header(op))
+                    .map(|h| h.checksum.get())
+            })
+            .unwrap_or(0);
         let nackers = live
             .iter()
-            .filter(|r| {
-                r.status() != Status::RecoveringHead
-                    && !r.damaged(op)
-                    && !r.wrote_before_restart(op)
-            })
+            .filter(|r| r.status() != Status::RecoveringHead && r.nacks(op, checksum))
             .count();
         !kept && nackers < n - n.div_ceil(2) + 1
     });
@@ -1798,13 +1804,10 @@ pub fn run_plan(
         };
         for i in live().filter(|&i| group_replicas[i].is_some()) {
             let replica = group_replicas[i].as_ref().expect("alive");
-            // A syncing replica that no quorum of peers names a checkpoint
-            // to serves no reads and holds no blocks: its grid checks alone
-            // are skipped.
-            let unservable = replica.syncing() && sync_without_quorum(&outcome);
+            let skip = unservable(&outcome, i);
             if let Some(&(reference, _, issued)) = reads[i].first()
                 && outcome.unread.is_none()
-                && !unservable
+                && !skip
             {
                 let copies = copies(reference);
                 outcome.unread = Some(format!(
@@ -1821,7 +1824,7 @@ pub fn run_plan(
                 nodes[i].disk.peek(Zone::Grid, offset, &mut bytes);
                 // One that is not excused is the one reported.
                 let reported = outcome.grid_damaged.is_some() && !outcome.damaged_excused;
-                if unservable || reported || replica.state_machine().holds(reference, &bytes) {
+                if skip || reported || replica.state_machine().holds(reference, &bytes) {
                     continue;
                 }
                 let copies = copies(reference);
@@ -2311,14 +2314,21 @@ pub fn beyond_repair(copies: &[Held]) -> bool {
 
 /// Whether a live replica was still asking for a checkpoint to sync to at
 /// the end with fewer than a replication quorum of the other replicas
-/// alive and not syncing themselves: it adopts a checkpoint only once that
-/// many peers named it (document 02 section 5; document 02a, C6: one peer
-/// alone is never enough), and a syncing replica names none, so its log
-/// cannot be completed. One that loads a checkpoint needs any one peer per
+/// alive that name one, or will once their fetch ends ([`Outcome::naming`]):
+/// it adopts a checkpoint only once that many peers named it (document 02
+/// section 5; document 02a, C6: one peer alone is never enough), and a
+/// replica asking itself names none, so its log cannot be completed. One that loads a checkpoint needs any one peer per
 /// block, and is not excused.
 pub fn sync_without_quorum(outcome: &Outcome) -> bool {
     let n = outcome.executed.len();
     outcome.asking.iter().any(|&s| s) && outcome.naming < n.div_ceil(2)
+}
+
+/// Whether replica `i`'s grid checks are skipped: it asks for a checkpoint
+/// that no quorum of peers names, so serves no reads and holds no blocks.
+/// A fetching replica reads from its peers, and keeps them.
+pub fn unservable(outcome: &Outcome, i: usize) -> bool {
+    outcome.asking[i] && sync_without_quorum(outcome)
 }
 
 /// The checker's verdict on a run with `faults`: `None` if it holds.

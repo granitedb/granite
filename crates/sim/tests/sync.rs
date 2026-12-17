@@ -6,7 +6,7 @@ use granite_io::message_pool::MessagePool;
 use granite_sim::recovery::exclusions;
 use granite_sim::replica::{
     FAULT_DURATION, Faults, Lone, LoneFault, MILLISECOND, Outcome, POOL, Plan, beyond_repair, held,
-    ids, run_plan, violation,
+    ids, run_plan, unservable, violation,
 };
 use granite_sim::runner::{Log, Scenario};
 use granite_sim::sync::{self, LAG_UNTIL, REQUESTS};
@@ -281,14 +281,21 @@ fn incomplete_logs_are_excused_only_for_a_sync_without_a_quorum_of_peers() {
         exclusions(&outcome, sync::FAULTS),
         ["syncing with fewer than a replication quorum of peers live"]
     );
-    // The run skips the grid checks of the syncing replicas alone: a block
-    // read another replica did not finish still fails it.
-    outcome.unread = Some("replica 0 did not finish a read of block 1".into());
-    assert!(
-        violation(&outcome, sync::FAULTS).is_some_and(|m| m.contains("replica 0 did not finish")),
-        "a replica that does not sync keeps its grid checks"
+    // Only the replica asking skips its grid checks: replica 1 fetches, so
+    // reads from its peers, and replica 0 is in status normal.
+    assert_eq!(
+        (0..3).map(|i| unservable(&outcome, i)).collect::<Vec<_>>(),
+        [false, false, true]
     );
-    outcome.unread = None;
+    // A fetching replica names its checkpoint once its fetch ends: with it,
+    // a quorum of peers can name one, and a stalled fetch is reported.
+    outcome.naming = 2;
+    assert!(
+        violation(&outcome, sync::FAULTS).is_some(),
+        "a fetcher names"
+    );
+    assert!(!unservable(&outcome, 2));
+    outcome.naming = 1;
     // A replica that loads the checkpoint it adopted needs each block from
     // any one peer: a stalled tour is reported, with one peer alive too.
     outcome.asking = vec![false; 3];
@@ -324,41 +331,40 @@ fn incomplete_logs_are_excused_for_a_fetch_only_when_a_block_is_beyond_repair() 
     assert!(exclusions(&outcome, sync::FAULTS).is_empty());
 }
 
-/// Sync seed 1088, 3 replicas: replica 0, the primary of view 0, executes
-/// 178 ops and crashes for good; replica 1, the primary of view 1, holds
-/// ops 1 to 185, op 17's slot damaged by a WAL fault; replica 2 lags from
-/// the start at op 0 and repairs from replica 1. Ops 1 to 16, which
-/// replica 1's WAL keeps intact, are not beyond repair, and replica 2 takes
-/// them; op 17, committed in view 0, whose only intact copy went down with
-/// replica 0, is, and excuses the incomplete logs under the liveness check's
-/// own clause. (Seed 6396 showed this until T2.2.10's replication changes
-/// moved its faults; its run now completes.)
+/// Sync seed 529, 3 replicas: replica 1 executes 752 ops and goes down
+/// for good; replica 0 executes 746 and holds ops 1 to 754, op 291's slot
+/// damaged by a WAL fault; replica 2's log ends at op 290. Op 291, which
+/// executed, has its only intact copy on replica 1: it is beyond repair,
+/// and excuses the incomplete logs under the liveness check's own clause.
+/// (Seeds 6396 and then 1088 showed this until T2.2.10's replication
+/// changes moved their faults.)
 #[test]
 fn only_an_op_no_live_wal_keeps_intact_is_unrepairable() {
     let pool = MessagePool::new(sync::SCENARIO.pool);
-    let outcome = run(1088, 3, sync::FAULTS, sync::plan(3, 0), &pool);
-    assert_eq!(outcome.unrepairable, Some(17));
+    let outcome = run(529, 3, sync::FAULTS, sync::plan(3, 0), &pool);
+    assert_eq!(outcome.unrepairable, Some(291));
     assert_eq!(
         outcome.executed[2].len(),
-        16,
-        "replica 2 executed up to op 17"
+        290,
+        "replica 2 executed up to op 291"
     );
     assert_eq!(exclusions(&outcome, sync::FAULTS), ["unrepairable"]);
     assert_eq!(violation(&outcome, sync::FAULTS), None);
 }
 
-/// Sync seed 3529, 3 replicas: replica 1, the primary of view 1, prepared
-/// ops to 686, and its slot of op 684 is damaged, the only copy; replica 0
-/// wrote op 684 too, then restarted before it was durable, so it may have
-/// acknowledged it and never nacks it (`Replica::wrote_before_restart`);
-/// replica 2's log ends at op 683. Every new primary counts 1 nack against
-/// a nack quorum of 2 and truncates nothing: the view change is stuck by
-/// design (`Outcome::stuck`), which excuses the recovery check.
+/// Sync seed 8504, 3 replicas, at the end all in a view change: replica
+/// 0's slot of op 713 is damaged; replica 1 wrote op 713 and restarted
+/// before it was durable, so it may have acknowledged it; replica 2's log
+/// ends at op 712. By their do_view_changes (`Replica::nacks`) only replica
+/// 2 nacks op 713, against a nack quorum of 2: no new primary truncates it,
+/// and the view change is stuck by design (`Outcome::stuck`), which excuses
+/// the recovery check. (Seed 3529 showed this until the fallback's quorum
+/// rule moved its faults.)
 #[test]
 fn an_op_a_restarted_replica_may_have_written_is_stuck_by_design() {
     let pool = MessagePool::new(sync::SCENARIO.pool);
-    let outcome = run(3529, 3, sync::FAULTS, sync::plan(3, 0), &pool);
-    assert_eq!(outcome.stuck, Some(684));
+    let outcome = run(8504, 3, sync::FAULTS, sync::plan(3, 0), &pool);
+    assert_eq!(outcome.stuck, Some(713));
     assert_eq!(violation(&outcome, sync::FAULTS), None);
 }
 

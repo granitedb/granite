@@ -293,6 +293,31 @@ fn seeds_that_once_stalled_recover() {
     }
 }
 
+/// Recovery seed 942, its 3-replica run with damaged heads, WAL faults,
+/// network faults and crashes, ends stuck by design (`Outcome::stuck`): an
+/// uncommitted op, 594, with no intact live copy that too few do_view_changes
+/// nack to truncate. The recovery checks skip its liveness check, and it
+/// breaks no invariant.
+#[test]
+fn a_view_change_with_too_few_nacks_is_stuck_by_design() {
+    let pool = MessagePool::new(POOL);
+    let (cluster, group) = ids(942);
+    let (replicas, faults, _) = (recovery::runs(942).into_iter())
+        .find(|&(replicas, _, name)| replicas == 3 && name.starts_with("damaged heads"))
+        .expect("a 3-replica run with damaged heads");
+    let outcome = run(
+        942,
+        replicas,
+        cluster,
+        group,
+        faults,
+        &pool,
+        &mut Log::new(0),
+    );
+    assert_eq!(outcome.stuck, Some(594));
+    assert_eq!(violation(&outcome, faults), None);
+}
+
 /// Seed 291 of the replica scenario once stopped at a new primary that,
 /// installing, cut its headers learned in an earlier view where the
 /// selected log differs (433 to 496 down to 433 to 492, its last prepare

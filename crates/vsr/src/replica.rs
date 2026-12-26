@@ -3541,6 +3541,10 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             }
             Need::StartView => {
                 header = self.header(Command::RequestStartView);
+                assert!(
+                    self.status != Status::RecoveringHead || self.nonce > 0,
+                    "a restart with an uncertain head sets a nonce"
+                );
                 header.timestamp = self.nonce.into();
                 self.message(&mut header)
             }
@@ -4704,7 +4708,7 @@ mod tests {
         };
         let mut r = Replica::new(io, config, Noop, pool);
         drain(io, &mut r);
-        r.status = Status::RecoveringHead;
+        (r.status, r.nonce) = (Status::RecoveringHead, 1);
         r.arm(granite_io::Time::monotonic(io));
         r
     }

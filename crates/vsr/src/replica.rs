@@ -990,7 +990,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             // The op after the WAL's head may be the one whose entry is
             // damaged.
             self.written = head + 1;
-            self.nonce = io.realtime().cast_unsigned().max(1);
+            self.nonce = io.monotonic().max(1);
         }
         if let Some(h) = self.prepare_header(op) {
             // Its events are not known without the body: no more than its

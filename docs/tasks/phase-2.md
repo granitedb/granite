@@ -339,12 +339,12 @@ Design reference for the whole phase: `docs/02-replication.md`. "Invariant N" be
 - Fallback: if an acknowledgement is not seen within a timeout, the primary sends directly.
 - Ring order recomputed per view.
 
-**Not in this card.** Changing quorum rules; this is transport only.
+**Not in this card.** Changing quorum rules; this is transport only. A backup refusing a prepare when its pipeline is full, and the repair and fallback sends that follow (T2.2.2's backpressure).
 
 **Depends on.** T2.2.2.
 
 **Gates.**
-- [ ] With no faults, the primary sends each prepare body to exactly one replica (counter).
+- [ ] With no faults, and no backup refusing a prepare for lack of room, the primary sends each prepare body to exactly one replica (counter). The report gives how many fault-free runs had such a refusal, and the primary's sends per prepare in those runs against direct replication.
 - [ ] A report gives the primary's outbound bytes per committed byte for direct and ring replication at replication factors 3 and 5, on real hardware.
 - [ ] With one ring member down, commits continue and commit latency p99 rises by at most the fallback timeout (simulator test).
 - [ ] All seed gates of T2.2.2, T2.2.3 and T2.2.4 pass unchanged with ring replication enabled.

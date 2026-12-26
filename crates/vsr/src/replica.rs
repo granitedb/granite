@@ -494,6 +494,11 @@ pub struct Replica<'a, S> {
     /// it whose prepare it has not written again may be one of those, so
     /// it never nacks it; a truncation lowers it.
     written: u64,
+    /// After a restart with an uncertain head: the number its
+    /// request_start_view carries, new with each restart. A start_view of
+    /// its log_view that does not carry it back may be older than ops the
+    /// replica acknowledged before the crash.
+    nonce: u64,
     /// The header checksum of op `op`: the next prepare's parent.
     parent: u128,
     /// The first timestamp the next prepare may take: op `op`'s timestamp
@@ -724,6 +729,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             durable: 0,
             acknowledged: 0,
             written: 0,
+            nonce: 0,
             parent: root,
             timestamp: 0,
             floor: 0,
@@ -984,6 +990,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             // The op after the WAL's head may be the one whose entry is
             // damaged.
             self.written = head + 1;
+            self.nonce = io.realtime().cast_unsigned().max(1);
         }
         if let Some(h) = self.prepare_header(op) {
             // Its events are not known without the body: no more than its
@@ -1535,7 +1542,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             C::StartView => self.on_start_view(io, header, body),
             C::RequestStartView => {
                 if self.is_primary() && header.replica != self.config.replica {
-                    self.send_start_view(io, Some(header.replica));
+                    self.send_start_view(io, Some(header));
                 }
             }
             // Repair (section 5). A view change carries its nacks in
@@ -2914,6 +2921,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             return;
         }
         if self.status == Status::RecoveringHead {
+            if view == self.log_view && header.timestamp.get() != self.nonce {
+                // Not the answer to a request sent since the restart: it may
+                // have waited in the primary's queue since before ops this
+                // replica acknowledged in the view, which ring replication
+                // brought it from another replica.
+                return;
+            }
             // A start_view of its view or a later one, from a primary in
             // status normal, fixes an uncertain head: adopted once checked.
             self.target.clear();
@@ -3041,16 +3055,18 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     }
 
     /// Sends start_view, with the headers of the last ops of the log, to
-    /// replica `to`, or to every other replica.
-    fn send_start_view<I: Io>(&mut self, io: &mut I, to: Option<u8>) {
+    /// the replica that sent `request`, with its nonce, or to every other
+    /// replica.
+    fn send_start_view<I: Io>(&mut self, io: &mut I, request: Option<&Header>) {
         let mut header = self.header(Command::StartView);
         header.op = self.op.into();
         header.commit = self.commit_max.into();
+        header.timestamp = request.map_or(0.into(), |r| r.timestamp);
         let Some(message) = self.headers_message(&mut header, &[], self.window(self.op)) else {
             return; // A backup that misses it asks again.
         };
-        match to {
-            Some(to) => self.send(io, to, &message),
+        match request {
+            Some(r) => self.send(io, r.replica, &message),
             None => self.broadcast(io, &message),
         }
     }
@@ -3525,6 +3541,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             }
             Need::StartView => {
                 header = self.header(Command::RequestStartView);
+                header.timestamp = self.nonce.into();
                 self.message(&mut header)
             }
             Need::Headers { first, last } => {
@@ -4806,6 +4823,77 @@ mod tests {
         assert_eq!((r.status(), r.view(), r.log_view()), (Status::Normal, 1, 1));
         let vsr = &r.superblock.record().unwrap().vsr;
         assert_eq!((vsr.view, vsr.log_view), (1, 1));
+    }
+
+    /// Replica 2 acknowledged ops 1 and 2 of view 0 and restarts with an
+    /// uncertain head. A start_view of view 0 from before op 2 would cut
+    /// its log to op 1, and it would then nack op 2, which may have
+    /// committed: it adopts only the answer to a request it sent since.
+    #[test]
+    fn recovering_head_adopts_no_start_view_of_its_view_from_before_the_restart() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(16));
+        let mut io = Memory::new(&hub, Peer(2), zones(), 64, 2);
+        let mut r = uncertain(&mut io, &pool);
+        r.status = Status::Normal;
+        let mut parent = checksum(&CLUSTER.to_le_bytes());
+        let mut body = Vec::new();
+        for op in 1..=2 {
+            let p = prepare(op, parent, &[op as u8]);
+            body.extend_from_slice(&p[..HEADER]);
+            parent = Header::decode(&p).unwrap().checksum.get();
+            r.receive(&mut io, &p);
+            drain(&mut io, &mut r);
+        }
+        assert_eq!((r.op(), r.acknowledged()), (2, 2));
+        (r.status, r.written, r.nonce) = (Status::RecoveringHead, 3, 7);
+        // One the primary broadcast, or that answered an earlier request.
+        for nonce in [0, 6] {
+            let old = sent(0, Command::StartView, 0, 1, 0, &body[..HEADER]);
+            let mut header = *Header::decode(&old).unwrap();
+            header.timestamp = nonce.into();
+            header.seal(&body[..HEADER]);
+            r.receive(&mut io, &[header.as_bytes(), &body[..HEADER]].concat());
+            drain(&mut io, &mut r);
+            assert_eq!((r.status(), r.op()), (Status::RecoveringHead, 2));
+            assert!(!r.nacks(2, parent), "it acknowledged op 2");
+        }
+        let answer = sent(0, Command::StartView, 0, 2, 0, &body);
+        let mut header = *Header::decode(&answer).unwrap();
+        header.timestamp = 7.into();
+        header.seal(&body);
+        r.receive(&mut io, &[header.as_bytes(), &body[..]].concat());
+        drain(&mut io, &mut r);
+        assert_eq!((r.status(), r.op()), (Status::Normal, 2));
+    }
+
+    /// A start_view that waits for a connection to open reaches replica 2
+    /// after a later op, which ring replication sent to replica 1 alone, so
+    /// one the replica takes can be older than an op it acknowledged. It
+    /// carries back the nonce of the request it answers.
+    #[test]
+    fn a_start_view_carries_back_the_nonce_of_its_request() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(64));
+        let mut peer = Memory::new(&hub, Peer(2), zones(), 64, 2);
+        let mut io = Memory::new(&hub, Peer(0), zones(), 64, 0);
+        let mut r = replica(&mut io, &pool);
+        drain(&mut io, &mut r);
+        r.receive(&mut io, &message(Command::Pong, CLUSTER, GROUP));
+        let mut ask = *Header::decode(&sent(2, Command::RequestStartView, 0, 0, 0, &[])).unwrap();
+        ask.timestamp = 7.into();
+        ask.seal(&[]);
+        r.receive(&mut io, ask.as_bytes());
+        let (header, body) = request(b"x");
+        assert_eq!(r.request(&mut io, &header, &body), Ok(()));
+        drain(&mut io, &mut r);
+        assert_eq!(r.op(), 1);
+        peer.accept(0).unwrap();
+        let mut got = Vec::new();
+        listen(&mut io, &mut r, &mut peer, &pool, &mut got);
+        let answers: Vec<(u64, u64)> = (got.iter())
+            .filter(|h| h.command() == Some(Command::StartView))
+            .map(|h| (h.op.get(), h.timestamp.get()))
+            .collect();
+        assert_eq!(answers, [(0, 7)], "from before op 1");
     }
 
     /// A replica whose WAL kept prepares past its log, as a restart with an

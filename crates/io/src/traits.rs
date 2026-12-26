@@ -254,7 +254,9 @@ pub trait Network {
 
 /// The clocks. Readings are nanoseconds.
 pub trait Time {
-    /// Time since an arbitrary start; never decreases.
+    /// Time since an arbitrary start; never decreases. The start is not the
+    /// process's: a restarted process reads on from the time before, as from
+    /// the host's boot, since a replica tells its restarts apart by it.
     fn monotonic(&self) -> u64;
     /// Wall-clock time since the Unix epoch; may jump in either direction.
     fn realtime(&self) -> i64;

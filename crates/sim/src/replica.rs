@@ -95,7 +95,7 @@ use crate::{Node, Scheduler};
 // The group's environment, shared with crate::clients, which drives the
 // same group.
 pub const MILLISECOND: u64 = 1_000_000;
-pub(crate) const TICK: u64 = MILLISECOND;
+pub const TICK: u64 = MILLISECOND;
 /// Virtual time each group runs: a hundred heartbeats, and more than ten
 /// suspicion timeouts.
 pub(crate) const DURATION: u64 = 1_000 * MILLISECOND;
@@ -237,6 +237,9 @@ pub struct Faults {
     pub crash_all: Option<u64>,
     /// With [`Faults::grid`]: the storage faults hit the WAL zones too.
     pub grid_and_wal: bool,
+    /// Not a fault: the primary replicates directly to every backup instead
+    /// of by the ring (`Replica::set_ring`).
+    pub direct: bool,
 }
 
 impl Faults {
@@ -268,6 +271,7 @@ impl Faults {
         head_damage: 0,
         crash_all: None,
         grid_and_wal: false,
+        direct: false,
     };
 
     /// Message drop, delay, reordering and duplication.
@@ -596,13 +600,16 @@ pub struct Outcome {
     /// slots.
     pub incomplete: Option<String>,
     /// When they were not, an op some live replica lacks or holds damaged
-    /// that no other live replica holds undamaged: the only intact copies
-    /// were on crashed replicas, so no repair can complete the log, and
-    /// the completeness check does not apply.
+    /// that no other live replica holds undamaged, up to the highest head a
+    /// live replica's log names, so an op whose header alone a live replica
+    /// holds too: the only intact copies were on crashed replicas, so no
+    /// repair can complete the log, and the completeness check does not
+    /// apply.
     pub unrepairable: Option<u64>,
     /// Of an unrepairable op, when too few live replicas may nack it for a
-    /// nack quorum, as those in recovering_head and those whose slot of it
-    /// is damaged never do, and no replica kept a copy of it past its log:
+    /// nack quorum, as those in recovering_head and those whose
+    /// do_view_change would not nack it (`Replica::nacks`) never do, and no
+    /// replica kept a copy of it past its log:
     /// it may have committed, so by design it blocks the view change
     /// (document 02 section 4) and the recovery check does not apply.
     pub stuck: Option<u64>,
@@ -621,6 +628,14 @@ pub struct Outcome {
     pub commit_latencies: Vec<(u64, u64)>,
     /// Ops each replica prepared as a primary.
     pub prepared: Vec<u64>,
+    /// Prepare messages replica 0 sent, at the end of the run, since its
+    /// last restart: with no faults it is the primary throughout, and in
+    /// ring replication sends each prepare to one replica only, unless a
+    /// backup refused one for lack of room.
+    pub primary_prepares: u64,
+    /// Prepares the backups refused for lack of room, since their last
+    /// restart (`Replica::refused`).
+    pub refused: u64,
     /// The largest distance, in nanoseconds, from an op's timestamp to true
     /// time when its primary prepared it.
     pub timestamp_error: u64,
@@ -731,6 +746,10 @@ pub struct Outcome {
     /// Whether each replica was alive at the end and still asking its peers
     /// for a checkpoint to sync to (or adopting one), not loading one.
     pub asking: Vec<bool>,
+    /// Live replicas at the end that name, or will name once their fetch
+    /// ends, their checkpoint to one asking: those not syncing
+    /// (`Replica::syncing`) and those fetching (`Replica::fetching`).
+    pub naming: usize,
 }
 
 /// With [`Plan::corrupt`]: `block` of the state machines' blocks is
@@ -1081,7 +1100,11 @@ pub fn run_plan(
         ..Recorder::default()
     };
     let mut group_replicas: Vec<Option<Replica<'_, Recorder>>> = (0..n)
-        .map(|i| Some(Replica::new(&mut nodes[i], config(i), recorder(), pool)))
+        .map(|i| {
+            let mut replica = Replica::new(&mut nodes[i], config(i), recorder(), pool);
+            replica.set_ring(!faults.direct);
+            Some(replica)
+        })
         .collect();
     let mut outcome = Outcome {
         fired: vec![[0; 2]; n],
@@ -1601,7 +1624,8 @@ pub fn run_plan(
                         uncertain[i] = damaged || gap;
                         outcome.gap_restarts += u64::from(gap && !damaged);
                         nodes[i].restart();
-                        let replica = Replica::open(&mut nodes[i], config(i), recorder(), pool);
+                        let mut replica = Replica::open(&mut nodes[i], config(i), recorder(), pool);
+                        replica.set_ring(!faults.direct);
                         group_replicas[i] = Some(replica);
                         (watch.executed[i], watch.truncations[i], stamped[i]) = (0, 0, 0);
                         (outcome.fired[i], deadlines[i]) = ([0; 2], [None; 2]);
@@ -1712,6 +1736,9 @@ pub fn run_plan(
             alive && (group_replicas[i].as_ref()).is_some_and(|r| r.syncing() && !r.fetching())
         })
         .collect();
+    outcome.naming = live()
+        .filter(|&i| (group_replicas[i].as_ref()).is_some_and(|r| !r.syncing() || r.fetching()))
+        .count();
     outcome.certain = live()
         .filter(|&i| {
             group_replicas[i]
@@ -1732,9 +1759,22 @@ pub fn run_plan(
                 .filter_map(|s| s.prepare_header(op))
                 .any(|h| r.keeps(op, h.checksum.get()))
         });
+        // A replica nacks the op if its do_view_change would; one whose head
+        // is uncertain sends none.
+        // The prepare committed at the op, else the one a live replica's log
+        // names, by its prepare or its header alone; with neither, a header
+        // of it, which no live log holds, is nacked.
+        let committed = watch.committed.range((op, 0)..=(op, u128::MAX)).next();
+        let checksum = (committed.map(|(&(_, c), _)| c))
+            .or_else(|| {
+                live.iter()
+                    .find_map(|r| r.log_header(op))
+                    .map(|h| h.checksum.get())
+            })
+            .unwrap_or(0);
         let nackers = live
             .iter()
-            .filter(|r| r.status() != Status::RecoveringHead && !r.damaged(op))
+            .filter(|r| r.status() != Status::RecoveringHead && r.nacks(op, checksum))
             .count();
         !kept && nackers < n - n.div_ceil(2) + 1
     });
@@ -1767,8 +1807,10 @@ pub fn run_plan(
         };
         for i in live().filter(|&i| group_replicas[i].is_some()) {
             let replica = group_replicas[i].as_ref().expect("alive");
+            let skip = unservable(&outcome, i);
             if let Some(&(reference, _, issued)) = reads[i].first()
                 && outcome.unread.is_none()
+                && !skip
             {
                 let copies = copies(reference);
                 outcome.unread = Some(format!(
@@ -1785,7 +1827,8 @@ pub fn run_plan(
                 nodes[i].disk.peek(Zone::Grid, offset, &mut bytes);
                 // One that is not excused is the one reported.
                 let reported = outcome.grid_damaged.is_some() && !outcome.damaged_excused;
-                if reported || replica.state_machine().holds(reference, &bytes) {
+                let holds = replica.state_machine().holds(reference, &bytes);
+                if skip || reported || !grid_reports(holds, replica.unfetched(reference)) {
                     continue;
                 }
                 let copies = copies(reference);
@@ -2061,7 +2104,8 @@ fn complete(replicas: &[Option<Replica<'_, Recorder>>], faults: Faults) -> Resul
         .join("; "))
 }
 
-/// An op that a live replica lacks, below the longest live log's head, or
+/// An op that a live replica lacks, up to the highest head a live log
+/// names (`Replica::log_head`), an op named by headers alone included, or
 /// holds damaged, and that no other live replica holds undamaged. A replica
 /// within a WAL of the head repairs every op after its log, in order, so the
 /// first op no peer holds is the one it stops at; one further behind syncs
@@ -2080,7 +2124,7 @@ fn unrepairable(
         .filter(|(i, _)| faults.cut_off & 1 << i == 0)
         .filter_map(|(i, r)| Some((i, r.as_ref()?)))
         .collect();
-    let head = live.iter().map(|(_, r)| r.op()).max()?;
+    let head = live.iter().map(|(_, r)| r.log_head()).max()?;
     // shortcut: checks only op's own WAL copy, not the header chain from it up to replica q's
     // checkpoint that request_headers needs, so a broken chain is reported as a stall rather
     // than excused (stricter, never hiding one); check the chain if such a seed turns up.
@@ -2127,6 +2171,7 @@ fn take(i: usize, replica: &Replica<'_, Recorder>, outcome: &mut Outcome) {
     outcome.unavailable += replica.unavailable();
     outcome.view_max = outcome.view_max.max(replica.view());
     outcome.grid_repaired += replica.grid_repaired();
+    outcome.refused += replica.refused();
     outcome.grid_refused += replica.grid_refused();
     outcome.grid_unrepairable += replica.grid_unrepairable();
     outcome.scrub_found += replica.scrub_found();
@@ -2140,6 +2185,7 @@ fn take(i: usize, replica: &Replica<'_, Recorder>, outcome: &mut Outcome) {
     outcome.heads[i] = head.map_or(0, |h| h.checksum.get());
     if i == 0 {
         outcome.busy = replica.busy();
+        outcome.primary_prepares = replica.sent(Command::Prepare);
     }
 }
 
@@ -2259,6 +2305,15 @@ pub fn held(intact: bool, damaged: bool, unfetched: bool) -> Held {
     }
 }
 
+/// Whether a replica's grid check reports a block: it does not hold it as
+/// written, and it is not one its sync has still to fetch
+/// (`Replica::unfetched`, the tour's own state), whose fetch the
+/// completeness check covers instead, damaged or not. A block the tour went
+/// past is reported however it is missing or wrong.
+pub fn grid_reports(holds: bool, unfetched: bool) -> bool {
+    !holds && !unfetched
+}
+
 /// Whether a block that a read did not finish, or that a replica's grid
 /// does not hold as written, was beyond repair, given how each live replica
 /// holds it: none holds it intact, and none holds bytes no injected fault
@@ -2273,14 +2328,21 @@ pub fn beyond_repair(copies: &[Held]) -> bool {
 
 /// Whether a live replica was still asking for a checkpoint to sync to at
 /// the end with fewer than a replication quorum of the other replicas
-/// alive: it adopts a checkpoint only once that many peers named it
-/// (document 02 section 5; document 02a, C6: one peer alone is never
-/// enough), so its log cannot be completed. One that loads a checkpoint
-/// needs any one peer per block, and is not excused.
+/// alive that name one, or will once their fetch ends ([`Outcome::naming`]):
+/// it adopts a checkpoint only once that many peers named it (document 02
+/// section 5; document 02a, C6: one peer alone is never enough), and a
+/// replica asking itself names none, so its log cannot be completed. One that loads a checkpoint needs any one peer per
+/// block, and is not excused.
 pub fn sync_without_quorum(outcome: &Outcome) -> bool {
     let n = outcome.executed.len();
-    let others = outcome.live.saturating_sub(1);
-    outcome.asking.iter().any(|&s| s) && others < n.div_ceil(2)
+    outcome.asking.iter().any(|&s| s) && outcome.naming < n.div_ceil(2)
+}
+
+/// Whether replica `i`'s grid checks are skipped: it asks for a checkpoint
+/// that no quorum of peers names, so serves no reads and holds no blocks.
+/// A fetching replica reads from its peers, and keeps them.
+pub fn unservable(outcome: &Outcome, i: usize) -> bool {
+    outcome.asking[i] && sync_without_quorum(outcome)
 }
 
 /// The checker's verdict on a run with `faults`: `None` if it holds.
@@ -2360,6 +2422,16 @@ pub fn violation(outcome: &Outcome, faults: Faults) -> Option<String> {
                 "replica {r} executed {executed} of {REQUESTS} requests"
             ));
         }
+    }
+    // Ring replication: the primary sends each prepare to one replica,
+    // unless a backup refused one for lack of room: then repair and the
+    // fallback send it again (T2.2.2's backpressure).
+    let sent = outcome.primary_prepares;
+    if !faults.direct && outcome.refused == 0 && sent != outcome.prepared[primary] {
+        return Some(format!(
+            "the primary sent {sent} prepares for the {} ops it prepared",
+            outcome.prepared[primary]
+        ));
     }
     let heartbeats = outcome.fired[primary][0];
     (heartbeats < DURATION / MILLISECOND / 20)

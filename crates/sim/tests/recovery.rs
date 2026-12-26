@@ -259,10 +259,12 @@ fn an_op_whose_only_intact_copy_crashed_is_repaired_after_the_restart() {
 /// with no exclusion: 2415, whose only intact copy of a committed op sat
 /// past a hole in a restarted replica's WAL; 3451 and 7272, whose replica
 /// in recovering_head had a durable view ahead of the group's; 163, whose
-/// restarted replica repaired damaged slots one per timeout. Seed 4522
-/// passes because its 3-replica run with damaged heads is stuck by design
-/// (`Outcome::stuck`): an uncommitted op with no intact copy, and the third
-/// replica in recovering_head, leave no nack quorum.
+/// restarted replica repaired damaged slots one per timeout; 4522, whose
+/// 3-replica run with damaged heads was stuck by design (`Outcome::stuck`:
+/// an uncommitted op with no intact copy, and the third replica in
+/// recovering_head, left no nack quorum) before T2.2.10's replication
+/// changes; since them, that run is not stuck with direct replication
+/// either.
 #[test]
 fn seeds_that_once_stalled_recover() {
     let pool = MessagePool::new(POOL);
@@ -283,14 +285,37 @@ fn seeds_that_once_stalled_recover() {
             outcome
         })
     };
-    for seed in [163, 2415, 3451, 7272] {
+    for seed in [163, 2415, 3451, 4522, 7272] {
         for (i, outcome) in outcomes(seed).iter().enumerate() {
             assert!(outcome.complete.is_some(), "seed {seed}, run {i}");
             assert_eq!(outcome.stuck, None, "seed {seed}, run {i}");
         }
     }
-    let stuck = outcomes(4522).map(|o| o.stuck.is_some());
-    assert_eq!(stuck, [true, false, false, false]);
+}
+
+/// Recovery seed 942, its 3-replica run with damaged heads, WAL faults,
+/// network faults and crashes, ends stuck by design (`Outcome::stuck`): an
+/// uncommitted op, 594, with no intact live copy that too few do_view_changes
+/// nack to truncate. The recovery checks skip its liveness check, and it
+/// breaks no invariant.
+#[test]
+fn a_view_change_with_too_few_nacks_is_stuck_by_design() {
+    let pool = MessagePool::new(POOL);
+    let (cluster, group) = ids(942);
+    let (replicas, faults, _) = (recovery::runs(942).into_iter())
+        .find(|&(replicas, _, name)| replicas == 3 && name.starts_with("damaged heads"))
+        .expect("a 3-replica run with damaged heads");
+    let outcome = run(
+        942,
+        replicas,
+        cluster,
+        group,
+        faults,
+        &pool,
+        &mut Log::new(0),
+    );
+    assert_eq!(outcome.stuck, Some(594));
+    assert_eq!(violation(&outcome, faults), None);
 }
 
 /// Seed 291 of the replica scenario once stopped at a new primary that,

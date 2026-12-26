@@ -12,7 +12,18 @@
 //!   uncommitted and its clock is synchronised, it turns the oldest queued
 //!   request into the next prepare (op, timestamp, and the parent checksum
 //!   that chains it to the previous one), and hands it to its WAL and to
-//!   every backup at once.
+//!   the next replica of the ring at once.
+//! - Ring replication: the ring of a view starts at its primary and goes
+//!   up by replica index, wrapping around, to the last backup before the
+//!   primary. A backup in status normal hands each prepare of its primary
+//!   that it did not hold, other than an answer to its own repair, to the
+//!   next replica of the ring, taken or not.
+//!   A prepare that fewer backups than a replication quorum less one (the
+//!   primary) acknowledged [`RING_FALLBACK_TICKS`] ticks after it was
+//!   prepared, and not committed, goes from the primary directly to each
+//!   backup that has not acknowledged it. Ring replication changes no quorum: it is transport
+//!   only. Without it ([`Replica::set_ring`]), the primary sends each
+//!   prepare to every backup.
 //! - A backup accepts a prepare, in status normal, only if it is the next op
 //!   and its parent is the checksum of the backup's last prepare, and it
 //!   comes from the primary of its view or is the one the log installed with
@@ -27,7 +38,8 @@
 //!   and executes, in op order, every committed op it holds.
 //! - On its heartbeat the primary sends commit_max, and sends each
 //!   uncommitted prepare again to every backup that has not acknowledged it
-//!   and has nothing queued still on its way.
+//!   and has nothing queued still on its way; in ring replication, only a
+//!   prepare past its fallback.
 //!
 //! Clocks and timestamps (section 6): every replica pings the others, and
 //! [`Clock`] finds from the pongs the interval of wall-clock offsets a
@@ -157,6 +169,20 @@ const REQUESTS_MAX: usize = PIPELINE;
 /// Messages queued per peer, and sends in flight per peer: a pipeline of
 /// prepares and their resends, or as many acknowledgements.
 const OUTBOX: usize = 2 * PIPELINE;
+/// Ticks of the event loop after which the primary of ring replication
+/// sends a prepare that the ring did not bring to a replication quorum of
+/// backups directly to each backup that has not acknowledged it (document
+/// 02 section 3). Counted in ticks, so that the
+/// fallback waits at most this many tick periods after the prepare.
+// shortcut: two ticks suit the simulator's 1 ms tick and its disk without
+// latency; calibrate against the backups' write latency on real hardware.
+pub const RING_FALLBACK_TICKS: u32 = 2;
+
+/// Whether a replica replicates by ring (document 02 section 3) unless
+/// [`Replica::set_ring`] says otherwise. T2.2.10 makes direct replication
+/// the default if, on real hardware, the ring's median commit latency at
+/// replication factor 3 is more than 10% above direct replication's.
+pub const RING: bool = true;
 /// Accepted connections kept per replica of the group: a peer's old
 /// connection may linger until its error completes.
 const INBOUND_PER_REPLICA: usize = 2;
@@ -359,6 +385,10 @@ struct Entry {
     acks: u64,
     /// At the primary: the connection the request came on.
     client: Option<Connection>,
+    /// At the primary of ring replication: ticks left before it falls back
+    /// to sending the prepare directly; zero once it has, and for a prepare
+    /// sent to every backup at once.
+    fallback: u32,
 }
 
 /// A do_view_change the new primary holds (document 02 section 4, step 2).
@@ -482,6 +512,11 @@ pub struct Replica<'a, S> {
     /// The prepares from the oldest not yet both executed and appended to
     /// op `op`, in op order.
     pipeline: VecDeque<Entry>,
+    /// Ring replication (document 02 section 3): the primary sends each
+    /// prepare to the next replica only, and each backup hands on to the
+    /// next one a prepare of its primary that it did not hold; otherwise the
+    /// primary sends it to every backup.
+    ring: bool,
     /// At the primary: requests waiting for room in the pipeline, each with
     /// the connection it came on.
     requests: VecDeque<(Message, Option<Connection>)>,
@@ -504,6 +539,7 @@ pub struct Replica<'a, S> {
     dropped: [u64; Dropped::ALL.len()],
     busy: u64,
     gaps: u64,
+    refused: u64,
     replies: u64,
     /// The checksum of op 0, the root of the hash chain.
     root: u128,
@@ -552,10 +588,13 @@ pub struct Replica<'a, S> {
     /// damaged, and how many there are. Such a slot never nacks.
     faulty: Vec<bool>,
     faulty_count: u32,
-    /// Per peer: the op being read from the WAL to answer its
-    /// request_prepare; in this replica's own entry, a faulty slot read
-    /// again, which a transient read fault may have marked.
-    serving: Vec<Option<u64>>,
+    /// Per peer: the ops it asked for that are read from the WAL, up to
+    /// [`PIPELINE`] for a backup catching up, in the order asked, each
+    /// with its prepare once read: a backup takes only the op after its
+    /// log's end, so the answers go out in that order. In this replica's
+    /// own entry, at most one, a faulty slot read again, which a transient
+    /// read fault may have marked.
+    serving: Vec<VecDeque<(u64, Option<Message>)>>,
     /// At a new primary: the replicas that sent nack_prepare for op
     /// `nack.0` with checksum `nack.1`, a bit each.
     nack: (u64, u128, u64),
@@ -692,6 +731,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             clock: Clock::new(replica, u8::try_from(count).expect("at most 64")),
             ping: Timeout::new(PING_INTERVAL, 0, group, replica, 3),
             pipeline: VecDeque::with_capacity(PIPELINE),
+            ring: RING,
             requests: VecDeque::with_capacity(REQUESTS_MAX),
             wal: Wal::new(tag(T_WAL, 0), buffer, 0, root),
             state_machine,
@@ -716,6 +756,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             dropped: [0; Dropped::ALL.len()],
             busy: 0,
             gaps: 0,
+            refused: 0,
             replies: 0,
             root,
             superblock,
@@ -743,7 +784,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             repair_attempt: 0,
             faulty: vec![false; SLOTS as usize],
             faulty_count: 0,
-            serving: vec![None; count],
+            serving: (0..count)
+                .map(|_| VecDeque::with_capacity(PIPELINE))
+                .collect(),
             nack: (0, 0, 0),
             asked: 0,
             repaired: 0,
@@ -1019,6 +1062,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         self.pipeline.len()
     }
 
+    /// Replicates by the ring, the default, or with `false` directly from
+    /// the primary to every backup. Every replica of a group replicates the
+    /// same way.
+    pub fn set_ring(&mut self, ring: bool) {
+        self.ring = ring;
+    }
+
     /// Requests waiting at the primary for room in the pipeline.
     pub fn queued(&self) -> usize {
         self.requests.len()
@@ -1033,6 +1083,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// before them, or another parent. Repair (T2.2.4) starts from them.
     pub fn gaps(&self) -> u64 {
         self.gaps
+    }
+
+    /// Prepares a backup in status normal did not take for lack of room:
+    /// its pipeline full, or its WAL holding ops its checkpoint still
+    /// needs. The primary sends them again, or repair brings them.
+    pub fn refused(&self) -> u64 {
+        self.refused
     }
 
     /// Replies made by the primary, sent or not.
@@ -1144,6 +1201,35 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         self.is_faulty(op)
     }
 
+    /// Whether this replica's do_view_change, sent now, would nack prepare
+    /// `checksum` at op `op` ([`Dvc::nacks`]): a checker counts the
+    /// replicas that would towards a nack quorum.
+    pub fn nacks(&self, op: u64, checksum: u128) -> bool {
+        let dvc = Dvc {
+            present: true,
+            log_view: self.log_view,
+            op: self.log_op(),
+            commit: self.commit_max,
+            durable: self.durable,
+            faulty: self.faulty_bits(),
+            headers: (self.window(self.log_op()))
+                .map_while(|k| self.log_header(k))
+                .collect(),
+        };
+        dvc.nacks(op, checksum)
+    }
+
+    /// The do_view_change's bits of the ops of its headers that it never
+    /// nacks: the slots a read or recovery found damaged, and the ops it
+    /// may have written before a restart and not durably since, so may
+    /// have acknowledged.
+    fn faulty_bits(&self) -> u64 {
+        let first = *self.window(self.log_op()).start();
+        self.window(self.log_op())
+            .filter(|&op| self.is_faulty(op) || self.durable < op && op <= self.written)
+            .fold(0, |bits, op| bits | 1 << (op - first))
+    }
+
     /// Whether the WAL keeps op `op`, past the log, with checksum
     /// `checksum`: a copy from before a restart with an uncertain head,
     /// which the replica serves to its peers.
@@ -1243,7 +1329,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     }
 
     /// The header of op `op` of the log, prepare held or not.
-    fn log_header(&self, op: u64) -> Option<Header> {
+    pub fn log_header(&self, op: u64) -> Option<Header> {
         if op <= self.op {
             return self.prepare_header(op);
         }
@@ -1417,15 +1503,26 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                 }
             }
             C::Prepare => {
-                self.heard(io, header);
+                // An answer to this replica's repair is the primary's
+                // prepare from whichever replica held it, and so may be a
+                // copy of an op it holds: no sign that the primary lives,
+                // so it ends no suspicion. `asked` is the latest op asked
+                // for, which a damaged slot's repair may set below the log.
+                if header.op.get() > self.asked.max(self.op) {
+                    self.heard(io, header);
+                }
                 self.on_prepare(io, header, body);
             }
             C::Commit => {
                 self.heard(io, header);
                 if self.is_from_primary(header) {
+                    // In ring replication the heartbeat outruns the ring:
+                    // the commit known since the last one must lag too.
+                    let known = self.commit_max;
                     self.commit_max = self.commit_max.max(header.commit.get());
                     // Committed ops past the log's headers: ask for them.
-                    self.stale |= self.commit_max > self.log_op();
+                    let seen = if self.ring { known } else { self.commit_max };
+                    self.stale |= seen > self.log_op();
                     self.lags(self.commit_max);
                     self.execute(io);
                 } else {
@@ -1574,7 +1671,13 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             bytes[size..size.next_multiple_of(SECTOR)].fill(0);
             assert!(self.commit_max + (PIPELINE as u64) > self.op);
             self.push(&header, message.clone(), client);
-            self.broadcast(io, &message);
+            match self.ring_next() {
+                Some(next) if self.ring => {
+                    self.pipeline.back_mut().expect("pushed").fallback = RING_FALLBACK_TICKS;
+                    self.send(io, next, &message);
+                }
+                _ => self.broadcast(io, &message),
+            }
         }
         self.append(io);
     }
@@ -1608,6 +1711,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             message,
             acks: 0,
             client,
+            fallback: 0,
         });
         // Headers of ops held are read from the prepares.
         while self.log_headers.front().is_some_and(|h| h.op.get() <= op) {
@@ -1680,6 +1784,8 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             .log_header(op)
             .filter(|_| op > self.op)
             .map(|h| h.checksum.get() == checksum);
+        // A repair answer is not forwarded: it is no prepare of the ring's.
+        let forward = current && op > self.op && op > self.asked && named != Some(false);
         if op <= self.op {
             // A resend or a duplicate: acknowledge again what is durable.
             // This log is a prefix of the primary's, so whoever sent it, a
@@ -1706,6 +1812,42 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         } else {
             self.take(io, header, body);
         }
+        if forward {
+            self.forward(io, header, body);
+        }
+    }
+
+    /// The next replica of the ring of this view, which starts at its
+    /// primary and goes up by index; none after the last backup.
+    fn ring_next(&self) -> Option<u8> {
+        let next = (self.config.replica + 1) % self.replica_count();
+        (next != self.primary()).then_some(next)
+    }
+
+    /// In ring replication: hands a prepare of the primary that this backup
+    /// did not hold to the next replica of the ring, whether it took it or
+    /// not, so that the replicas after it still receive it.
+    fn forward<I: Io>(&mut self, io: &mut I, header: &Header, body: &[u8]) {
+        let Some(next) = self.ring_next().filter(|_| self.ring) else {
+            return;
+        };
+        // The pipeline holds the prepare once taken.
+        let taken = (self.index(header.op.get())).map(|i| self.pipeline[i].message.clone());
+        if let Some(message) = taken.or_else(|| self.copy(header, body)) {
+            self.send(io, next, &message);
+        }
+    }
+
+    /// The prepare `header` and `body` in a buffer of the pool, with zeros
+    /// to the end of its sector, if one is free.
+    fn copy(&self, header: &Header, body: &[u8]) -> Option<Message> {
+        let mut message = self.pool.acquire()?;
+        let size = header.size.get() as usize;
+        let bytes = message.bytes_mut().expect("only handle");
+        bytes[..HEADER].copy_from_slice(header.as_bytes());
+        bytes[HEADER..size].copy_from_slice(body);
+        bytes[size..size.next_multiple_of(SECTOR)].fill(0);
+        Some(message)
     }
 
     /// Adds the prepare `header` and `body` to the log, if the pipeline and
@@ -1714,17 +1856,16 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// again.
     fn take<I: Io>(&mut self, io: &mut I, header: &Header, body: &[u8]) {
         let asking = matches!(self.sync, Some(Sync::Asking | Sync::Adopting(_)));
-        if self.pipeline.len() == PIPELINE || !self.room(header.op.get()) || asking {
+        let full = self.pipeline.len() == PIPELINE || !self.room(header.op.get());
+        if full || asking {
+            if full && self.status == Status::Normal && !self.is_primary() {
+                self.refused += 1;
+            }
             return;
         }
-        let Some(mut message) = self.pool.acquire() else {
+        let Some(message) = self.copy(header, body) else {
             return;
         };
-        let size = header.size.get() as usize;
-        let bytes = message.bytes_mut().expect("only handle");
-        bytes[..HEADER].copy_from_slice(header.as_bytes());
-        bytes[HEADER..size].copy_from_slice(body);
-        bytes[size..size.next_multiple_of(SECTOR)].fill(0);
         let op = header.op.get();
         self.push(header, message, None);
         self.append(io);
@@ -1732,6 +1873,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if op == self.asked {
             self.repaired += 1;
             self.progress();
+        } else if op < self.asked && self.repair_sent {
+            // An answer to a catch-up with more in flight: the peer
+            // answers, so it keeps its time.
+            self.repaired += 1;
+            self.repair.start(io.monotonic());
         }
         self.execute(io);
     }
@@ -1743,14 +1889,9 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         if matches!(self.sync, Some(Sync::Adopting(_))) {
             return;
         }
-        let Some(mut message) = self.pool.acquire() else {
+        let Some(message) = self.copy(header, body) else {
             return;
         };
-        let size = header.size.get() as usize;
-        let bytes = message.bytes_mut().expect("only handle");
-        bytes[..HEADER].copy_from_slice(header.as_bytes());
-        bytes[HEADER..size].copy_from_slice(body);
-        bytes[size..size.next_multiple_of(SECTOR)].fill(0);
         // A rewrite or an append in flight refuses it; repair asks again.
         if self.wal.rewrite(io, message).is_ok() {
             self.progress();
@@ -1941,12 +2082,12 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// faulty, and repair writes it again from a peer's copy.
     fn load<I: Io>(&mut self, io: &mut I, op: u64) {
         let me = usize::from(self.config.replica);
-        if self.serving[me].is_none() && op <= self.op {
+        if self.serving[me].is_empty() && op <= self.op {
             self.loaded = None;
             if let Some(buffer) = self.pool.acquire()
                 && self.wal.read(io, op, buffer).is_ok()
             {
-                self.serving[me] = Some(op);
+                self.serving[me].push_back((op, None));
             }
         }
     }
@@ -1982,6 +2123,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             message,
             acks: 0,
             client: None,
+            fallback: 0,
         });
     }
 
@@ -2075,8 +2217,12 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             self.broadcast(io, &message);
         }
         // Prepares lost on the way, or refused for lack of room, go again,
-        // to each backup that has nothing queued still on its way.
+        // to each backup that has nothing queued still on its way; in ring
+        // replication, once the ring had its time.
         for i in 0..self.pipeline.len() {
+            if self.pipeline[i].fallback > 0 {
+                continue;
+            }
             let (message, acks) = (self.pipeline[i].message.clone(), self.pipeline[i].acks);
             for r in 0..self.replica_count() {
                 let idle = self.links[usize::from(r)].queue.is_empty();
@@ -2087,6 +2233,39 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         }
         // Periodic, so no backoff.
         self.heartbeat.start(now);
+    }
+
+    /// At the primary of ring replication, on each tick: a prepare that the
+    /// ring did not bring to a replication quorum less the primary within
+    /// [`RING_FALLBACK_TICKS`] goes directly to each backup that has not
+    /// acknowledged it. One the backups brought there waits on the primary's
+    /// own write, or an earlier op, and goes again only on the heartbeat. A
+    /// primary whose clock is outside the interval stays silent, as on its
+    /// heartbeat.
+    fn fall_back<I: Io>(&mut self, io: &mut I) {
+        if !self.is_primary()
+            || self.clock.realtime_synchronized(&*io, self.quorum()) == Err(Unsynchronized::Outside)
+        {
+            return;
+        }
+        let (me, quorum) = (1 << self.config.replica, self.quorum());
+        for i in 0..self.pipeline.len() {
+            let entry = &mut self.pipeline[i];
+            if entry.fallback == 0 {
+                continue;
+            }
+            entry.fallback -= 1;
+            let backups = (entry.acks & !me).count_ones();
+            if entry.fallback > 0 || entry.op <= self.commit_max || backups + 1 >= quorum {
+                continue;
+            }
+            let (message, acks) = (entry.message.clone(), entry.acks);
+            for r in 0..self.replica_count() {
+                if acks & 1 << r == 0 && r != self.config.replica {
+                    self.send(io, r, &message);
+                }
+            }
+        }
     }
 
     /// A backup heard nothing from its primary, or a view change did not
@@ -2377,14 +2556,7 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         let mut header = self.header(Command::DoViewChange);
         header.op = self.log_op().into();
         header.commit = self.commit_max.into();
-        // The slots a read or recovery found damaged, and the ops it may
-        // have written before a restart and not since: neither is nacked.
-        let first = *self.window(self.log_op()).start();
-        let faulty = self
-            .window(self.log_op())
-            .filter(|&op| self.is_faulty(op) || self.durable < op && op <= self.written)
-            .fold(0, |bits, op| bits | 1 << (op - first));
-        let prefix = [u64::from(self.log_view), self.durable, faulty];
+        let prefix = [u64::from(self.log_view), self.durable, self.faulty_bits()];
         let ops = self.window(self.log_op());
         let Some(message) = self.headers_message(&mut header, &prefix, ops) else {
             return; // Sent again on the next heartbeat.
@@ -3051,20 +3223,24 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         }
         let held = old || op <= self.op && self.checksum_at(op) == Some(checksum);
         if self.kept(op, checksum) || held {
-            if let Some(i) = self.index(op) {
-                let message = self.pipeline[i].message.clone();
-                return self.send(io, to, &message);
-            }
-            // One read per peer, and none while a sync waits for the WAL
-            // to be idle; it asks again.
+            // Up to a pipeline of reads per peer, as many as a backup
+            // catching up asks for, and none while a sync waits for the
+            // WAL to be idle; it asks again.
             let syncing = matches!(self.sync, Some(Sync::Asking | Sync::Adopting(_)));
-            if self.serving[usize::from(to)].is_some() || syncing {
+            let serving = &self.serving[usize::from(to)];
+            if serving.len() == PIPELINE || serving.iter().any(|&(o, _)| o == op) {
                 return;
             }
-            if let Some(buffer) = self.pool.acquire()
+            if let Some(i) = self.index(op) {
+                let message = self.pipeline[i].message.clone();
+                self.serving[usize::from(to)].push_back((op, Some(message)));
+                return self.answer(io, to);
+            }
+            if !syncing
+                && let Some(buffer) = self.pool.acquire()
                 && self.wal.read(io, op, buffer).is_ok()
             {
-                self.serving[usize::from(to)] = Some(op);
+                self.serving[usize::from(to)].push_back((op, None));
             }
             return;
         }
@@ -3136,11 +3312,16 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         match result {
             Ok(message) => {
                 for to in 0..self.replica_count() {
-                    if self.serving[usize::from(to)] == Some(op) {
-                        self.serving[usize::from(to)] = None;
-                        if to != self.config.replica {
-                            self.send(io, to, &message);
-                        } else if op > self.op {
+                    let serving = &self.serving[usize::from(to)];
+                    let Some(i) = serving.iter().position(|(o, m)| *o == op && m.is_none()) else {
+                        continue;
+                    };
+                    if to != self.config.replica {
+                        self.serving[usize::from(to)][i].1 = Some(message.clone());
+                        self.answer(io, to);
+                    } else {
+                        self.serving[usize::from(to)].remove(i);
+                        if op > self.op {
                             // A kept copy: taken as a peer's answer is.
                             let size = Header::decode(message.bytes()).expect("read whole").size;
                             self.receive(io, &message.bytes()[..size.get() as usize]);
@@ -3161,8 +3342,11 @@ impl<'a, S: StateMachine> Replica<'a, S> {
             }
             Err(_) => {
                 for serving in &mut self.serving {
-                    if *serving == Some(op) {
-                        *serving = None;
+                    serving.retain(|(o, m)| *o != op || m.is_some());
+                }
+                for to in 0..self.replica_count() {
+                    if to != self.config.replica {
+                        self.answer(io, to);
                     }
                 }
                 if (self.wal_first()..=self.op).contains(&op) && op <= self.appended {
@@ -3177,11 +3361,20 @@ impl<'a, S: StateMachine> Replica<'a, S> {
     /// failed read marks a slot faulty that holds its prepare whole.
     fn read_again<I: Io>(&mut self, io: &mut I, op: u64) {
         let me = usize::from(self.config.replica);
-        if self.serving[me].is_none()
+        if self.serving[me].is_empty()
             && let Some(buffer) = self.pool.acquire()
             && self.wal.read(io, op, buffer).is_ok()
         {
-            self.serving[me] = Some(op);
+            self.serving[me].push_back((op, None));
+        }
+    }
+
+    /// Sends peer `to` the prepares it asked for that are read, in the
+    /// order it asked, up to the first still being read.
+    fn answer<I: Io>(&mut self, io: &mut I, to: u8) {
+        while let Some((_, Some(_))) = self.serving[usize::from(to)].front() {
+            let (_, message) = self.serving[usize::from(to)].pop_front().expect("front");
+            self.send(io, to, &message.expect("read"));
         }
     }
 
@@ -3252,13 +3445,8 @@ impl<'a, S: StateMachine> Replica<'a, S> {
                     last: front.op.get() - 1,
                 });
             }
-            let room = self.pipeline.len() < PIPELINE && self.room(self.op + 1);
-            if self.log_op() > self.op && room {
-                let checksum = self.log_checksum(self.op + 1)?;
-                return Some(Need::Prepare {
-                    op: self.op + 1,
-                    checksum,
-                });
+            if let Some(need) = self.catch_up(self.op) {
+                return Some(need);
             }
         }
         if self.faulty_count == 0 {
@@ -3271,15 +3459,44 @@ impl<'a, S: StateMachine> Replica<'a, S> {
         })
     }
 
-    /// The repair task (`Class::Repair`): sends the request repair needs
-    /// next, unless one is in flight. One at a time bounds the rate of
-    /// repair, and with it what it costs the commit path. Returns whether
-    /// it sent one.
-    fn repair<I: Io>(&mut self, io: &mut I) -> bool {
-        if self.repair_sent {
-            return false;
+    /// The prepare after op `after` that a backup in status normal asks
+    /// for, if its headers go past its log's end and its pipeline has room
+    /// for it and for every prepare asked for before it.
+    fn catch_up(&self, after: u64) -> Option<Need> {
+        let op = after + 1;
+        let free = (PIPELINE - self.pipeline.len()) as u64;
+        if op > self.log_op() || op > self.op + free || !self.room(op) {
+            return None;
         }
-        let Some(need) = self.need() else {
+        let checksum = self.log_checksum(op)?;
+        Some(Need::Prepare { op, checksum })
+    }
+
+    /// The repair task (`Class::Repair`): sends the request repair needs
+    /// next. One request is in flight at a time, which bounds what repair
+    /// costs the commit path, except while a backup in status normal
+    /// catches up with its primary's log: one prepare at a time is slower
+    /// than a primary prepares under load, so it keeps a request in flight
+    /// for each free slot of its pipeline, up to [`PIPELINE`]. Returns
+    /// whether it sent one.
+    fn repair<I: Io>(&mut self, io: &mut I) -> bool {
+        let need = if !self.repair_sent {
+            self.need()
+        } else if self.status == Status::Normal
+            && !self.is_primary()
+            && self.asked > self.op
+            && self
+                .need()
+                .is_some_and(|n| Some(n) == self.catch_up(self.op))
+        {
+            match self.catch_up(self.asked) {
+                Some(need) => Some(need),
+                None => return false,
+            }
+        } else {
+            return false;
+        };
+        let Some(need) = need else {
             self.repair.stop();
             return false;
         };
@@ -3661,6 +3878,7 @@ impl<I: Io, S: StateMachine> Tasks<I> for Replica<'_, S> {
         self.adopt_checkpoint(io);
         self.execute(io);
         self.advance(io);
+        self.fall_back(io);
         let now = io.monotonic();
         if self.heartbeat.fire(now) {
             if self.is_primary() {
@@ -3815,6 +4033,25 @@ mod tests {
         assert_eq!(r.replies(), 1);
     }
 
+    /// The ring of each view starts at its primary and reaches every backup
+    /// once, so a change of view recomputes it.
+    #[test]
+    fn the_ring_of_each_view_starts_at_its_primary_and_reaches_every_backup() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(8));
+        let mut io = Memory::new(&hub, Peer(0), zones(), 64, 0);
+        let mut r = replica(&mut io, &pool);
+        for (view, primary) in (0..6).zip([0, 1, 2, 0, 1, 2]) {
+            r.view = view;
+            let mut ring = vec![r.primary()];
+            r.config.replica = r.primary();
+            while let Some(next) = r.ring_next() {
+                ring.push(next);
+                r.config.replica = next;
+            }
+            assert_eq!(ring, [primary, (primary + 1) % 3, (primary + 2) % 3]);
+        }
+    }
+
     #[test]
     fn a_prepare_that_does_not_extend_the_chain_is_never_written() {
         let (hub, pool) = (Hub::new(), MessagePool::new(8));
@@ -3928,6 +4165,39 @@ mod tests {
         client
             .send(2, connection, bytes.len() as u32, message)
             .unwrap();
+    }
+
+    /// Runs `r` and `peer`, a node standing in for a replica, until neither
+    /// has more to do: `peer` takes the connections made to it and records
+    /// the headers of the messages it receives, in order. Its receives are
+    /// tagged with their connection.
+    fn listen(
+        io: &mut Memory,
+        r: &mut Replica<'_, Noop>,
+        peer: &mut Memory,
+        pool: &MessagePool,
+        got: &mut Vec<Header>,
+    ) {
+        for _ in 0..20 {
+            drain(io, r);
+            while let Some(completion) = peer.poll() {
+                match completion {
+                    Completion::Accepted { result: Ok(c), .. } => {
+                        peer.recv(c.0, c, pool.acquire().unwrap()).unwrap();
+                        peer.accept(0).unwrap();
+                    }
+                    Completion::Received {
+                        tag,
+                        buffer,
+                        result: Ok(len),
+                    } => {
+                        got.push(*Header::decode(&buffer.bytes()[..len as usize]).unwrap());
+                        peer.recv(tag, Connection(tag), buffer).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// The view hint (T2.2.14): a backup answers a client's request with a
@@ -4663,6 +4933,273 @@ mod tests {
             (r.op(), r.durable(), r.commit_min(), r.need()),
             (3, 3, 1, None)
         );
+    }
+
+    /// A backup far behind its primary's log keeps a request_prepare in
+    /// flight for each free slot of its pipeline, asks for the next op as
+    /// each answer is taken, and asks for no op twice; a replica serving a
+    /// peer that catches up answers each of its requests.
+    #[test]
+    fn a_backup_catching_up_keeps_a_pipeline_of_repairs_in_flight() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(64));
+        let mut peer = Memory::new(&hub, Peer(2), zones(), 64, 2);
+        peer.accept(0).unwrap();
+        let mut io = Memory::new(&hub, Peer(1), zones(), 64, 1);
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 1,
+            peers: (0..3).map(Peer).collect(),
+        };
+        let mut r = Replica::new(&mut io, config, Noop, &pool);
+        drain(&mut io, &mut r);
+        let n = PIPELINE as u64 + 4;
+        let mut parent = checksum(&CLUSTER.to_le_bytes());
+        let log: Vec<Vec<u8>> = (1..=n)
+            .map(|op| {
+                let p = prepare(op, parent, &[op as u8]);
+                parent = Header::decode(&p).unwrap().checksum.get();
+                p
+            })
+            .collect();
+        let headers: Vec<u8> = log.iter().flat_map(|p| p[..HEADER].to_vec()).collect();
+        r.receive(&mut io, &log[0]);
+        drain(&mut io, &mut r);
+        r.receive(&mut io, &sent(0, Command::StartView, 0, n, n, &headers));
+        drain(&mut io, &mut r);
+        let asks = |r: &mut Replica<'_, Noop>, io: &mut Memory| {
+            while r.run(io, Class::Repair) {}
+            r.sent(Command::RequestPrepare)
+        };
+        assert_eq!((r.op(), r.pipeline()), (1, 0));
+        assert_eq!(
+            asks(&mut r, &mut io),
+            PIPELINE as u64,
+            "a pipeline in flight"
+        );
+        r.receive(&mut io, &log[1]);
+        drain(&mut io, &mut r);
+        assert_eq!(
+            asks(&mut r, &mut io),
+            PIPELINE as u64 + 1,
+            "one more per answer"
+        );
+        for p in &log[2..] {
+            r.receive(&mut io, p);
+            drain(&mut io, &mut r);
+            asks(&mut r, &mut io);
+        }
+        assert_eq!(r.op(), n);
+        assert_eq!(asks(&mut r, &mut io), n - 1, "no op asked for twice");
+        // Serving a peer that catches up in turn: a read per op asked for.
+        let answers = r.sent(Command::Prepare);
+        for (op, p) in (1..=4).zip(&log) {
+            let c = Header::decode(p).unwrap().checksum.get();
+            r.receive(
+                &mut io,
+                &sent(2, Command::RequestPrepare, 0, op, 0, &c.to_le_bytes()),
+            );
+        }
+        drain(&mut io, &mut r);
+        assert_eq!(
+            r.sent(Command::Prepare),
+            answers + 4,
+            "all four are answered"
+        );
+        // The reads complete in any order; the answers go out in the order
+        // asked, as the peer takes only the op after its log's end.
+        let mut got = Vec::new();
+        listen(&mut io, &mut r, &mut peer, &pool, &mut got);
+        let ops: Vec<u64> = (got.iter())
+            .filter(|h| h.command() == Some(Command::Prepare))
+            .map(|h| h.op.get())
+            .collect();
+        assert!(ops.len() >= 4, "{ops:?}");
+        assert_eq!(ops[ops.len() - 4..], [1, 2, 3, 4]);
+    }
+
+    /// Backup 1 of 3 hands a prepare of its primary that it cannot take,
+    /// its pipeline full or the op after a gap, to replica 2, the next of
+    /// the ring; replica 2, the last, hands it to no one.
+    #[test]
+    fn a_backup_forwards_a_prepare_it_cannot_take() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(64));
+        let backup = |io: &mut Memory, replica: u8| {
+            let config = Config {
+                cluster: CLUSTER,
+                group: GROUP,
+                replica,
+                peers: (0..3).map(Peer).collect(),
+            };
+            Replica::new(io, config, Noop, &pool)
+        };
+        let mut parent = checksum(&CLUSTER.to_le_bytes());
+        let log: Vec<Vec<u8>> = (1..=PIPELINE as u64 + 1)
+            .map(|op| {
+                let p = prepare(op, parent, &[op as u8]);
+                parent = Header::decode(&p).unwrap().checksum.get();
+                p
+            })
+            .collect();
+        let mut peer = Memory::new(&hub, Peer(2), zones(), 64, 2);
+        peer.accept(0).unwrap();
+        let mut io = Memory::new(&hub, Peer(1), zones(), 64, 1);
+        let mut r = backup(&mut io, 1);
+        drain(&mut io, &mut r);
+        for p in &log[..PIPELINE] {
+            r.receive(&mut io, p);
+            drain(&mut io, &mut r);
+        }
+        assert_eq!(r.pipeline(), PIPELINE, "nothing commits");
+        let before = r.sent(Command::Prepare);
+        r.receive(&mut io, &log[PIPELINE]);
+        assert_eq!((r.op(), r.refused()), (PIPELINE as u64, 1), "full");
+        assert_eq!(r.sent(Command::Prepare), before + 1, "forwarded");
+        let mut got = Vec::new();
+        listen(&mut io, &mut r, &mut peer, &pool, &mut got);
+        let last = got.iter().rfind(|h| h.command() == Some(Command::Prepare));
+        assert_eq!(
+            last.map(|h| h.op.get()),
+            Some(PIPELINE as u64 + 1),
+            "to replica 2"
+        );
+        // A backup with a gap before the op.
+        let (hub, pool2) = (Hub::new(), MessagePool::new(16));
+        let mut io = Memory::new(&hub, Peer(1), zones(), 64, 1);
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 1,
+            peers: (0..3).map(Peer).collect(),
+        };
+        let mut r = Replica::new(&mut io, config, Noop, &pool2);
+        drain(&mut io, &mut r);
+        r.receive(&mut io, &log[1]);
+        assert_eq!(
+            (r.op(), r.sent(Command::Prepare)),
+            (0, 1),
+            "a gap: forwarded"
+        );
+        // Replica 2 hands on neither, taken or not.
+        let mut io = Memory::new(&Hub::new(), Peer(2), zones(), 64, 2);
+        let mut last = backup(&mut io, 2);
+        drain(&mut io, &mut last);
+        last.receive(&mut io, &log[0]);
+        last.receive(&mut io, &log[PIPELINE]);
+        drain(&mut io, &mut last);
+        assert_eq!((last.op(), last.sent(Command::Prepare)), (1, 0));
+    }
+
+    /// The primary of ring replication falls back to sending a prepare
+    /// directly only while fewer backups than a replication quorum less one
+    /// acknowledged it: one that waits on the primary's own write is not
+    /// sent again.
+    #[test]
+    fn the_fallback_waits_only_on_the_ring() {
+        for acked in [false, true] {
+            let (hub, pool) = (Hub::new(), MessagePool::new(24));
+            let mut io = Memory::new(&hub, Peer(0), zones(), 64, 0);
+            let mut r = replica(&mut io, &pool);
+            r.receive(&mut io, &message(Command::Pong, CLUSTER, GROUP));
+            let (header, body) = request(b"x");
+            assert_eq!(r.request(&mut io, &header, &body), Ok(()));
+            // The primary's own write of op 1 is still in flight.
+            assert_eq!((r.op(), r.durable(), r.sent(Command::Prepare)), (1, 0, 1));
+            if acked {
+                let mut ok = Header::new_zeroed();
+                ok.cluster = CLUSTER.into();
+                ok.group = GROUP.into();
+                ok.replica = 1;
+                ok.command = Command::PrepareOk as u8;
+                ok.version = VERSION;
+                ok.op = 1.into();
+                ok.seal(&[]);
+                r.receive(&mut io, ok.as_bytes());
+            }
+            assert_eq!(r.commit_max(), 0);
+            for _ in 0..RING_FALLBACK_TICKS {
+                r.fall_back(&mut io);
+            }
+            let again = if acked { 0 } else { 2 };
+            assert_eq!(r.sent(Command::Prepare), 1 + again, "acked {acked}");
+        }
+    }
+
+    /// A prepare that answers the backup's repair ends neither its
+    /// suspicion nor its vote, and the ring does not carry it on: another
+    /// replica may serve it long after the primary failed. A commit or a
+    /// newer prepare of the primary ends them, and the newer prepare goes on
+    /// to the next replica of the ring.
+    #[test]
+    fn a_repair_answer_does_not_end_the_suspicion_of_the_primary() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(16));
+        let mut io = Memory::new(&hub, Peer(1), zones(), 64, 1);
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 1,
+            peers: (0..3).map(Peer).collect(),
+        };
+        let mut r = Replica::new(&mut io, config, Noop, &pool);
+        drain(&mut io, &mut r);
+        let p1 = prepare(1, checksum(&CLUSTER.to_le_bytes()), b"a");
+        let c1 = Header::decode(&p1).unwrap().checksum.get();
+        let p2 = prepare(2, c1, b"b");
+        let c2 = Header::decode(&p2).unwrap().checksum.get();
+        let p3 = prepare(3, c2, b"c");
+        r.receive(&mut io, &p1);
+        drain(&mut io, &mut r);
+        r.asked = 2; // The request_prepare for op 2 is out.
+        let suspects = |r: &mut Replica<'_, Noop>| {
+            r.suspicion.stop();
+            r.voting = true;
+        };
+        suspects(&mut r);
+        let forwarded = r.sent(Command::Prepare);
+        r.receive(&mut io, &p2);
+        assert_eq!(r.op(), 2, "the answer repairs");
+        assert_eq!((r.suspicion.deadline(), r.voting), (None, true));
+        assert_eq!(r.sent(Command::Prepare), forwarded);
+        for message in [sent(0, Command::Commit, 0, 0, 1, &[]), p3] {
+            suspects(&mut r);
+            r.receive(&mut io, &message);
+            assert!(r.suspicion.deadline().is_some() && !r.voting);
+        }
+        assert_eq!(r.sent(Command::Prepare), forwarded + 1, "p3 goes on");
+    }
+
+    /// A late copy of an op the backup holds ends no suspicion either, when
+    /// its latest repair asked for an op below it: a damaged slot's.
+    #[test]
+    fn a_late_answer_for_an_op_held_does_not_end_the_suspicion() {
+        let (hub, pool) = (Hub::new(), MessagePool::new(16));
+        let mut io = Memory::new(&hub, Peer(1), zones(), 64, 1);
+        let config = Config {
+            cluster: CLUSTER,
+            group: GROUP,
+            replica: 1,
+            peers: (0..3).map(Peer).collect(),
+        };
+        let mut r = Replica::new(&mut io, config, Noop, &pool);
+        drain(&mut io, &mut r);
+        let mut parent = checksum(&CLUSTER.to_le_bytes());
+        let log: Vec<Vec<u8>> = (1..=3)
+            .map(|op| {
+                let p = prepare(op, parent, &[op as u8]);
+                parent = Header::decode(&p).unwrap().checksum.get();
+                p
+            })
+            .collect();
+        for p in &log {
+            r.receive(&mut io, p);
+        }
+        drain(&mut io, &mut r);
+        assert_eq!(r.op(), 3);
+        r.asked = 1; // The latest request_prepare: op 1's damaged slot.
+        r.suspicion.stop();
+        r.voting = true;
+        r.receive(&mut io, &log[1]);
+        assert_eq!((r.suspicion.deadline(), r.voting), (None, true));
     }
 
     /// A new primary that cuts its log keeps none of its headers past it

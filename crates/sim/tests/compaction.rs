@@ -358,9 +358,11 @@ fn the_slices_of_compaction() {
 
 /// Point reads of the worst-case workload's tree, its keys of 528 bytes
 /// and values of 65,536: after `GRANITE_OPS` ops (20,000 by default), 20
-/// batches of 1,000 random keys, through a block cache of 256 blocks.
-/// Prints the time of every step and read of a lookup, each a slice of the
-/// shard thread, and of each batch with the I/O on the simulated disk.
+/// batches of 1,000 random keys and 5 of keys written in the last 64 ops,
+/// most of them in the memtables, through a block cache of 256 blocks.
+/// Prints the time of every start, step and read of a lookup and of each
+/// key's add, each a slice of the shard thread, and of each batch with the
+/// I/O on the simulated disk.
 #[test]
 #[ignore = "a measurement on the wall clock, run by hand in a release build"]
 fn the_slices_of_point_reads() {
@@ -369,28 +371,41 @@ fn the_slices_of_point_reads() {
     let store = Store::with_limit(1, Faults::default(), &pool, 8 << 30);
     let mut shard = Shard::with(store, Manifest::new(PARTS_MAX), &pool, WORST);
     let mut random = SplitMix64(0x0057_0125);
+    let mut recent = std::collections::VecDeque::new();
     for op in 1..=ops {
-        shard.apply(1, op, &worst_row(&mut random, op)).unwrap();
+        let rows = worst_row(&mut random, op);
+        recent.push_back(rows[0].1.clone());
+        if recent.len() > 64 {
+            recent.pop_front();
+        }
+        shard.apply(1, op, &rows).unwrap();
     }
-    let (batch, batches) = (1_000, 20);
+    let (batch, batches) = (1_000, 25);
     let mut lookup = Lookup::new(&shard.trees[0], batch, batch);
     let mut cache = Cache::new(256);
-    let (mut slices, mut batches_time) = (Histogram::new(), Histogram::new());
+    let (mut slices, mut adds, mut batches_time) =
+        (Histogram::new(), Histogram::new(), Histogram::new());
     let mut found = 0;
-    for _ in 0..batches {
+    for b in 0..batches {
         let keys: Vec<Vec<u8>> = (0..batch)
-            .map(|_| {
-                let mut key = (random.next_u64() % WORST_KEYS).to_be_bytes().to_vec();
-                key.resize(KEY_SIZE_MAX, 0);
-                key
+            .map(|_| match b < 20 {
+                true => {
+                    let mut key = (random.next_u64() % WORST_KEYS).to_be_bytes().to_vec();
+                    key.resize(KEY_SIZE_MAX, 0);
+                    key
+                }
+                false => recent[(random.next_u64() % recent.len() as u64) as usize].clone(),
             })
             .collect();
         let start = Instant::now();
-        lookup.start(
-            &shard.trees[0],
-            &shard.manifest,
-            keys.iter().map(|k| &k[..]),
-        );
+        let slice = Instant::now();
+        lookup.start(&shard.manifest);
+        slices.record(slice.elapsed().as_nanos() as u64);
+        for k in &keys {
+            let slice = Instant::now();
+            lookup.add(&shard.trees[0], &shard.manifest, k);
+            adds.record(slice.elapsed().as_nanos() as u64);
+        }
         loop {
             let slice = Instant::now();
             let step = lookup.step(&shard.manifest, &mut cache);
@@ -418,15 +433,23 @@ fn the_slices_of_point_reads() {
     let stats = lookup.stats();
     println!(
         "{ops} ops, {batches} batches of {batch} keys, {found} found: {} reads in {} submissions; \
-         slices: {} steps and reads, p50 {} ns, p99.9 {} ns, max {} ns; a batch with its simulated I/O: p50 {} ns, max {} ns",
+         slices: {} starts, steps and reads, p50 {} ns, p99.9 {} ns, max {} ns; \
+         {} adds ({} from the memtables), p50 {} ns, p99.9 {} ns, max {} ns; \
+         a batch with its simulated I/O: p50 {} ns, max {} ns",
         stats.reads,
         stats.submissions,
         slices.count(),
         slices.quantile(500_000),
         slices.quantile(999_000),
         slices.max(),
+        adds.count(),
+        stats.memtable_hits,
+        adds.quantile(500_000),
+        adds.quantile(999_000),
+        adds.max(),
         batches_time.quantile(500_000),
         batches_time.max()
     );
     assert!(slices.max() < SLICE, "a slice ran {} ns", slices.max());
+    assert!(adds.max() < SLICE, "an add ran {} ns", adds.max());
 }

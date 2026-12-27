@@ -262,7 +262,8 @@ fn point_read_latency_by_depth() {
                 for _ in 0..lookups {
                     let k = key(7 * (random.next_u64() % rows) + depth);
                     let start = Instant::now();
-                    lookup.start(&tree, &manifest, [&k[..]]);
+                    lookup.start(&manifest);
+                    lookup.add(&tree, &manifest, &k);
                     let mut done = Vec::new();
                     loop {
                         let slice = Instant::now();

@@ -7,8 +7,11 @@
 //! Like a scan it does no I/O. A step advances the keys as far as the block
 //! cache lets them, and returns every block the keys wait for at once, to
 //! be submitted together; each completed read is handed back, cached, and
-//! taken by the key that asked for it then, so a block evicted before its
-//! key uses it is never read twice. A batch of any size takes as many
+//! taken by the key that asked for it then. A round reads each block once:
+//! a key that needs a block another key asked for in the round, or a header
+//! another key's slot is decoding, waits for it and takes it in a later
+//! step, from the cache, or reads it again if the cache let it go. With a
+//! cache that holds a round's blocks, a batch of any size takes as many
 //! rounds of reads as its slowest key, at most a few per part it enters.
 //! Every buffer is sized when the lookup is built.
 //!
@@ -166,6 +169,11 @@ pub struct Lookup {
     slots: Vec<Slot>,
     reads: Vec<(Reference, BlockType)>,
     wants: Vec<(usize, Want)>,
+    /// This round's reads by address: open addressing with a fixed hash,
+    /// an entry the round it was set in and the read's place; `round`
+    /// counts the rounds, so a new round needs no clearing.
+    asked: Vec<(u64, u32)>,
+    round: u64,
     /// Reads of the last round not yet handed back.
     left: usize,
     /// The next key of the pass over the keys, whether the pass has begun,
@@ -223,6 +231,8 @@ impl Lookup {
                 .collect(),
             reads: Vec::with_capacity(batch * (1 + schema.groups.len())),
             wants: Vec::with_capacity(batch * (1 + schema.groups.len())),
+            asked: vec![(0, 0); (2 * batch * (1 + schema.groups.len())).next_power_of_two()],
+            round: 0,
             left: 0,
             cursor: 0,
             begun: false,
@@ -243,50 +253,60 @@ impl Lookup {
         &self.reads
     }
 
-    /// Starts reading `keys`, at most a batch of them, in `tree` and the
-    /// parts of `manifest`: each key's row is the memtables', or else is in
-    /// the parts that hold the key in their range, newest first, which it
-    /// pins.
-    pub fn start<'k>(
-        &mut self,
-        tree: &Tree,
-        manifest: &Manifest,
-        keys: impl IntoIterator<Item = &'k [u8]>,
-    ) {
-        assert_eq!(tree.schema(), &self.schema, "a tree of the lookup's schema");
+    /// Starts a batch, of no keys yet: [`Lookup::add`] adds them.
+    pub fn start(&mut self, manifest: &Manifest) {
         self.states.clear();
         self.slots.iter_mut().for_each(|s| s.holders = 0);
-        (self.reads.clear(), self.wants.clear());
+        self.new_round();
         (self.left, self.cursor, self.begun, self.progress) = (0, 0, false, false);
         (self.epoch, self.corrupt) = (manifest.checkpoints(), None);
-        for key in keys {
-            let i = self.states.len();
-            assert!(i < self.batch, "at most a batch of keys");
-            assert!(key.len() <= KEY_SIZE_MAX, "a key of {} bytes", key.len());
-            self.keys[i * KEY_SIZE_MAX..][..key.len()].copy_from_slice(key);
-            let mut state = Key {
-                len: key.len(),
-                hash: filter::hash(key),
-                count: 0,
-                next: 0,
-                stage: Stage::Next,
-                slot: None,
-                waiting: 0,
-                found: None,
-            };
-            if let Some(row) = tree.get(key) {
-                self.rows[i * self.bound..][..row.len()].copy_from_slice(row);
-                (state.stage, state.found) = (Stage::Done, Some(row.len()));
-                self.stats.memtable_hits += 1;
-            } else {
-                let candidates = &mut self.candidates[i * CANDIDATES..][..CANDIDATES];
-                manifest.for_key(tree.id, key, |p| {
-                    candidates[state.count] = (p.header, p.size);
-                    state.count += 1;
-                });
-            }
-            self.states.push(state);
+    }
+
+    /// Adds `key`, of `tree` and the parts of `manifest`, to the batch, a
+    /// slice of its own: its row is the memtables', or else is in the parts
+    /// that hold the key in their range, newest first, which it pins. From
+    /// [`Lookup::start`] to the last key's add, the tree takes no write and
+    /// does not beat, so every key reads the same moment; then the steps
+    /// may span ops.
+    pub fn add(&mut self, tree: &Tree, manifest: &Manifest, key: &[u8]) {
+        assert_eq!(tree.schema(), &self.schema, "a tree of the lookup's schema");
+        assert_eq!(
+            manifest.checkpoints(),
+            self.epoch,
+            "keys added before a checkpoint"
+        );
+        let i = self.states.len();
+        assert!(i < self.batch, "at most a batch of keys");
+        assert!(key.len() <= KEY_SIZE_MAX, "a key of {} bytes", key.len());
+        self.keys[i * KEY_SIZE_MAX..][..key.len()].copy_from_slice(key);
+        let mut state = Key {
+            len: key.len(),
+            hash: filter::hash(key),
+            count: 0,
+            next: 0,
+            stage: Stage::Next,
+            slot: None,
+            waiting: 0,
+            found: None,
+        };
+        if let Some(row) = tree.get(key) {
+            self.rows[i * self.bound..][..row.len()].copy_from_slice(row);
+            (state.stage, state.found) = (Stage::Done, Some(row.len()));
+            self.stats.memtable_hits += 1;
+        } else {
+            let candidates = &mut self.candidates[i * CANDIDATES..][..CANDIDATES];
+            manifest.for_key(tree.id, key, |p| {
+                candidates[state.count] = (p.header, p.size);
+                state.count += 1;
+            });
         }
+        self.states.push(state);
+    }
+
+    /// A round of reads with none asked for yet.
+    fn new_round(&mut self) {
+        (self.reads.clear(), self.wants.clear());
+        self.round += 1;
     }
 
     /// The row of key `i` without its `_ts`, once the lookup is done, or
@@ -307,7 +327,7 @@ impl Lookup {
             return Step::Expired;
         }
         if !self.begun {
-            (self.reads.clear(), self.wants.clear());
+            self.new_round();
             (self.begun, self.progress) = (true, false);
         }
         let mut work = 0;
@@ -388,11 +408,14 @@ impl Lookup {
                         self.states[i].stage = Stage::Filter;
                         continue;
                     }
-                    let held = self
-                        .slots
-                        .iter()
-                        .position(|s| s.ready && s.part == Some(part));
+                    let held = (self.slots.iter())
+                        .position(|s| s.part == Some(part) && (s.ready || s.holders > 0));
                     if let Some(s) = held {
+                        if !self.slots[s].ready {
+                            // Another key's read of the header: wait for it.
+                            *work += 1;
+                            return Ok(());
+                        }
                         self.slots[s].holders += 1;
                         (self.states[i].slot, self.states[i].stage) = (Some(s), Stage::Filter);
                         self.progress = true;
@@ -405,56 +428,41 @@ impl Lookup {
                     (slot.part, slot.ready, slot.holders) = (Some(part), false, 1);
                     self.states[i].slot = Some(s);
                     self.progress = true;
-                    self.want(i, part, BlockType::PartHeader, Want::Header, cache, work)?;
+                    let asked =
+                        self.want(i, part, BlockType::PartHeader, Want::Header, cache, work)?;
+                    assert!(asked, "one slot reads a part's header");
                 }
                 Stage::Filter => {
                     let h = &self.slots[slot].header;
                     let (b, at) = h.filter(state.hash);
                     let reference = h.blocks[b];
-                    self.stats.probes += 1;
-                    self.want(
-                        i,
-                        reference,
-                        BlockType::PartData,
-                        Want::Filter(at),
-                        cache,
-                        work,
-                    )?;
+                    let want = Want::Filter(at);
+                    if !self.want(i, reference, BlockType::PartData, want, cache, work)? {
+                        return Ok(());
+                    }
                 }
                 Stage::KeyIndex { block, .. } => {
                     let h = &self.slots[slot].header;
                     let reference = h.blocks[(h.data_blocks + block) as usize];
-                    self.want(
-                        i,
-                        reference,
-                        BlockType::PartData,
-                        Want::KeyIndex,
-                        cache,
-                        work,
-                    )?;
+                    let want = Want::KeyIndex;
+                    if !self.want(i, reference, BlockType::PartData, want, cache, work)? {
+                        return Ok(());
+                    }
                 }
                 Stage::Ordinal(k) => {
                     let h = &self.slots[slot].header;
                     let reference = h.blocks[h.place(k).0];
-                    self.want(
-                        i,
-                        reference,
-                        BlockType::PartData,
-                        Want::Ordinal,
-                        cache,
-                        work,
-                    )?;
+                    let want = Want::Ordinal;
+                    if !self.want(i, reference, BlockType::PartData, want, cache, work)? {
+                        return Ok(());
+                    }
                 }
                 Stage::KeyChunk(entry) => {
                     let reference = self.slots[slot].header.blocks[entry.block as usize];
-                    self.want(
-                        i,
-                        reference,
-                        BlockType::PartData,
-                        Want::KeyChunk,
-                        cache,
-                        work,
-                    )?;
+                    let want = Want::KeyChunk;
+                    if !self.want(i, reference, BlockType::PartData, want, cache, work)? {
+                        return Ok(());
+                    }
                 }
                 Stage::Groups(_) => return self.groups(i, cache, work),
             }
@@ -476,7 +484,10 @@ impl Lookup {
                 let h = &self.slots[slot].header;
                 let reference = h.blocks[h.place(probe).0];
                 let want = Want::Probe(k, probe);
-                self.want(i, reference, BlockType::PartData, want, cache, work)?;
+                if !self.want(i, reference, BlockType::PartData, want, cache, work)? {
+                    self.reading[i * n + k] = Group::Search { lo, hi };
+                    break;
+                }
             }
         }
         if self.states[i].waiting > 0 {
@@ -495,7 +506,9 @@ impl Lookup {
             if !riding {
                 let reference = self.slots[slot].header.blocks[entry.block as usize];
                 let want = Want::Data(entry.block);
-                self.want(i, reference, BlockType::PartData, want, cache, work)?;
+                if !self.want(i, reference, BlockType::PartData, want, cache, work)? {
+                    self.reading[i * n + k] = Group::Found(entry);
+                }
             }
         }
         if self.states[i].waiting == 0
@@ -509,7 +522,8 @@ impl Lookup {
     }
 
     /// Block `reference` for key `i`: taken from `cache` now, or asked for
-    /// in this round's reads.
+    /// in this round's reads; or, if another read of the round asks for it
+    /// already, `false`, and the key waits for it without asking.
     fn want(
         &mut self,
         i: usize,
@@ -518,16 +532,31 @@ impl Lookup {
         want: Want,
         cache: &mut Cache,
         work: &mut u32,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
+        *work += 1;
         if let Some(block) = cache.get(reference) {
-            *work += 1;
             self.progress = true;
-            return self.take(i, want, &block[HEADER_SIZE..]);
+            self.take(i, want, &block[HEADER_SIZE..])?;
+            return Ok(true);
         }
+        let mask = self.asked.len() - 1;
+        // Fibonacci hashing: fixed, and spreads runs of addresses.
+        let mut h = (reference.address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & mask;
+        loop {
+            let (round, j) = self.asked[h];
+            if round != self.round {
+                break;
+            }
+            if self.reads[j as usize].0 == reference {
+                return Ok(false);
+            }
+            h = (h + 1) & mask;
+        }
+        self.asked[h] = (self.round, self.reads.len() as u32);
         self.reads.push((reference, kind));
         self.wants.push((i, want));
         self.states[i].waiting += 1;
-        Ok(())
+        Ok(true)
     }
 
     /// Key `i` takes the `content` of the block it wanted.
@@ -553,6 +582,7 @@ impl Lookup {
         let key = &self.keys[i * KEY_SIZE_MAX..][..state.len];
         let stage = match (want, state.stage) {
             (Want::Filter(at), _) => {
+                self.stats.probes += 1;
                 let line = content.get(at..at + filter::LINE).ok_or(FILTER)?;
                 match filter::contains(line.try_into().expect("a line"), state.hash) {
                     true => Stage::KeyIndex {
@@ -792,7 +822,35 @@ mod tests {
         std::env::var(name).ok().and_then(|v| v.parse().ok())
     }
 
-    /// Runs `lookup` of `keys` to its end, reading from `disk` through
+    /// Steps `lookup` to its next round and hands back its reads from
+    /// `disk`, each round's blocks distinct; returns how many it read, or
+    /// `None` once the lookup is done.
+    fn round(
+        lookup: &mut Lookup,
+        manifest: &Manifest,
+        disk: &Disk,
+        cache: &mut Cache,
+    ) -> Option<usize> {
+        let reads = loop {
+            match lookup.step(manifest, cache) {
+                Step::Read(reads) => break reads.to_vec(),
+                Step::Busy => continue,
+                Step::Done => return None,
+                step => panic!("{step:?}"),
+            }
+        };
+        let distinct: BTreeSet<u64> = reads.iter().map(|(r, _)| r.address).collect();
+        assert_eq!(distinct.len(), reads.len(), "a round reads each block once");
+        for (j, &(reference, kind)) in reads.iter().enumerate() {
+            // The disk's blocks are those the tree wrote: the grid's check
+            // of a block is the cache's assert on its checksum.
+            assert_eq!(disk[&reference.address].0, kind);
+            lookup.read(manifest, j, &block(disk, reference), cache);
+        }
+        Some(reads.len())
+    }
+
+    /// Runs a lookup of `keys` to its end, reading from `disk` through
     /// `cache`; returns each key's row and the reads of each round.
     fn look(
         lookup: &mut Lookup,
@@ -802,30 +860,16 @@ mod tests {
         cache: &mut Cache,
         keys: &[Vec<u8>],
     ) -> (Vec<Option<Vec<u8>>>, Vec<usize>) {
-        lookup.start(tree, manifest, keys.iter().map(|k| &k[..]));
-        let (mut rounds, mut sealed) = (Vec::new(), vec![0; BLOCK_SIZE]);
-        loop {
-            let reads = match lookup.step(manifest, cache) {
-                Step::Read(reads) => reads.to_vec(),
-                Step::Busy => continue,
-                Step::Done => break,
-                step => panic!("{step:?}"),
-            };
-            rounds.push(reads.len());
-            for (j, &(reference, kind)) in reads.iter().enumerate() {
-                // The disk's blocks are those the tree wrote: the grid's
-                // check of a block is the cache's assert on its checksum.
-                let (stored, block) = &disk[&reference.address];
-                assert_eq!(*stored, kind);
-                sealed.copy_from_slice(block);
-                sealed[..16].copy_from_slice(&reference.checksum.to_le_bytes());
-                lookup.read(manifest, j, &sealed, cache);
-            }
-        }
-        let rows = (0..keys.len())
+        lookup.start(manifest);
+        keys.iter().for_each(|k| lookup.add(tree, manifest, k));
+        let rounds = std::iter::from_fn(|| round(lookup, manifest, disk, cache)).collect();
+        (rows(lookup, keys.len()), rounds)
+    }
+
+    fn rows(lookup: &Lookup, keys: usize) -> Vec<Option<Vec<u8>>> {
+        (0..keys)
             .map(|i| lookup.get(i).map(<[u8]>::to_vec))
-            .collect();
-        (rows, rounds)
+            .collect()
     }
 
     /// Flushes the rows `tree` took up to `op`, a beat, into a level 0 part.
@@ -851,7 +895,7 @@ mod tests {
         let cases = env("GRANITE_CASES").unwrap_or(1);
         let ops = if cfg!(miri) { 24 } else { 1_000 };
         println!("lookup model test: GRANITE_SEED={seed} GRANITE_CASES={cases}, {ops} ops a case");
-        let (mut reads, mut hits, mut deepest) = (0u64, 0u64, 0u8);
+        let (mut reads, mut hits, mut deepest, mut spanning) = (0u64, 0u64, 0u8, 0u64);
         for case in seed..seed + cases {
             let mut random = SplitMix64(case.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let mut pick = |n: u64| random.next_u64() % n;
@@ -886,6 +930,9 @@ mod tests {
             let mut lookup = Lookup::new(&tree, 64, 64);
             let mut cache = Cache::new(if cfg!(miri) { 16 } else { 256 });
             let mut model = BTreeMap::new();
+            // The lookup in flight: its keys, their rows when it started,
+            // and the half intervals it has seen end.
+            let mut flight: Option<(Vec<Vec<u8>>, Vec<Option<Vec<u8>>>, u64)> = None;
             for op in 1..=ops {
                 if set.growth().is_some() {
                     set.grown();
@@ -909,19 +956,34 @@ mod tests {
                 drive(&mut tree, &mut set, &mut disk, pick(2));
                 let quota = tree.quota();
                 compact(&mut tree, &mut set, &mut disk, pick(quota));
-                if op % 2 == 1 {
+                if flight.is_none() && op % 2 == 1 {
                     let keys: Vec<Vec<u8>> = (0..1 + pick(64)).map(|_| key(pick(450))).collect();
-                    let (rows, rounds) =
-                        look(&mut lookup, &tree, &manifest, &disk, &mut cache, &keys);
-                    reads += rounds.iter().sum::<usize>() as u64;
-                    for (k, row) in keys.iter().zip(&rows) {
-                        assert_eq!(
-                            row.as_ref(),
-                            model.get(k),
-                            "case {case}, op {op}, key {k:?}"
-                        );
-                        hits += u64::from(row.is_some());
+                    lookup.start(&manifest);
+                    keys.iter().for_each(|k| lookup.add(&tree, &manifest, k));
+                    let rows = keys.iter().map(|k| model.get(k).cloned()).collect();
+                    flight = Some((keys, rows, 0));
+                }
+                // A few rounds an op: a lookup spans flushes and compactions,
+                // installed and their inputs released between its rounds.
+                let mut done = false;
+                if let Some((keys, expected, halves)) = &flight {
+                    for _ in 0..1 + pick(2) {
+                        if let Some(n) = round(&mut lookup, &manifest, &disk, &mut cache) {
+                            reads += n as u64;
+                            continue;
+                        }
+                        for (i, k) in keys.iter().enumerate() {
+                            let row = lookup.get(i).map(<[u8]>::to_vec);
+                            assert_eq!(row, expected[i], "case {case}, op {op}, key {k:?}");
+                            hits += u64::from(row.is_some());
+                        }
+                        spanning += u64::from(*halves > 0);
+                        done = true;
+                        break;
                     }
+                }
+                if done {
+                    flight = None;
                 }
                 let (beat, half) = (op.is_multiple_of(INTERVAL), op.is_multiple_of(INTERVAL / 2));
                 drive(
@@ -937,7 +999,12 @@ mod tests {
                     if half { u64::MAX } else { 0 },
                 );
                 tree.beat(op, &mut set, &mut manifest).unwrap();
-                if beat {
+                if let Some((_, _, halves)) = &mut flight {
+                    *halves += u64::from(half);
+                }
+                // A checkpoint, which lets blocks be reused, waits for the
+                // lookup in flight.
+                if beat && flight.is_none() {
                     // Every block written is a live part's: drop the rest.
                     let live: BTreeSet<u64> = manifest
                         .parts()
@@ -954,8 +1021,12 @@ mod tests {
             }
             deepest = deepest.max(manifest.parts().map(|p| p.level).max().unwrap_or(0));
         }
-        println!("{cases} cases: {hits} hits, {reads} blocks read, deepest level {deepest}");
+        println!(
+            "{cases} cases: {hits} hits, {reads} blocks read, {spanning} lookups across \
+             installs, deepest level {deepest}"
+        );
         assert!(cfg!(miri) || deepest >= 2, "the parts reach level 2");
+        assert!(cfg!(miri) || spanning > 0, "lookups span installs");
     }
 
     /// A tree of 7 parts of `rows` rows of 3 columns of `width` bytes in
@@ -1126,8 +1197,9 @@ mod tests {
         let keys: Vec<Vec<u8>> = (0..batch)
             .map(|_| key(random.next_u64() % (8 * rows)))
             .collect();
+        // Room for every block: a round's stay cached until a later step.
+        let mut cache = Cache::new(disk.len().next_multiple_of(8));
         let mut alone = Lookup::new(&tree, 1, 8);
-        let mut cache = Cache::new(64);
         let slowest = keys
             .iter()
             .map(|k| {
@@ -1148,13 +1220,62 @@ mod tests {
             .unwrap();
         disk.keys().for_each(|&a| cache.release(a));
         let mut lookup = Lookup::new(&tree, batch, 8);
-        let (_, rounds) = look(&mut lookup, &tree, &manifest, &disk, &mut cache, &keys);
+        let (found, rounds) = look(&mut lookup, &tree, &manifest, &disk, &mut cache, &keys);
         println!(
-            "{batch} lookups: {} submissions, {} reads; the slowest key alone: {slowest}",
+            "{batch} lookups: {} submissions, {} reads of {} blocks; the slowest key alone: {slowest}",
             rounds.len(),
-            lookup.stats().reads
+            lookup.stats().reads,
+            disk.len()
         );
         assert!(rounds.len() <= slowest, "{} rounds", rounds.len());
         assert_eq!(lookup.stats().submissions, rounds.len() as u64);
+        assert!(lookup.stats().reads <= disk.len() as u64);
+
+        // A cache that holds 8 blocks, less than a round's: the keys that
+        // wait for a block another asked for read it again if it is gone.
+        let mut small = Cache::new(8);
+        let (rows, rounds) = look(&mut lookup, &tree, &manifest, &disk, &mut small, &keys);
+        println!(
+            "with 8 blocks cached: {} submissions, {} reads",
+            rounds.len(),
+            rounds.iter().sum::<usize>()
+        );
+        assert_eq!(rows, found);
+    }
+
+    /// A checkpoint between two rounds: the step says `Expired`, reads
+    /// handed back late are dropped, and the lookup started again is right.
+    #[test]
+    fn a_checkpoint_between_rounds_expires_the_lookup() {
+        let rows = if cfg!(miri) { 10 } else { 200 };
+        let (tree, mut set, mut manifest, disk) = levels(Layout::Row, rows, 30);
+        let keys: Vec<Vec<u8>> = (0..rows).step_by(3).map(|n| key(7 * n + n % 7)).collect();
+        let mut cache = Cache::new(64);
+        let mut lookup = Lookup::new(&tree, keys.len(), 8);
+        lookup.start(&manifest);
+        keys.iter().for_each(|k| lookup.add(&tree, &manifest, k));
+        let reads = loop {
+            match lookup.step(&manifest, &mut cache) {
+                Step::Read(reads) => break reads.to_vec(),
+                Step::Busy => continue,
+                step => panic!("a cold cache reads: {step:?}"),
+            }
+        };
+        manifest.checkpoint(&mut set).unwrap();
+        for (j, &(reference, _)) in reads.iter().enumerate() {
+            lookup.read(&manifest, j, &block(&disk, reference), &mut cache);
+            assert!(cache.get(reference).is_none(), "a late read is dropped");
+        }
+        assert_eq!(lookup.step(&manifest, &mut cache), Step::Expired);
+        assert_eq!(lookup.step(&manifest, &mut cache), Step::Expired);
+        let (found, _) = look(&mut lookup, &tree, &manifest, &disk, &mut cache, &keys);
+        for (k, row) in keys.iter().zip(found) {
+            let n = u64::from_be_bytes(k[..].try_into().unwrap()) / 7;
+            let v = vec![(n % 7) as u8 ^ n as u8; 30];
+            let mut expected = Vec::new();
+            tree.schema()
+                .table_row(&[Some(&v), Some(&v), Some(&v)], &mut expected);
+            assert_eq!(row, Some(expected), "key {k:?}");
+        }
     }
 }

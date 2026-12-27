@@ -1084,6 +1084,49 @@ pub(crate) mod tests {
         }
     }
 
+    /// A compaction whose input's header decodes but gives another schema
+    /// than the tree's is refused with an error.
+    #[test]
+    fn a_compaction_refuses_a_part_of_another_schema() {
+        let mut tree = test_tree(0, 1_000_000, 8);
+        let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(100), Disk::new());
+        let mut op = 0u64;
+        while !tree.compactions.iter().any(|c| c.active()) {
+            op += 1;
+            for i in 0..2 {
+                let key = (op * 2 + i).to_be_bytes();
+                tree.insert(&key, &encoded(&[op as u8; 100]), op).unwrap();
+            }
+            if op.is_multiple_of(INTERVAL / 2) {
+                drive(&mut tree, &mut set, &mut disk, u64::MAX);
+                tree.beat(op, &mut set, &mut manifest).unwrap();
+                tree.compact(op, &mut set, &manifest).unwrap();
+            }
+        }
+        for part in manifest.parts() {
+            let block = &mut disk.get_mut(&part.header.address).unwrap().1;
+            let mut header = Header::decode(&block[HEADER_SIZE..]).unwrap();
+            header.schema.version += 1;
+            let content = header.encode();
+            block[HEADER_SIZE..][..content.len()].copy_from_slice(&content);
+        }
+        let mut block = vec![0; BLOCK_SIZE];
+        let refused = loop {
+            match tree.compact_step(&mut set, &mut block) {
+                Err(error) => break error,
+                Ok(Some(Io::Read(reference, _))) => {
+                    let content = &disk[&reference.address].1[HEADER_SIZE..];
+                    if let Err(error) = tree.compact_read(content) {
+                        break error;
+                    }
+                }
+                step => panic!("{step:?} before reading an input's header"),
+            }
+        };
+        let schema = granite_columnar::part::Error::Corrupt("a part of its tree's schema");
+        assert_eq!(refused, schema);
+    }
+
     /// Two trees sharing a free set of `free` blocks, each taking 2 rows
     /// an op of 64 keys into parts of 8 rows, flushing and compacting at
     /// every beat, with a checkpoint of the free set every 30 intervals;

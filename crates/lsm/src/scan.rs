@@ -615,6 +615,32 @@ mod tests {
         );
     }
 
+    /// A part whose header decodes but gives another schema than the
+    /// tree's: a scan that meets it returns [`Step::Corrupt`].
+    #[test]
+    fn a_part_of_another_schema_is_refused() {
+        let mut shard = layered();
+        let part = shard.manifest.parts().next().unwrap().clone();
+        let block = &mut shard.disk.get_mut(&part.header.address).unwrap().1;
+        let mut header = Header::decode(&block[HEADER_SIZE..]).unwrap();
+        header.schema.version += 1;
+        let content = header.encode();
+        block[HEADER_SIZE..][..content.len()].copy_from_slice(&content);
+        let mut scan = shard.scan((Bound::Unbounded, Bound::Unbounded), 0..=u64::MAX);
+        let refused = loop {
+            match scan.step(&shard.manifest) {
+                Step::Read(reference, _) => {
+                    let content = &shard.disk[&reference.address].1[HEADER_SIZE..];
+                    scan.read(&shard.manifest, content).unwrap();
+                }
+                Step::Corrupt(error) => break error,
+                Step::Chunk | Step::Row(..) => {}
+                end => panic!("{end:?} past a part of another schema"),
+            }
+        };
+        assert_eq!(refused, Error::Corrupt("a part of its tree's schema"));
+    }
+
     #[test]
     fn edge_ranges_give_the_model() {
         let shard = layered();

@@ -158,7 +158,8 @@ fn flush_compaction_and_scan_steps_allocate_nothing() {
     let mut lookup = Lookup::new(&tree, keys.len(), 4);
     let mut cache = Cache::new(16);
     let before = counting_alloc::allocations();
-    lookup.start(&tree, &manifest, keys.iter().map(|k| &k[..]));
+    lookup.start(&manifest);
+    keys.iter().for_each(|k| lookup.add(&tree, &manifest, k));
     loop {
         let n = match lookup.step(&manifest, &mut cache) {
             lookup::Step::Read(reads) => reads.len(),

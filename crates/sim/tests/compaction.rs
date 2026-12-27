@@ -11,7 +11,8 @@
 //! `GRANITE_WORKLOADS=<first>,<count>` runs part of the 100 workloads, and
 //! `GRANITE_OPS=<n>` and `GRANITE_CASES=<n>` run them, and the model test,
 //! at other sizes.
-//! The worst case and the slices are ignored by default:
+//! The worst case and the slices of compaction and of point reads are
+//! ignored by default:
 //! `cargo test --release --locked -p granite-sim --test compaction -- --ignored --nocapture`,
 //! with `GRANITE_OPS=<n>` for fewer than 10,000,000 ops.
 
@@ -23,11 +24,13 @@ use granite_io::memory::SplitMix64;
 use granite_io::message_pool::MessagePool;
 use granite_io::metrics::SLICE;
 use granite_lsm::compaction::{Io, parts_bound};
+use granite_lsm::lookup::{self, Lookup};
 use granite_lsm::manifest::{KEY_SIZE_MAX, LEVELS, Manifest};
 use granite_sim::Faults;
 use granite_sim::compaction::{INTERVAL, KEYS, SHAPE, rows};
 use granite_sim::flush::{CAPACITY, Reader, Rows, Shape, Shard, TREES, VALUE_MAX, model_range};
 use granite_sim::manifest::{PARTS_MAX, Store, draw};
+use granite_storage::cache::Cache;
 use granite_storage::grid::{BLOCK_SIZE, BlockType, HEADER_SIZE};
 
 fn full() -> bool {
@@ -351,4 +354,79 @@ fn the_slices_of_compaction() {
         quantiles(&tasks)
     );
     assert!(steps.max() < SLICE, "a step ran {} ns", steps.max());
+}
+
+/// Point reads of the worst-case workload's tree, its keys of 528 bytes
+/// and values of 65,536: after `GRANITE_OPS` ops (20,000 by default), 20
+/// batches of 1,000 random keys, through a block cache of 256 blocks.
+/// Prints the time of every step and read of a lookup, each a slice of the
+/// shard thread, and of each batch with the I/O on the simulated disk.
+#[test]
+#[ignore = "a measurement on the wall clock, run by hand in a release build"]
+fn the_slices_of_point_reads() {
+    let ops = env("GRANITE_OPS").unwrap_or(20_000);
+    let pool = MessagePool::new(20);
+    let store = Store::with_limit(1, Faults::default(), &pool, 8 << 30);
+    let mut shard = Shard::with(store, Manifest::new(PARTS_MAX), &pool, WORST);
+    let mut random = SplitMix64(0x0057_0125);
+    for op in 1..=ops {
+        shard.apply(1, op, &worst_row(&mut random, op)).unwrap();
+    }
+    let (batch, batches) = (1_000, 20);
+    let mut lookup = Lookup::new(&shard.trees[0], batch, batch);
+    let mut cache = Cache::new(256);
+    let (mut slices, mut batches_time) = (Histogram::new(), Histogram::new());
+    let mut found = 0;
+    for _ in 0..batches {
+        let keys: Vec<Vec<u8>> = (0..batch)
+            .map(|_| {
+                let mut key = (random.next_u64() % WORST_KEYS).to_be_bytes().to_vec();
+                key.resize(KEY_SIZE_MAX, 0);
+                key
+            })
+            .collect();
+        let start = Instant::now();
+        lookup.start(
+            &shard.trees[0],
+            &shard.manifest,
+            keys.iter().map(|k| &k[..]),
+        );
+        loop {
+            let slice = Instant::now();
+            let step = lookup.step(&shard.manifest, &mut cache);
+            let n = match step {
+                lookup::Step::Read(reads) => reads.len(),
+                lookup::Step::Busy => 0,
+                lookup::Step::Done => {
+                    slices.record(slice.elapsed().as_nanos() as u64);
+                    break;
+                }
+                step => panic!("{step:?}"),
+            };
+            slices.record(slice.elapsed().as_nanos() as u64);
+            for j in 0..n {
+                let (reference, kind) = lookup.reads()[j];
+                let block = shard.store.read(reference, kind).expect("reads back");
+                let slice = Instant::now();
+                lookup.read(&shard.manifest, j, &block.bytes()[..BLOCK_SIZE], &mut cache);
+                slices.record(slice.elapsed().as_nanos() as u64);
+            }
+        }
+        batches_time.record(start.elapsed().as_nanos() as u64);
+        found += (0..batch).filter(|&i| lookup.get(i).is_some()).count();
+    }
+    let stats = lookup.stats();
+    println!(
+        "{ops} ops, {batches} batches of {batch} keys, {found} found: {} reads in {} submissions; \
+         slices: {} steps and reads, p50 {} ns, p99.9 {} ns, max {} ns; a batch with its simulated I/O: p50 {} ns, max {} ns",
+        stats.reads,
+        stats.submissions,
+        slices.count(),
+        slices.quantile(500_000),
+        slices.quantile(999_000),
+        slices.max(),
+        batches_time.quantile(500_000),
+        batches_time.max()
+    );
+    assert!(slices.max() < SLICE, "a slice ran {} ns", slices.max());
 }

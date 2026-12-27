@@ -2,6 +2,7 @@
 
 pub mod checkpoint;
 pub mod compaction;
+pub mod lookup;
 pub mod manifest;
 pub mod memtable;
 pub mod part;

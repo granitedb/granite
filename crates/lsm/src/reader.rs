@@ -738,7 +738,7 @@ impl Source {
 const CORRUPT: Error = Error::Corrupt("a key index block holds its entries");
 
 /// The entry count and the entries of a key index block.
-fn key_index(index: &[u8]) -> Result<(u32, &[u8]), Error> {
+pub(crate) fn key_index(index: &[u8]) -> Result<(u32, &[u8]), Error> {
     let count = u32::from_le_bytes(index.get(..4).ok_or(CORRUPT)?.try_into().expect("4"));
     if count == 0 {
         return Err(CORRUPT);

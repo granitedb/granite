@@ -1,5 +1,5 @@
 //! After construction, the memtables never touch the heap, and neither does
-//! a step of a flush, a compaction or a started scan.
+//! a step of a flush, a compaction, a started scan or a started lookup.
 //!
 //! This test binary installs the io tests' global allocator, which counts the
 //! allocations of each thread, so the test harness's own threads do not
@@ -15,10 +15,12 @@ use granite_base::constants::FORMAT;
 use granite_columnar::codec::Type;
 use granite_columnar::part::{Layout, Schema};
 use granite_lsm::compaction::Io;
+use granite_lsm::lookup::{self, Lookup};
 use granite_lsm::manifest::Manifest;
 use granite_lsm::memtable::Memtables;
 use granite_lsm::scan::{Scan, Step};
 use granite_lsm::tree::{Tree, rows_limit};
+use granite_storage::cache::Cache;
 use granite_storage::free_set::FreeSet;
 use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
 use granite_storage::growth::GridSize;
@@ -139,6 +141,41 @@ fn flush_compaction_and_scan_steps_allocate_nothing() {
     );
     assert_eq!((count, scan.opened()), (rows - 4, 2));
     assert!(reads > 2, "{reads} blocks read");
+
+    // A lookup of keys in the memtables, in the parts and in neither.
+    let sealed: BTreeMap<u64, Vec<u8>> = disk
+        .iter()
+        .map(|(&address, content)| {
+            let mut block = vec![0; BLOCK_SIZE];
+            block[..16].copy_from_slice(&u128::from(address).to_le_bytes());
+            block[HEADER_SIZE..].copy_from_slice(content);
+            (address, block)
+        })
+        .collect();
+    let keys: Vec<[u8; 8]> = (0..64u64)
+        .map(|i| (i * 7 * 31 + i % 2).to_be_bytes())
+        .collect();
+    let mut lookup = Lookup::new(&tree, keys.len(), 4);
+    let mut cache = Cache::new(16);
+    let before = counting_alloc::allocations();
+    lookup.start(&tree, &manifest, keys.iter().map(|k| &k[..]));
+    loop {
+        let n = match lookup.step(&manifest, &mut cache) {
+            lookup::Step::Read(reads) => reads.len(),
+            lookup::Step::Busy => continue,
+            lookup::Step::Done => break,
+            step => panic!("{step:?}"),
+        };
+        for j in 0..n {
+            let address = lookup.reads()[j].0.address;
+            lookup.read(&manifest, j, &sealed[&address], &mut cache);
+        }
+    }
+    let found = (0..keys.len()).filter(|&i| lookup.get(i).is_some()).count();
+    let after = counting_alloc::allocations();
+    assert_eq!(after - before, 0, "allocations during a lookup");
+    assert_eq!(found, keys.len() / 2);
+    assert!(lookup.stats().reads > 2);
 
     // Level 0 holds two parts: a compaction merges them.
     tree.compact(12, &mut set, &manifest).unwrap();

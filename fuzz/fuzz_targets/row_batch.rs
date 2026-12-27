@@ -38,6 +38,7 @@ fn schema(bytes: &[u8]) -> Option<(Vec<Type>, &[u8])> {
         primary_key: vec![(0, Order::Asc)],
         layout: Some(Layout::Row),
         retention: Retention::Forever,
+        time_bucket: None,
     };
     let group = TableGroup {
         name: "g".into(),

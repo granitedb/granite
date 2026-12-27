@@ -181,7 +181,8 @@ impl Segments {
     /// `Tree::beat_install` of every open tree, in bucket order. A shard
     /// runs it for every tree it holds, these and its others, before any
     /// part that reserves. A refusal leaves the trees before it beaten, as
-    /// a shard's other trees would be.
+    /// a shard's other trees would be; it is not called again at the same
+    /// op, and the next interval's beat takes what was left.
     pub fn beat_install(
         &mut self,
         op: u64,
@@ -194,7 +195,9 @@ impl Segments {
         Ok(())
     }
 
-    /// `Tree::beat_reserve` of every open tree, in bucket order.
+    /// `Tree::beat_reserve` of every open tree, in bucket order. A refusal
+    /// leaves the trees before it reserved; it is not called again at the
+    /// same op, and the next interval's beat takes what was left.
     pub fn beat_reserve(
         &mut self,
         op: u64,

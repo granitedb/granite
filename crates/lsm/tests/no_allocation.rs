@@ -190,7 +190,7 @@ fn flush_compaction_and_scan_steps_allocate_nothing() {
             Some(Io::Chunk) => {}
             Some(Io::Read(reference, _)) => {
                 let content = &disk[&reference.address];
-                counted(&mut steps, || tree.compact_read(content)).unwrap();
+                counted(&mut steps, || tree.compact_read(&set, content)).unwrap();
             }
             Some(Io::Write(address, _)) => {
                 let checksum = u128::from(address);

@@ -325,7 +325,7 @@ fn the_slices_of_compaction() {
                     drop(block);
                     let read = shard.store.read(reference, kind).expect("reads back");
                     shard.trees[0]
-                        .compact_read(&read.bytes()[HEADER_SIZE..BLOCK_SIZE])
+                        .compact_read(&shard.store.set, &read.bytes()[HEADER_SIZE..BLOCK_SIZE])
                         .expect("parts of the format");
                 }
                 Some(Io::Write(address, kind)) => {

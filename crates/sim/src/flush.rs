@@ -200,7 +200,7 @@ impl<'a> Shard<'a> {
                     .read(reference, kind)
                     .expect("an input reads back");
                 self.trees[t]
-                    .compact_read(&block.bytes()[HEADER_SIZE..BLOCK_SIZE])
+                    .compact_read(&self.store.set, &block.bytes()[HEADER_SIZE..BLOCK_SIZE])
                     .expect("parts of the format");
                 self.read += 1;
                 Ok(true)

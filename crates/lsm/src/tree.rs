@@ -354,7 +354,9 @@ impl Tree {
     /// write;
     /// `None` once every compaction's blocks are written. Hand the block
     /// read to [`Tree::compact_read`], or the grid's reference to
-    /// [`Tree::compact_written`], before the next step.
+    /// [`Tree::compact_written`], before the next step. After an error the
+    /// compaction cannot go on and the next beat cannot install it: the
+    /// shard stops the replica, as after a failed write.
     pub fn compact_step(
         &mut self,
         set: &mut FreeSet,
@@ -378,11 +380,17 @@ impl Tree {
     }
 
     /// The content of the block the last step asked to read, after its grid
-    /// header, as the grid verified it. A part that breaks the format is
-    /// refused with its error, and the compaction cannot go on.
-    pub fn compact_read(&mut self, content: &[u8]) -> Result<(), granite_columnar::part::Error> {
+    /// header, as the grid verified it, and `set`. A part that breaks the
+    /// format is refused with its error, and the compaction cannot go on:
+    /// the shard stops the replica, as after a failed write, since the next
+    /// beat cannot install the compaction.
+    pub fn compact_read(
+        &mut self,
+        set: &FreeSet,
+        content: &[u8],
+    ) -> Result<(), granite_columnar::part::Error> {
         let i = self.pending.take().expect("a step");
-        self.compactions[i].read(content)
+        self.compactions[i].read(set, content)
     }
 
     /// The block the last step encoded was handed to the grid, which
@@ -654,7 +662,7 @@ pub(crate) mod tests {
                 Some(Io::Read(reference, kind)) => {
                     let (stored, block) = &disk[&reference.address];
                     assert_eq!((*stored, sum(&block[16..])), (kind, reference.checksum));
-                    tree.compact_read(&block[HEADER_SIZE..])
+                    tree.compact_read(set, &block[HEADER_SIZE..])
                         .expect("parts of the format");
                 }
                 Some(Io::Write(address, kind)) => {
@@ -668,6 +676,30 @@ pub(crate) mod tests {
             }
         }
         true
+    }
+
+    /// Every row of `tree` a scan reads from `disk`.
+    pub(crate) fn scan_all(
+        tree: &Tree,
+        manifest: &Manifest,
+        disk: &Disk,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut scan = crate::scan::Scan::new(tree);
+        let all = (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+        scan.start(tree, manifest, all, 0..=u64::MAX);
+        let mut rows = Vec::new();
+        loop {
+            match scan.step(manifest) {
+                crate::scan::Step::Row(k, v) => rows.push((k.to_vec(), v.to_vec())),
+                crate::scan::Step::Read(reference, _) => {
+                    let content = &disk[&reference.address].1[HEADER_SIZE..];
+                    scan.read(manifest, content).unwrap();
+                }
+                crate::scan::Step::Chunk => {}
+                crate::scan::Step::End => return rows,
+                step => panic!("{step:?}"),
+            }
+        }
     }
 
     /// The rows of `part`, read from `disk`, each key and its values
@@ -969,7 +1001,8 @@ pub(crate) mod tests {
     /// keys and values, a clipped input, and a merge whose last output has
     /// one row. A block past a reservation stops the test in
     /// `FreeSet::acquire_reserved`; the test also compares each
-    /// compaction's blocks written with the blocks it reserved.
+    /// compaction's blocks written with the blocks it reserved, and the
+    /// rows a scan reads after the compactions with the flushed parts'.
     #[test]
     fn reservations_hold_every_block_flushes_and_compactions_write() {
         let cases = if cfg!(miri) { 2 } else { 200 };
@@ -1055,6 +1088,17 @@ pub(crate) mod tests {
                 };
                 manifest.add(clipped).unwrap();
             }
+            // Each key's row in the newest part whose range holds it.
+            let mut model = BTreeMap::new();
+            let mut flushed: Vec<Part> = manifest.parts().cloned().collect();
+            flushed.sort_by_key(|p| p.timestamp_max);
+            for part in &flushed {
+                for (k, v) in read(&disk, part) {
+                    if part.key_min <= k && k <= part.key_max {
+                        model.insert(k, v);
+                    }
+                }
+            }
             let mut compacted = 0;
             for op in (26..60).step_by(2) {
                 let available = set.available();
@@ -1071,6 +1115,11 @@ pub(crate) mod tests {
                 tree.beat(op, &mut set, &mut manifest).unwrap();
             }
             assert!(compacted >= 3, "case {case}: {compacted} compactions");
+            let scanned = scan_all(&tree, &manifest, &disk);
+            assert!(
+                scanned == model.into_iter().collect::<Vec<_>>(),
+                "case {case}: the rows"
+            );
             let rows = |p: &Part| {
                 Header::decode(&disk[&p.header.address].1[HEADER_SIZE..])
                     .unwrap()
@@ -1116,7 +1165,7 @@ pub(crate) mod tests {
                 Err(error) => break error,
                 Ok(Some(Io::Read(reference, _))) => {
                     let content = &disk[&reference.address].1[HEADER_SIZE..];
-                    if let Err(error) = tree.compact_read(content) {
+                    if let Err(error) = tree.compact_read(&set, content) {
                         break error;
                     }
                 }

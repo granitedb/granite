@@ -343,7 +343,7 @@ impl Writer {
                     encode_values_with(schema.column(c), values, scratch, chunk)?;
                     header.bytes[usize::from(c)] += (chunk.len() - at) as u64;
                 }
-                let head = 1 + group.iter().map(|&c| schema.column(c).ids()).sum::<usize>();
+                let head = schema.head(g);
                 // The chunk bounds of document 01 section 4.
                 assert!(chunk.len() <= head + *plain);
                 assert!(chunk.len() <= schema.chunk_max(g));
@@ -555,7 +555,7 @@ fn take<'v>(
         }
     }
     let next = o.plain + size;
-    let head = 1 + group.iter().map(|&c| s.column(c).ids()).sum::<usize>();
+    let head = s.head(g);
     let fits = if group.len() == 1 {
         (o.rows as usize) < CHUNK_ROWS_MAX && head + next <= CONTENT_SIZE
     } else {

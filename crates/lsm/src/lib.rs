@@ -2,6 +2,8 @@
 
 pub mod checkpoint;
 pub mod compaction;
+#[cfg(test)]
+mod corrupt_tests;
 pub mod lookup;
 pub mod manifest;
 pub mod memtable;

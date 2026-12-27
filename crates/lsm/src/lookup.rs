@@ -30,7 +30,7 @@ use granite_storage::grid::{BLOCK_SIZE, BlockType, HEADER_SIZE, Reference};
 
 use crate::compaction::parts_bound;
 use crate::manifest::{LEVELS, Manifest};
-use crate::reader::{fixed, key_index, value};
+use crate::reader::{check, fixed, key_index, value};
 use crate::tree::{TS, Tree};
 
 /// Most parts a key's range can be in: every part of level 0 at its bound,
@@ -151,6 +151,7 @@ struct Slot {
 /// Point reads of up to a batch of keys of one tree.
 pub struct Lookup {
     schema: Schema,
+    rows_max: u64,
     batch: usize,
     /// The groups a table row is in, and for each column after `_ts` where
     /// it goes in the row and where its contents wait for the heap.
@@ -240,6 +241,7 @@ impl Lookup {
             epoch: 0,
             corrupt: None,
             stats: Stats::default(),
+            rows_max: tree.rows_max,
             schema,
         }
     }
@@ -567,12 +569,7 @@ impl Lookup {
             let (part, size) = self.candidates[i * CANDIDATES + state.next - 1];
             let slot = &mut self.slots[s];
             slot.header.decode_into(content)?;
-            if slot.header.blocks.len() as u64 + 1 != size / BLOCK_SIZE as u64 {
-                return Err(Error::Corrupt("a header of its manifest entry's size"));
-            }
-            if slot.header.schema != self.schema {
-                return Err(Error::Corrupt("a part of its tree's schema"));
-            }
+            check(&slot.header, size, &self.schema, self.rows_max)?;
             assert_eq!(slot.part, Some(part));
             slot.ready = true;
             self.states[i].stage = Stage::Filter;
@@ -637,7 +634,7 @@ impl Lookup {
             }
             (Want::KeyChunk, Stage::KeyChunk(entry)) => {
                 let chunk = header.chunk(&entry, content)?;
-                match find(chunk, entry.rows, key)? {
+                match find(chunk, entry.rows, key, entry.first > 0)? {
                     Some(r) => self.enter_groups(i, s, entry.first + r)?,
                     None => Stage::Next,
                 }
@@ -782,8 +779,10 @@ impl Lookup {
 const FILTER: Error = Error::Corrupt("a filter block holds its lines");
 const KEY_INDEX: Error = Error::Corrupt("a key index block holds its entries");
 
-/// The row of `key` among a key chunk's `rows` keys, in order.
-fn find(chunk: &[u8], rows: u32, key: &[u8]) -> Result<Option<u64>, Error> {
+/// The row of `key` among a key chunk's `rows` keys, in order. A chunk the
+/// key index led to, `indexed` past the part's first, starts at or below
+/// the key.
+fn find(chunk: &[u8], rows: u32, key: &[u8], indexed: bool) -> Result<Option<u64>, Error> {
     let corrupt = Error::Corrupt("a key chunk holds its keys");
     let mut at = 0;
     for r in 0..rows {
@@ -793,6 +792,9 @@ fn find(chunk: &[u8], rows: u32, key: &[u8]) -> Result<Option<u64>, Error> {
         match k.cmp(key) {
             std::cmp::Ordering::Less => at += 2 + len,
             std::cmp::Ordering::Equal => return Ok(Some(u64::from(r))),
+            std::cmp::Ordering::Greater if indexed && r == 0 => {
+                return Err(Error::Corrupt("a key index names its chunks' first keys"));
+            }
             std::cmp::Ordering::Greater => return Ok(None),
         }
     }

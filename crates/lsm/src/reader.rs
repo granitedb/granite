@@ -47,8 +47,10 @@ enum Pending {
 /// compaction.
 pub(crate) struct Parts {
     pub(crate) parts: Vec<Part>,
-    /// The tree's schema, which every part's header must give.
+    /// The tree's schema and most rows a part, which every part's header
+    /// must keep to.
     schema: Schema,
+    rows_max: u64,
     /// The decoded headers of the last parts opened, part `i` in slot
     /// `i % headers.len()`, and which part each slot holds.
     headers: Vec<Header>,
@@ -75,6 +77,7 @@ impl Parts {
         Parts {
             parts: Vec::with_capacity(parts),
             schema: schema.clone(),
+            rows_max,
             headers: (0..keep)
                 .map(|_| Header::with_capacity(schema, blocks))
                 .collect(),
@@ -138,30 +141,23 @@ impl Parts {
     /// header, as the grid verified it. A header that breaks the format,
     /// such as a minimal part's of document 01 section 3 before T1.3.5, is
     /// refused.
-    pub(crate) fn read(&mut self, content: &[u8]) -> Result<(), Error> {
+    /// Returns the part whose header it was, if it was one.
+    pub(crate) fn read(&mut self, content: &[u8]) -> Result<Option<usize>, Error> {
         match self.pending.take().expect("a read was asked for") {
             Pending::Header(i) => {
                 let slot = i % self.headers.len();
                 self.slots[slot] = None;
                 self.headers[slot].decode_into(content)?;
-                let (header, part) = (&self.headers[slot], &self.parts[i]);
-                // A clipped part's manifest range may hold fewer keys than
-                // its rows, or reach past them: only the size must agree.
-                if header.blocks.len() as u64 + 1
-                    != part.size / granite_storage::grid::BLOCK_SIZE as u64
-                {
-                    return Err(Error::Corrupt("a header of its manifest entry's size"));
-                }
-                if header.schema != self.schema {
-                    return Err(Error::Corrupt("a part of its tree's schema"));
-                }
+                let size = self.parts[i].size;
+                check(&self.headers[slot], size, &self.schema, self.rows_max)?;
                 self.slots[slot] = Some(i);
                 self.opened += 1;
+                return Ok(Some(i));
             }
             Pending::Index(i, b) => fill(&mut self.index, (i, b), content),
             Pending::Data(i, b) => fill(&mut self.data, (i, b), content),
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The content of key index block `j` of part `i`, or the block to
@@ -173,6 +169,29 @@ impl Parts {
             next => Err(next),
         }
     }
+}
+
+/// Refuses a decoded `header` that breaks what its manifest entry and its
+/// tree promise: a part of `size` bytes, of the tree's `schema`, of at
+/// most `rows_max` rows in at most as many chunks as those rows take. A
+/// clipped part's manifest range may hold fewer keys than its rows, or
+/// reach past them: only the size must agree.
+pub(crate) fn check(
+    header: &Header,
+    size: u64,
+    schema: &Schema,
+    rows_max: u64,
+) -> Result<(), Error> {
+    if header.blocks.len() as u64 + 1 != size / granite_storage::grid::BLOCK_SIZE as u64 {
+        return Err(Error::Corrupt("a header of its manifest entry's size"));
+    }
+    if header.schema != *schema {
+        return Err(Error::Corrupt("a part of its tree's schema"));
+    }
+    if header.rows > rows_max || header.entries() > schema.chunks_max(rows_max) {
+        return Err(Error::Corrupt("a part within its tree's rows and chunks"));
+    }
+    Ok(())
 }
 
 fn fill(kept: &mut Kept, at: (usize, u32), content: &[u8]) {
@@ -199,6 +218,12 @@ pub(crate) struct Seq {
     walk: (u64, usize),
     /// The row wanted is the first of entry `k`'s chunk, not yet known.
     entry_start: bool,
+    /// The first row entry `k` must start at, when it was walked onto.
+    follows: Option<u64>,
+    /// In a key chunk: the last key given, and its part and row; each key
+    /// of a part must be above the one before.
+    last: Vec<u8>,
+    last_at: Option<(usize, u64)>,
 }
 
 impl Seq {
@@ -215,12 +240,15 @@ impl Seq {
             starts: Vec::with_capacity(columns),
             walk: (0, 0),
             entry_start: false,
+            follows: None,
+            last: Vec::with_capacity(if columns == 0 { KEY_SIZE_MAX } else { 0 }),
+            last_at: None,
         }
     }
 
     /// Forgets the chunk loaded: its part's index now names another part.
     pub(crate) fn reset(&mut self) {
-        self.loaded = None;
+        (self.loaded, self.last_at) = (None, None);
     }
 
     /// Reads sequence `seq` from now on, at row `ordinal` of part `part`,
@@ -232,7 +260,7 @@ impl Seq {
         }
         (self.seq, self.part, self.ordinal, self.entry_start) = (seq, part, ordinal, false);
         if let Some(k) = k {
-            self.k = k;
+            (self.k, self.follows) = (k, None);
         } else if self.loaded.is_none() {
             self.k = u64::MAX;
         }
@@ -310,13 +338,21 @@ impl Seq {
             }
             let header = parts.header(i);
             let entry = header.entry(self.k, &parts.index.bytes)?;
-            if entry.first > self.ordinal {
+            // A sequence's chunks start at row 0 and follow each other,
+            // with no gap and no overlap.
+            let follows = if self.k == base {
+                Some(0)
+            } else {
+                self.follows
+            };
+            if entry.first > self.ordinal || follows.is_some_and(|f| entry.first != f) {
                 return Err(Error::Corrupt("chunks follow each other"));
             }
-            if self.ordinal < entry.first + u64::from(entry.rows) {
+            let end = entry.first + u64::from(entry.rows);
+            if self.ordinal < end {
                 break entry;
             }
-            self.k += 1;
+            (self.k, self.follows) = (self.k + 1, Some(end));
         };
         if let next @ Next::Read(..) = parts.block(i, entry.block, true) {
             return Ok(next);
@@ -360,7 +396,20 @@ impl Seq {
         }
         let n = len(at)?;
         self.walk = (row, at);
-        Ok(&self.bytes[at + 2..at + 2 + n])
+        let key = &self.bytes[at + 2..at + 2 + n];
+        let here = (self.part, self.ordinal);
+        if self.last_at != Some(here) {
+            let after = self
+                .last_at
+                .is_some_and(|(p, r)| p == self.part && r < self.ordinal);
+            if after && key <= &self.last[..] {
+                return Err(Error::Corrupt("a part's keys ascend"));
+            }
+            self.last.clear();
+            self.last.extend_from_slice(key);
+            self.last_at = Some(here);
+        }
+        Ok(key)
     }
 
     /// The values of column `j` of the group, in a group chunk made ready,
@@ -446,6 +495,9 @@ pub(crate) struct Source {
     state: State,
     target: Vec<u8>,
     open: bool,
+    /// The part was entered through its key index at a chunk past its
+    /// first, whose first key must then be at or below the target.
+    indexed: bool,
     keys: Seq,
     groups: Vec<Seq>,
     /// The row at the source's place, assembled once its chunks are ready,
@@ -488,6 +540,7 @@ impl Source {
             state: State::Row,
             target: Vec::with_capacity(KEY_SIZE_MAX),
             open: false,
+            indexed: false,
             keys: Seq::new(granite_columnar::part::TARGET, 0),
             groups,
             key: Vec::with_capacity(KEY_SIZE_MAX),
@@ -629,7 +682,7 @@ impl Source {
                 return Err(CORRUPT);
             }
             self.keys.seek_entry(0, i, u64::from(candidate));
-            self.state = State::Skip;
+            (self.state, self.indexed) = (State::Skip, candidate > 0);
             // One block of work a step: the key chunk loads on the next.
             return Ok(Some(Next::Chunk));
         }
@@ -645,6 +698,9 @@ impl Source {
             let (target, open) = (&self.target, self.open);
             let ordinal = self.keys.ordinal;
             let key = self.keys.key()?;
+            if std::mem::take(&mut self.indexed) && key > &target[..] {
+                return Err(Error::Corrupt("a key index names its chunks' first keys"));
+            }
             if self.state == State::Skip && (key < &target[..] || (open && key == &target[..])) {
                 self.keys.advance();
                 continue;
@@ -737,7 +793,7 @@ impl Source {
 
     /// Hands the block asked for to the parts.
     pub(crate) fn read(&mut self, content: &[u8]) -> Result<(), Error> {
-        self.parts.read(content)
+        self.parts.read(content).map(|_| ())
     }
 }
 

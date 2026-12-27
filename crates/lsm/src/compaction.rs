@@ -224,8 +224,6 @@ pub struct Compaction {
     inputs: Vec<Part>,
     sides: [Side; 2],
     reservation: Option<Reservation>,
-    /// Every block of the inputs, released when the compaction is installed.
-    blocks: Vec<u64>,
     writer: Writer,
     /// The order of the output part's rows, and how far a group's pass has
     /// followed it.
@@ -248,7 +246,6 @@ impl Compaction {
     /// `rows_max` rows.
     pub fn new(tree: u32, schema: &Schema, rows_max: u64) -> Compaction {
         let parts = inputs_max(0).max(inputs_max(1));
-        let blocks = schema.blocks_max(rows_max) as usize;
         let bound: usize = schema.columns.iter().map(|t| t.bound() as usize).sum();
         Compaction {
             tree,
@@ -265,7 +262,6 @@ impl Compaction {
                 Side::new(schema, rows_max, parts),
             ],
             reservation: None,
-            blocks: Vec::with_capacity(parts * (blocks + 1)),
             writer: Writer::new(schema.clone(), rows_max),
             // Each input row, and each input part left.
             record: Vec::with_capacity(parts * (rows_max as usize + 1)),
@@ -311,10 +307,12 @@ impl Compaction {
             self.tree
         );
         let blocks = self.writer.schema().blocks_max(self.rows_max) + 1;
+        // A part of fewer blocks than a part of format 5 takes, such as a
+        // minimal part of older trees, is refused when its header is read.
         for input in &self.inputs {
             assert!(
                 input.size.is_multiple_of(BLOCK_SIZE as u64)
-                    && (5..=blocks).contains(&(input.size / BLOCK_SIZE as u64)),
+                    && (1..=blocks).contains(&(input.size / BLOCK_SIZE as u64)),
                 "a part of at most {} rows",
                 self.rows_max
             );
@@ -328,7 +326,7 @@ impl Compaction {
         let data: u64 = self
             .inputs
             .iter()
-            .map(|p| p.size / BLOCK_SIZE as u64 - 4)
+            .map(|p| (p.size / BLOCK_SIZE as u64).saturating_sub(4))
             .sum();
         let rows = count * self.rows_max;
         let plain = data * CONTENT_SIZE as u64 + rows * schema.width() as u64;
@@ -337,7 +335,6 @@ impl Compaction {
         let [upper, lower] = &mut self.sides;
         upper.start(&self.inputs[..1]);
         lower.start(&self.inputs[1..]);
-        self.blocks.clear();
         self.outputs.clear();
         self.keys.clear();
         self.record.clear();
@@ -515,12 +512,22 @@ impl Compaction {
 
     /// The content of the block the last step asked to read, after its grid
     /// header, as the grid verified it. A header that breaks the format is
-    /// refused.
-    pub fn read(&mut self, content: &[u8]) -> Result<(), Error> {
+    /// refused, and so is one that names a block outside the grid or one
+    /// `set` does not hold: the install releases every block a header
+    /// names, the filter and key index blocks unread.
+    pub fn read(&mut self, set: &FreeSet, content: &[u8]) -> Result<(), Error> {
         let Some(Pending::Read(s)) = self.pending.take() else {
             panic!("a read was asked for");
         };
-        self.sides[s].parts.read(content)
+        let parts = &mut self.sides[s].parts;
+        if let Some(i) = parts.read(content)? {
+            let grid = set.grid().blocks();
+            let held = |a: u64| (1..=grid).contains(&a) && set.is_acquired(a);
+            if !parts.header(i).blocks.iter().all(|r| held(r.address)) {
+                return Err(Error::Corrupt("a part's blocks are its own"));
+            }
+        }
+        Ok(())
     }
 
     /// The block the last step encoded was handed to the grid, which
@@ -578,16 +585,15 @@ impl Compaction {
     /// reservation.
     pub fn install(&mut self, set: &mut FreeSet, manifest: &mut Manifest) {
         assert!(self.active && self.finished, "every block is written");
-        self.blocks.clear();
-        for side in &self.sides {
-            for i in 0..side.parts.len() {
-                self.blocks.push(side.parts.parts[i].header.address);
-                let header = side.parts.header(i);
-                self.blocks.extend(header.blocks.iter().map(|r| r.address));
-            }
-        }
+        let headers = self.sides.iter().flat_map(|side| {
+            (0..side.parts.len()).map(|i| (side.parts.parts[i].header, side.parts.header(i)))
+        });
+        let named: u64 = headers
+            .clone()
+            .map(|(_, h)| 1 + h.blocks.len() as u64)
+            .sum();
         let blocks: u64 = self.inputs.iter().map(|p| p.size / BLOCK_SIZE as u64).sum();
-        assert_eq!(self.blocks.len() as u64, blocks, "every input block");
+        assert_eq!(named, blocks, "every input block");
         assert!(
             self.outputs.len() <= self.inputs.len(),
             "no more parts out than in"
@@ -595,8 +601,9 @@ impl Compaction {
         for part in &self.inputs {
             manifest.remove(part);
         }
-        for &block in &self.blocks {
-            set.release(block);
+        for (reference, header) in headers {
+            set.release(reference.address);
+            header.blocks.iter().for_each(|r| set.release(r.address));
         }
         let mut at = 0;
         for mut part in self.outputs.drain(..) {

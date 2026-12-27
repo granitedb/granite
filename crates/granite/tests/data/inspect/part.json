@@ -6,8 +6,8 @@
     "manifest_entry": {
       "tree": 0,
       "level": 0,
-      "header_address": 43,
-      "header_checksum": "75708315143e4cf1d884988101dffc60",
+      "header_address": 37,
+      "header_checksum": "3fcbac31cc135e6e7b06a5b3f42446cc",
       "key_min": "000000000000000e",
       "key_max": "0000000000000019",
       "timestamp_min": 14,
@@ -48,25 +48,25 @@
       {
         "index": 0,
         "kind": "data",
-        "address": 39,
+        "address": 33,
         "checksum": "91a6283ec173d9c9676ebd7800a9ba69"
       },
       {
         "index": 1,
         "kind": "key index",
-        "address": 40,
+        "address": 34,
         "checksum": "307f4027ee237a089a2d0d723b59d876"
       },
       {
         "index": 2,
         "kind": "ordinal index",
-        "address": 41,
+        "address": 35,
         "checksum": "97a5e78447f5e6595cc20dd210ba2ba9"
       },
       {
         "index": 3,
         "kind": "filter",
-        "address": 42,
+        "address": 36,
         "checksum": "0966bb0afbefd8c376a3cbd10f3f1add"
       }
     ],

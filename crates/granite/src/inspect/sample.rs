@@ -380,8 +380,13 @@ pub fn generate() -> Image {
         }
         if op.is_multiple_of(INTERVAL) {
             writer.flush();
+            // Every tree gives its reservations back before any reserves.
             for tree in &mut writer.trees {
-                tree.beat(op, &mut writer.set, &mut writer.manifest)
+                tree.beat_install(op, &mut writer.set, &mut writer.manifest)
+                    .expect("room");
+            }
+            for tree in &mut writer.trees {
+                tree.beat_reserve(op, &mut writer.set, &writer.manifest)
                     .expect("room");
             }
         }

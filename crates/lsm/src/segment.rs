@@ -165,16 +165,44 @@ impl Segments {
         (self.trees[slot].insert(key, value, timestamp)).map_err(|memtable::Full| Refused::Full)
     }
 
-    /// `Tree::beat` of every open tree, in bucket order. A refusal leaves
-    /// the trees before it beaten, as a shard's other trees would be.
+    /// `Tree::beat` of every open tree, in bucket order, for segments alone
+    /// in their free set: [`Segments::beat_install`], then
+    /// [`Segments::beat_reserve`].
     pub fn beat(
         &mut self,
         op: u64,
         set: &mut FreeSet,
         manifest: &mut Manifest,
     ) -> Result<(), tree::Refused> {
+        self.beat_install(op, set, manifest)?;
+        self.beat_reserve(op, set, manifest)
+    }
+
+    /// `Tree::beat_install` of every open tree, in bucket order. A shard
+    /// runs it for every tree it holds, these and its others, before any
+    /// part that reserves. A refusal leaves the trees before it beaten, as
+    /// a shard's other trees would be.
+    pub fn beat_install(
+        &mut self,
+        op: u64,
+        set: &mut FreeSet,
+        manifest: &mut Manifest,
+    ) -> Result<(), tree::Refused> {
         for &slot in self.open.values() {
-            self.trees[slot].beat(op, set, manifest)?;
+            self.trees[slot].beat_install(op, set, manifest)?;
+        }
+        Ok(())
+    }
+
+    /// `Tree::beat_reserve` of every open tree, in bucket order.
+    pub fn beat_reserve(
+        &mut self,
+        op: u64,
+        set: &mut FreeSet,
+        manifest: &Manifest,
+    ) -> Result<(), tree::Refused> {
+        for &slot in self.open.values() {
+            self.trees[slot].beat_reserve(op, set, manifest)?;
         }
         Ok(())
     }

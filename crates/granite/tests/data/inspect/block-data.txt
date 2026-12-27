@@ -1,10 +1,10 @@
 output_version: 1
 command: block
 block:
-  address: 39
-  offset: 1079246848
+  address: 33
+  offset: 1078460416
   acquired_in_free_set: true
-  owner: block 0 of part 43 (tree 0, level 0)
+  owner: block 0 of part 37 (tree 0, level 0)
   type: 5
   expected_checksum: 91a6283ec173d9c9676ebd7800a9ba69
   verification: ok

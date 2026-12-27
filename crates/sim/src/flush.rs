@@ -344,8 +344,13 @@ impl<'a> Shard<'a> {
             let waited = self.store.wait();
             self.note(from);
             waited?;
+            // Every tree gives its reservations back before any reserves.
             for tree in &mut self.trees {
-                tree.beat(op, &mut self.store.set, &mut self.manifest)
+                tree.beat_install(op, &mut self.store.set, &mut self.manifest)
+                    .expect("room");
+            }
+            for tree in &mut self.trees {
+                tree.beat_reserve(op, &mut self.store.set, &mut self.manifest)
                     .expect("room");
             }
         }

@@ -1,10 +1,10 @@
 output_version: 1
 command: block
 block:
-  address: 24
-  offset: 1077280768
+  address: 44
+  offset: 1079902208
   acquired_in_free_set: true
   owner: free set block 0
   type: 2
-  expected_checksum: 91c70ce96b53271b2c7599d26bcda498
+  expected_checksum: 7793fe1296b344543dc9c97762499b50
   verification: ok

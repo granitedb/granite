@@ -249,12 +249,31 @@ impl Tree {
         }
     }
 
-    /// The beat at `op`, after its writes: at the end of each half
-    /// interval, installs the half's compactions, whose steps must all have
-    /// run and whose writes must have completed; on every `interval`-th op, then finishes the last flush, whose
-    /// steps must all have run too, and starts the next, unless the mutable
-    /// memtable is empty. Call [`Tree::compact`] after it.
+    /// The beat at `op`, after its writes, of a tree alone in its free
+    /// set: [`Tree::beat_install`], then [`Tree::beat_reserve`]. Call
+    /// [`Tree::compact`] after it.
     pub fn beat(
+        &mut self,
+        op: u64,
+        set: &mut FreeSet,
+        manifest: &mut Manifest,
+    ) -> Result<(), Refused> {
+        self.beat_install(op, set, manifest)?;
+        self.beat_reserve(op, set, manifest)
+    }
+
+    /// The first part of the beat at `op`, after its writes: at the end of
+    /// each half interval, installs the half's compactions, whose steps
+    /// must all have run and whose writes must have completed; on every
+    /// `interval`-th op, then finishes the last flush, whose steps must all
+    /// have run too. Each gives back its reservation. Trees that share a
+    /// free set all run this part before any runs [`Tree::beat_reserve`]:
+    /// the set's reservation cursor goes back to its first block only once
+    /// no reservation is left, so a tree that reserved while another still
+    /// held its own would move the cursor on by every reservation of the
+    /// trees until the checkpoint, and reach the grid's end with blocks
+    /// free before it (document 01 section 3, Flush).
+    pub fn beat_install(
         &mut self,
         op: u64,
         set: &mut FreeSet,
@@ -271,7 +290,21 @@ impl Tree {
             return Ok(());
         }
         self.finish(set, manifest)
-            .map_err(|manifest::Full| Refused::ManifestFull)?;
+            .map_err(|manifest::Full| Refused::ManifestFull)
+    }
+
+    /// The second part of the beat at `op`: on every `interval`-th op,
+    /// starts the next flush, reserving its blocks, unless the mutable
+    /// memtable is empty.
+    pub fn beat_reserve(
+        &mut self,
+        op: u64,
+        set: &mut FreeSet,
+        manifest: &Manifest,
+    ) -> Result<(), Refused> {
+        if !op.is_multiple_of(self.interval) {
+            return Ok(());
+        }
         self.freeze(op, set, manifest)
             .map_err(|NoSpace| Refused::NoSpace)
     }
@@ -1048,6 +1081,87 @@ pub(crate) mod tests {
                 case % 3 == 0 || single,
                 "case {case}: a merge's last output of one row"
             );
+        }
+    }
+
+    /// Two trees sharing a free set of `free` blocks, each taking 2 rows
+    /// an op of 64 keys into parts of 8 rows, flushing and compacting at
+    /// every beat, with a checkpoint of the free set every 30 intervals;
+    /// each beat in two parts across the trees when `split`, else whole,
+    /// tree by tree. Returns the op of a refusal, if any in `ops` ops, and
+    /// the most blocks one interval reserved.
+    fn two_trees(free: u64, ops: u64, split: bool) -> (Option<u64>, u64) {
+        let mut trees = [0, 1].map(|id| test_tree(id, 1_000_000, 8));
+        let mut set = free_set();
+        while set.free() > free {
+            set.acquire().unwrap();
+        }
+        let (mut manifest, mut disk) = (Manifest::new(1_000), Disk::new());
+        let mut most = 0;
+        for op in 1..=ops {
+            for (t, tree) in trees.iter_mut().enumerate() {
+                for i in 0..2 {
+                    let key = ((op * 2 + i) % 64 * 2 + t as u64).to_be_bytes();
+                    tree.insert(&key, &encoded(&[op as u8; 100]), op).unwrap();
+                }
+            }
+            if !op.is_multiple_of(INTERVAL / 2) {
+                continue;
+            }
+            for tree in &mut trees {
+                drive(tree, &mut set, &mut disk, u64::MAX);
+                compact(tree, &mut set, &mut disk, u64::MAX);
+            }
+            let mut refused = None;
+            let available = set.available();
+            if split {
+                for tree in &mut trees {
+                    tree.beat_install(op, &mut set, &mut manifest).unwrap();
+                }
+                for tree in &mut trees {
+                    refused = refused.or(tree.beat_reserve(op, &mut set, &manifest).err());
+                }
+            } else {
+                for tree in &mut trees {
+                    refused = refused.or(tree.beat(op, &mut set, &mut manifest).err());
+                }
+            }
+            if op.is_multiple_of(30 * INTERVAL) && refused.is_none() {
+                for tree in &mut trees {
+                    drive(tree, &mut set, &mut disk, u64::MAX);
+                    tree.finish(&mut set, &mut manifest).unwrap();
+                }
+                set.checkpoint();
+                set.checkpoint_durable();
+                disk.retain(|&address, _| set.is_acquired(address));
+            }
+            for tree in &mut trees {
+                let compacted = tree.compact(op, &mut set, &manifest);
+                refused = refused.or(compacted.err().map(|NoSpace| Refused::NoSpace));
+            }
+            if refused.is_some() {
+                return (Some(op), most);
+            }
+            if op.is_multiple_of(INTERVAL) {
+                most = most.max(available.saturating_sub(set.available()));
+            }
+        }
+        (None, most)
+    }
+
+    #[test]
+    fn trees_sharing_a_free_set_give_back_reservations_before_any_reserves() {
+        // Room for any interval's reservations many times over, not for a
+        // checkpoint interval's: the cursor must go back at every beat.
+        let ops = if cfg!(miri) { 16 } else { 4 * 30 * INTERVAL };
+        let (refused, most) = two_trees(1_400, ops, true);
+        assert_eq!(refused, None, "an interval reserved at most {most} blocks");
+        assert!(most <= 200, "{most} blocks");
+        if !cfg!(miri) {
+            // Tree by tree, the second tree's reservation is held while the
+            // first reserves, and the cursor runs to the grid's end.
+            let (refused, _) = two_trees(1_400, 30 * INTERVAL, false);
+            assert!(refused.is_some_and(|op| op < 30 * INTERVAL), "{refused:?}");
         }
     }
 

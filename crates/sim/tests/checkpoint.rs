@@ -196,9 +196,13 @@ fn at_the_grid_limit_the_next_write_that_needs_a_block_gets_no_space() {
         }
         if op.is_multiple_of(INTERVAL) {
             shard.flush().unwrap();
+            for tree in &mut shard.trees {
+                (tree.beat_install(op, &mut shard.store.set, &mut shard.manifest))
+                    .expect("the manifest has room");
+            }
             for t in 0..shard.trees.len() {
                 let tree = &mut shard.trees[t];
-                match tree.beat(op, &mut shard.store.set, &mut shard.manifest) {
+                match tree.beat_reserve(op, &mut shard.store.set, &mut shard.manifest) {
                     Ok(()) => {}
                     Err(Refused::NoSpace) => refused = Some(op),
                     Err(Refused::ManifestFull) => panic!("the manifest has room"),
@@ -256,8 +260,11 @@ fn at_the_grid_limit_the_next_write_that_needs_a_block_gets_no_space() {
     shard.flush().unwrap();
     let mut again = false;
     for tree in &mut shard.trees {
-        again |=
-            tree.beat(refused, &mut shard.store.set, &mut shard.manifest) == Err(Refused::NoSpace);
+        (tree.beat_install(refused, &mut shard.store.set, &mut shard.manifest)).unwrap();
+    }
+    for tree in &mut shard.trees {
+        again |= tree.beat_reserve(refused, &mut shard.store.set, &mut shard.manifest)
+            == Err(Refused::NoSpace);
     }
     assert!(again, "still at the limit");
     read_all(&mut shard, &mut Reader::default(), &models);

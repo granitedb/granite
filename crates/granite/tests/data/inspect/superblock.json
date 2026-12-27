@@ -13,12 +13,12 @@
       "commit_op": 16,
       "checkpoint_op": 16,
       "manifest": {
-        "address": 23,
-        "checksum": "742c98b03d36af5a8af23d0ab89acd47"
+        "address": 43,
+        "checksum": "73421a0ad6fd534ebe3ee1442ca100dd"
       },
       "free_set": {
-        "address": 24,
-        "checksum": "91c70ce96b53271b2c7599d26bcda498"
+        "address": 44,
+        "checksum": "7793fe1296b344543dc9c97762499b50"
       },
       "client_sessions": {
         "address": 0,

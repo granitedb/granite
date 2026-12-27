@@ -26,7 +26,7 @@ use granite_lsm::compaction::{Io, parts_bound};
 use granite_lsm::manifest::{KEY_SIZE_MAX, LEVELS, Manifest};
 use granite_sim::Faults;
 use granite_sim::compaction::{INTERVAL, KEYS, SHAPE, rows};
-use granite_sim::flush::{CAPACITY, Reader, Rows, Shape, Shard, TREES, model_range};
+use granite_sim::flush::{CAPACITY, Reader, Rows, Shape, Shard, TREES, VALUE_MAX, model_range};
 use granite_sim::manifest::{PARTS_MAX, Store, draw};
 use granite_storage::grid::{BLOCK_SIZE, BlockType, HEADER_SIZE};
 
@@ -140,14 +140,15 @@ fn workload_rows(workload: u64, op: u64) -> Vec<(usize, Vec<u8>, Vec<u8>)> {
 /// Runs `ops` ops of `workload` on a fresh disk, with `latency` (in
 /// millionths of the disk's operations) and `reads` reads of random part
 /// headers after each op, and returns the whole-file hash at every
-/// checkpoint and the blocks written.
+/// checkpoint, the blocks written and the fewest blocks available after an
+/// op (free, outside reservations, beyond the next checkpoint's encoding).
 fn instance(
     workload: u64,
     ops: u64,
     latency: u32,
     reads: u64,
     pool: &MessagePool,
-) -> (Vec<u128>, u64) {
+) -> (Vec<u128>, u64, u64) {
     let faults = Faults {
         latency,
         latency_max: if latency > 0 { 40_000 } else { 0 },
@@ -160,11 +161,12 @@ fn instance(
         IDENTITY,
     );
     let mut load = SplitMix64(workload ^ u64::from(latency));
-    let mut hashes = Vec::new();
+    let (mut hashes, mut fewest) = (Vec::new(), u64::MAX);
     for op in 1..=ops {
         shard
             .apply(workload, op, &workload_rows(workload, op))
             .unwrap();
+        fewest = fewest.min(shard.store.set.available());
         for _ in 0..reads {
             let len = shard.manifest.len();
             if len > 0 {
@@ -183,7 +185,7 @@ fn instance(
             hashes.push(shard.store.disk.hash());
         }
     }
-    (hashes, shard.written)
+    (hashes, shard.written, fewest)
 }
 
 /// Two instances fed the same ops have byte-identical data files at every
@@ -206,8 +208,8 @@ fn two_instances_have_byte_identical_files_at_every_checkpoint() {
     let pool = MessagePool::new(20);
     for workload in first..first + count {
         let start = Instant::now();
-        let (hashes, written) = instance(workload, ops, 0, 0, &pool);
-        let (other, _) = instance(workload, ops, 330_000, 3, &pool);
+        let (hashes, written, fewest) = instance(workload, ops, 0, 0, &pool);
+        let (other, _, _) = instance(workload, ops, 330_000, 3, &pool);
         assert_eq!(hashes.len() as u64, ops / IDENTITY.checkpoint);
         if let Some(at) = (0..hashes.len()).find(|&i| hashes[i] != other[i]) {
             panic!(
@@ -216,7 +218,8 @@ fn two_instances_have_byte_identical_files_at_every_checkpoint() {
             );
         }
         println!(
-            "workload {workload}: {ops} ops, {} checkpoints identical, {written} blocks written, {:.0} s",
+            "workload {workload}: {ops} ops, {} checkpoints identical, {written} blocks written, \
+             at fewest {fewest} blocks available, {:.0} s",
             hashes.len(),
             start.elapsed().as_secs_f64()
         );
@@ -238,7 +241,7 @@ fn worst_row(random: &mut SplitMix64, op: u64) -> Vec<(usize, Vec<u8>, Vec<u8>)>
     let mut key = (random.next_u64() % WORST_KEYS).to_be_bytes().to_vec();
     key.resize(KEY_SIZE_MAX, 0);
     let mut value = op.to_le_bytes().to_vec();
-    value.resize(FORMAT.row_size_max as usize, op as u8);
+    value.resize(VALUE_MAX as usize, op as u8);
     vec![(0, key, value)]
 }
 
@@ -256,7 +259,7 @@ fn no_level_passes_its_bound_under_the_worst_case_workload() {
     let mut random = SplitMix64(0x0057_0125);
     let mut most = [0usize; LEVELS as usize];
     let start = Instant::now();
-    let row = KEY_SIZE_MAX as u64 + FORMAT.row_size_max;
+    let row = KEY_SIZE_MAX as u64 + u64::from(VALUE_MAX);
     for op in 1..=ops {
         shard.apply(1, op, &worst_row(&mut random, op)).unwrap();
         if !op.is_multiple_of(WORST.checkpoint) {
@@ -312,12 +315,15 @@ fn the_slices_of_compaction() {
             let bytes = &mut block.bytes_mut().expect("unshared")[..BLOCK_SIZE];
             let io = shard.trees[0].compact_step(&mut shard.store.set, bytes);
             let step = start.elapsed().as_nanos() as u64;
-            match io {
+            match io.expect("parts of the format") {
                 None => break,
+                Some(Io::Chunk) => {}
                 Some(Io::Read(reference, kind)) => {
                     drop(block);
                     let read = shard.store.read(reference, kind).expect("reads back");
-                    shard.trees[0].compact_read(&read.bytes()[HEADER_SIZE..BLOCK_SIZE]);
+                    shard.trees[0]
+                        .compact_read(&read.bytes()[HEADER_SIZE..BLOCK_SIZE])
+                        .expect("parts of the format");
                 }
                 Some(Io::Write(address, kind)) => {
                     let reference = shard.store.write(address, kind, block).expect("no crash");

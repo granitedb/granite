@@ -16,11 +16,14 @@ use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::ops::RangeBounds;
 
 use granite_base::constants::FORMAT;
+use granite_columnar::codec::{Kind, Type};
+use granite_columnar::part::{Header, Layout, Schema};
 use granite_io::memory::SplitMix64;
+use granite_lsm::compaction::Io;
 use granite_lsm::manifest::{Manifest, Part};
-use granite_lsm::part::{self, DATA_BLOCKS_MAX};
+use granite_lsm::part;
 use granite_lsm::scan::{Scan, Step};
-use granite_lsm::tree::Tree;
+use granite_lsm::tree::{Tree, rows_limit};
 use granite_storage::free_set::FreeSet;
 use granite_storage::grid::{self, BLOCK_SIZE, BlockType, HEADER_SIZE, ReadError, Reference};
 use granite_storage::growth::GridSize;
@@ -44,6 +47,44 @@ const SKIP: usize = if cfg!(miri) { 64 } else { 5_000 };
 /// a block's index and row count read as 2^40 when both are 0 and 1.
 fn base(j: u64) -> u64 {
     0x5a5a_5a5a_0000_0000 | (j + 1) << 24
+}
+
+/// The schema of the tests' trees: one Bytes column, of the longest rows
+/// [`build`] writes.
+fn schema() -> Schema {
+    let bytes = Type {
+        kind: Kind::Bytes(60_000),
+        nullable: false,
+    };
+    Schema::new(0, &[bytes], Layout::Row)
+}
+
+/// The row of [`schema`] whose column holds `raw`.
+fn encoded(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    schema().table_row(&[Some(raw)], &mut out);
+    out
+}
+
+/// A tree of rows of [`schema`] with memtables of `capacity` bytes.
+fn new_tree(id: u32, capacity: u32) -> Tree {
+    Tree::new(id, schema(), capacity, 4, rows_limit(&schema()))
+}
+
+/// Writes the flush of `tree` to `disk`, block by block.
+fn flush(tree: &mut Tree, set: &mut FreeSet, disk: &mut Disk) {
+    loop {
+        let mut block = vec![0; BLOCK_SIZE];
+        match tree.step(set, &mut block) {
+            None => return,
+            Some(Io::Chunk) => {}
+            Some(Io::Write(address, kind)) => {
+                let reference = disk.write(address, kind, block);
+                tree.written(reference);
+            }
+            Some(Io::Read(..)) => unreachable!("a flush reads nothing"),
+        }
+    }
 }
 
 /// The grid zone of a test: whole blocks by address.
@@ -89,7 +130,7 @@ fn build(random: &mut SplitMix64, disk: &mut Disk, tree: u32, op: u64) -> (Tree,
     for _ in 0..SKIP {
         set.acquire().unwrap();
     }
-    let mut tree = Tree::new(tree, CAPACITY, 4, DATA_BLOCKS_MAX as u64);
+    let mut tree = new_tree(tree, CAPACITY);
     let long = !cfg!(miri) && random.next_u64().is_multiple_of(4);
     let count = if long {
         1 + random.next_u64() % 12
@@ -105,29 +146,21 @@ fn build(random: &mut SplitMix64, disk: &mut Disk, tree: u32, op: u64) -> (Tree,
             1 + random.next_u64() % 300
         };
         let value = vec![0x20 + (random.next_u64() % 224) as u8; length as usize];
-        tree.insert(&key, &value, op).unwrap();
+        tree.insert(&key, &encoded(&value), op).unwrap();
         rows.insert(key, value);
     }
     let mut manifest = Manifest::new(1);
     tree.beat(op, &mut set, &mut manifest).unwrap();
-    loop {
-        let mut block = vec![0; BLOCK_SIZE];
-        let Some((address, kind)) = tree.step(&mut set, &mut block) else {
-            break;
-        };
-        let reference = disk.write(address, kind, block);
-        tree.written(reference);
-    }
+    flush(&mut tree, &mut set, disk);
     tree.beat(op + 4, &mut set, &mut manifest).unwrap();
     let part = manifest.parts().next().unwrap().clone();
     (tree, part, rows)
 }
 
-/// The data blocks of `part`, read from `disk`.
+/// The blocks of `part` but its header, read from `disk`.
 fn data(disk: &mut Disk, part: &Part) -> Vec<Reference> {
-    part::header(disk.read(part.header, BlockType::PartHeader))
-        .1
-        .collect()
+    let header = Header::decode(disk.read(part.header, BlockType::PartHeader));
+    header.expect("a part header").blocks
 }
 
 /// Copies `part` to the addresses from `base` on, its data blocks byte for
@@ -146,7 +179,7 @@ fn relocate(disk: &mut Disk, part: &Part, base: u64, level: u8, min: &[u8], max:
     }
     let mut header = vec![0; BLOCK_SIZE];
     header[HEADER_SIZE..].copy_from_slice(disk.read(part.header, BlockType::PartHeader));
-    part::relocate(&mut header[HEADER_SIZE..], &addresses);
+    part::relocate(&mut header[HEADER_SIZE..], &addresses).expect("a part header");
     Part {
         level,
         key_min: min.to_vec(),
@@ -168,7 +201,10 @@ fn scan(
     let mut found = Found::new();
     loop {
         match scan.step(manifest) {
-            Step::Row(key, value) => found.push((key.to_vec(), value.to_vec())),
+            // The column's value, after its slot.
+            Step::Row(key, value) => found.push((key.to_vec(), value[8..].to_vec())),
+            Step::Chunk => {}
+            Step::Corrupt(error) => panic!("a part of the format: {error:?}"),
             Step::Read(reference, kind) => scan
                 .read(manifest, disk.read(reference, kind))
                 .expect("no checkpoint"),
@@ -386,30 +422,24 @@ fn a_block_of_another_part_fails_verification_even_with_the_same_index() {
 /// swapped fails verification at both.
 #[test]
 fn swapped_blocks_of_one_part_fail_verification() {
-    // Three rows of 60,000 bytes take two data blocks, and a memtable of
-    // 200,000 bytes, more than CAPACITY under Miri.
-    let mut tree = Tree::new(0, 200_000, 4, DATA_BLOCKS_MAX as u64);
+    // Three rows of 60,000 bytes take two data blocks, a chunk of each but
+    // the key chunk, and a memtable of 200,000 bytes, more than CAPACITY
+    // under Miri.
+    let mut tree = new_tree(0, 200_000);
     let mut set = FreeSet::new(GridSize::new(0, FORMAT.grid_growth_step));
     set.grown();
     let mut manifest = Manifest::new(1);
     for key in [b"a", b"b", b"c"] {
-        tree.insert(key, &[0x41; 60_000], 1).unwrap();
+        tree.insert(key, &encoded(&[0x41; 60_000]), 1).unwrap();
     }
     tree.beat(4, &mut set, &mut manifest).unwrap();
     let mut disk = Disk::default();
-    let mut block = vec![0; BLOCK_SIZE];
-    while let Some((address, kind)) = tree.step(&mut set, &mut block) {
-        let reference = disk.write(
-            address,
-            kind,
-            std::mem::replace(&mut block, vec![0; BLOCK_SIZE]),
-        );
-        tree.written(reference);
-    }
+    flush(&mut tree, &mut set, &mut disk);
     tree.beat(8, &mut set, &mut manifest).unwrap();
     let part = manifest.parts().next().unwrap().clone();
     let data = data(&mut disk, &part);
-    assert_eq!(data.len(), 2);
+    let header = Header::decode(disk.read(part.header, BlockType::PartHeader)).unwrap();
+    assert_eq!(header.data_blocks, 2);
     let [first, second] = [0, 1].map(|i| disk.blocks[&data[i].address].clone());
     assert_eq!(first[16..24], second[16..24], "one part id");
     assert_eq!(

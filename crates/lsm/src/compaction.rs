@@ -2,27 +2,36 @@
 //! merged with the parts of level N+1 that overlap it, written as new parts
 //! of level N+1.
 //!
-//! It does no I/O. [`Compaction::step`] asks for one input block to read or
-//! hands out one output block to write, so a step copies at most one block
-//! of rows. The input parts are read in key order through two sources, the
-//! part of level N and the parts of level N+1; on equal keys the row of
-//! level N, the newer, wins. Output parts are cut at `rows_max` rows, so a
-//! compaction of `k + 1` input parts of at most `rows_max` rows each writes
-//! at most `k + 1` parts. Output blocks come from a reservation taken when
-//! the compaction starts, lowest first, so the addresses depend only on the
-//! inputs and not on when the steps run.
+//! It does no I/O. [`Compaction::step`] asks for one input block to read,
+//! or loads or encodes one chunk, or hands out one output block to write.
+//! The inputs are read through two sides, the part of level N and the parts
+//! of level N+1; on equal keys the row of level N, the newer, wins. Output
+//! parts are cut at `rows_max` rows, so a compaction of `k + 1` input parts
+//! of at most `rows_max` rows each writes at most `k + 1` parts. Output
+//! blocks come from a reservation taken when the compaction starts, lowest
+//! first, so the addresses depend only on the inputs and not on when the
+//! steps run.
+//!
+//! An output part is written as the part writer takes it: its keys, then
+//! each group's values. The pass over the inputs' key chunks merges them and
+//! records the order: for each input row, its side and whether it is kept,
+//! and where a side moves on to its next part. Each group's pass then reads
+//! that group's chunks of the inputs and follows the record, so no row is
+//! held whole and nothing is merged twice.
 //!
 //! An input's rows outside its manifest key range, its visible range, are
 //! dropped: a part installed clipped (document 01 section 4, Relocatable
 //! parts) leaves only its visible rows in the outputs.
 
 use granite_base::constants::FORMAT;
+use granite_columnar::part::{CONTENT_SIZE, Error, Schema};
+use granite_columnar::writer::{Pass, Work, Writer};
 use granite_storage::free_set::{FreeSet, Reservation};
 use granite_storage::grid::{self, BLOCK_SIZE, BlockType, HEADER_SIZE, Reference};
 
 use crate::manifest::{LEVELS, Manifest, Part};
-use crate::part::{self, CONTENT_SIZE, ROW, SPACE};
-use crate::tree::LONGEST;
+use crate::part;
+use crate::reader::{Next, Parts, Seq, fixed, value};
 
 const GROWTH: usize = FORMAT.lsm_growth_factor as usize;
 
@@ -56,12 +65,26 @@ pub fn inputs_max(level: u8) -> usize {
     }
 }
 
-/// Steps a compaction out of `level` takes at most, for parts of at most
-/// `rows_max` rows: each input block is read once and each output block
-/// written once, and both inputs and outputs are at most
-/// [`inputs_max`] parts of at most `rows_max` data blocks and a header.
-pub fn steps_max(level: u8, rows_max: u64) -> u64 {
-    2 * inputs_max(level) as u64 * (rows_max + 1)
+/// Steps a compaction out of `level` takes at most, for parts of `schema`
+/// of at most `rows_max` rows. Inputs and outputs are at most m =
+/// [`inputs_max`] parts, each of at most C chunks
+/// ([`Schema::chunks_max`]) and B blocks besides its header
+/// ([`Schema::blocks_max`]), with G groups. A step reads one block, loads,
+/// seals or ends one chunk, or writes one block:
+///
+/// - reads: a header per input, and for each chunk loaded at most an
+///   ordinal index block and a data block;
+/// - loads: each input chunk once in its sequence's pass, and at each
+///   output part's group passes each side's chunk where the last pass
+///   stopped again: at most m C + 2 m G;
+/// - seals: at most C per output part, and G + 1 ends of a pass;
+/// - writes: B + 1 per output part.
+///
+/// In all m (1 + 3 (C + 2 G) + C + G + 1 + B + 1) = m (3 + 4 C + 7 G + B).
+pub fn steps_max(schema: &Schema, level: u8, rows_max: u64) -> u64 {
+    let (c, b) = (schema.chunks_max(rows_max), schema.blocks_max(rows_max));
+    let g = schema.groups.len() as u64;
+    inputs_max(level) as u64 * (3 + 4 * c + 7 * g + b)
 }
 
 /// What a step asks of the caller.
@@ -72,6 +95,8 @@ pub enum Io {
     /// Write the block the step encoded, identity included, to this
     /// address and hand the reference to [`Compaction::written`].
     Write(u64, BlockType),
+    /// The step loaded or encoded a chunk and asks for nothing.
+    Chunk,
 }
 
 /// The part out of `level` of `tree` to compact next, if the level holds
@@ -96,153 +121,90 @@ pub fn choose(manifest: &Manifest, tree: u32, level: u8) -> Option<&Part> {
     })
 }
 
-/// The parts of one level read in key order, row by row, each only within
-/// its manifest key range; a scan also keeps its copy of the memtables'
-/// rows in one.
-pub(crate) struct Source {
-    /// The parts, and the part being read.
-    parts: Vec<Part>,
-    part: usize,
-    /// Whether the header of the part being read is read.
-    header: bool,
-    /// Its data blocks, the next to read, and its rows not read yet.
-    data: Vec<Reference>,
-    block: usize,
-    rows: u64,
-    /// The data block being read, where its next row starts and how many
-    /// rows are left in it.
-    buffer: Vec<u8>,
-    at: usize,
-    left: u32,
+/// A row of the record: its side, the lower if set, ...
+const LOWER: u8 = 1;
+/// ... whether it is kept ...
+const KEEP: u8 = 2;
+/// ... or, instead of a row, the side moves to its next part.
+const NEXT: u8 = 4;
+
+/// The inputs on one side of a compaction: the part of level N, or the
+/// parts of level N+1 that overlap it.
+struct Side {
+    parts: Parts,
+    keys: Seq,
+    group: Seq,
+    /// Every part is read past its range.
+    done: bool,
+    /// Where each group's pass stopped: part, row and entry.
+    stops: Vec<(usize, u64, u64)>,
 }
 
-impl Source {
-    pub(crate) fn new(parts: usize, blocks: usize) -> Source {
-        Source {
-            parts: Vec::with_capacity(parts),
-            part: 0,
-            header: false,
-            data: Vec::with_capacity(blocks),
-            block: 0,
-            rows: 0,
-            buffer: Vec::with_capacity(CONTENT_SIZE),
-            at: 0,
-            left: 0,
+impl Side {
+    fn new(schema: &Schema, rows_max: u64, parts: usize) -> Side {
+        let max = (0..schema.groups.len()).map(|g| schema.chunk_max(g)).max();
+        let columns = schema.groups.iter().map(Vec::len).max();
+        Side {
+            parts: Parts::new(schema, rows_max, parts, parts),
+            keys: Seq::new(granite_columnar::part::TARGET, 0),
+            group: Seq::new(max.expect("a group"), columns.expect("a group")),
+            done: false,
+            stops: vec![(0, 0, 0); schema.groups.len()],
         }
     }
 
-    pub(crate) fn start<'a>(&mut self, parts: impl IntoIterator<Item = &'a Part>) {
-        self.parts.clear();
-        self.parts.extend(parts.into_iter().cloned());
-        (self.part, self.header, self.left) = (0, false, 0);
+    fn start<'a>(&mut self, parts: impl IntoIterator<Item = &'a Part>) {
+        self.parts.start(parts);
+        self.keys.reset();
+        self.group.reset();
+        self.keys.seek(0, 0, 0, None);
+        self.done = self.parts.len() == 0;
+        self.stops.fill((0, 0, u64::MAX));
     }
 
-    /// The block to read before the next row, if any: `None` when a row is
-    /// ready or every part is read.
-    pub(crate) fn wants(&mut self) -> Option<(Reference, BlockType)> {
-        if self.left > 0 {
-            return None;
-        }
-        if self.header {
-            if let Some(&data) = self.data.get(self.block) {
-                return Some((data, BlockType::PartData));
+    /// Makes the side's next key ready, recording the rows it drops and the
+    /// parts it leaves: `Ok(Some(key))`, or `Ok(None)` when every part is
+    /// read, or `Err` with the block to read or the chunk loaded.
+    fn key(
+        &mut self,
+        side: u8,
+        record: &mut Vec<u8>,
+    ) -> Result<Result<Option<&[u8]>, Next>, Error> {
+        loop {
+            if self.done {
+                return Ok(Ok(None));
             }
-            assert_eq!(self.rows, 0, "a part holds the rows its header counts");
-            (self.part, self.header) = (self.part + 1, false);
-        }
-        let part = self.parts.get(self.part)?;
-        Some((part.header, BlockType::PartHeader))
-    }
-
-    /// Takes the block [`Source::wants`] named, noting its address and, for
-    /// a header, those of its data blocks in `blocks`, if given.
-    pub(crate) fn read(&mut self, content: &[u8], blocks: Option<&mut Vec<u64>>) {
-        if !self.header {
-            let (rows, data) = part::header(content);
-            self.data.clear();
-            self.data.extend(data);
-            if let Some(blocks) = blocks {
-                blocks.push(self.parts[self.part].header.address);
-                blocks.extend(self.data.iter().map(|r| r.address));
+            let (i, _, _) = self.keys.at();
+            if let next @ Next::Read(..) = self.parts.open(i) {
+                return Ok(Err(next));
             }
-            (self.header, self.block, self.rows) = (true, 0, rows);
-            return;
-        }
-        self.buffer.clear();
-        self.buffer.extend_from_slice(content);
-        (self.left, self.at) = part::count(&self.buffer);
-        assert!(self.left > 0, "a data block holds a row");
-        self.rows = self.rows.checked_sub(u64::from(self.left)).expect("rows");
-        self.block += 1;
-        self.clip();
-    }
-
-    /// Skips the rows of the part being read outside its manifest key
-    /// range: those below it, and once a row is above it, the rest of the
-    /// part, whose blocks are then not read. A part this shard wrote has its
-    /// first and last key as its range, so only a clipped part loses rows.
-    fn clip(&mut self) {
-        let Some(part) = self.parts.get(self.part) else {
-            return; // The memtables' rows.
-        };
-        while self.left > 0 {
-            let (key, _, end) = part::row(&self.buffer, self.at);
-            if key < &part.key_min[..] {
-                (self.at, self.left) = (end, self.left - 1);
-                continue;
+            if !self.keys.exhausted(self.parts.header(i).rows) {
+                match self.keys.ensure(&mut self.parts)? {
+                    Next::Ready => {}
+                    next => return Ok(Err(next)),
+                }
+                let entry = &self.parts.parts[i];
+                let key = self.keys.key()?;
+                if key < &entry.key_min[..] {
+                    record.push(side);
+                    self.keys.advance();
+                    continue;
+                }
+                if key <= &entry.key_max[..] {
+                    // Borrowed again for the caller.
+                    return Ok(Ok(Some(self.keys.key()?)));
+                }
             }
-            if key > &part.key_max[..] {
-                (self.left, self.block, self.rows) = (0, self.data.len(), 0);
-            }
-            return;
+            // The rest of the part is outside its range, or there is none.
+            record.push(side | NEXT);
+            self.keys.seek(0, i + 1, 0, None);
+            self.done = i + 1 == self.parts.len();
         }
-    }
-
-    /// Makes the `count` rows the caller wrote into [`Source::buffer`], in
-    /// strict key order, the source's only rows.
-    pub(crate) fn preload(&mut self, count: u32) {
-        self.parts.clear();
-        (self.part, self.header, self.at, self.left) = (0, false, 0, count);
-    }
-
-    pub(crate) fn buffer(&mut self) -> &mut Vec<u8> {
-        &mut self.buffer
-    }
-
-    /// The row at `at` of the block being read.
-    pub(crate) fn row(&self, at: usize) -> (&[u8], &[u8]) {
-        let (key, value, _) = part::row(&self.buffer, at);
-        (key, value)
-    }
-
-    /// Where the next row starts, if one is ready.
-    pub(crate) fn at(&self) -> Option<usize> {
-        (self.left > 0).then_some(self.at)
-    }
-
-    pub(crate) fn peek(&self) -> Option<(&[u8], &[u8])> {
-        (self.left > 0).then(|| {
-            let (key, value, _) = part::row(&self.buffer, self.at);
-            (key, value)
-        })
-    }
-
-    pub(crate) fn advance(&mut self) {
-        let (key, _, end) = part::row(&self.buffer, self.at);
-        if self.left > 1 {
-            assert!(
-                key < part::row(&self.buffer, end).0,
-                "a part's rows are in key order"
-            );
-        }
-        (self.at, self.left) = (end, self.left - 1);
-        self.clip();
     }
 }
 
 enum Pending {
-    Upper,
-    Lower,
+    Read(usize),
     Write(u64, BlockType),
 }
 
@@ -257,33 +219,37 @@ pub struct Compaction {
     active: bool,
     finished: bool,
     steps: u64,
+    steps_max: u64,
     /// The part of `level`, then the parts of `level + 1` it overlaps.
     inputs: Vec<Part>,
-    upper: Source,
-    lower: Source,
+    sides: [Side; 2],
     reservation: Option<Reservation>,
     /// Every block of the inputs, released when the compaction is installed.
     blocks: Vec<u64>,
-    /// The output data block being filled: where its next row goes, and its
-    /// rows.
-    out: Vec<u8>,
-    at: usize,
-    rows: u32,
-    /// The output part being written: its rows, data blocks and keys.
-    part_rows: u64,
-    data: Vec<Reference>,
-    key_min: Vec<u8>,
-    key_max: Vec<u8>,
-    timestamps: (u64, u64),
+    writer: Writer,
+    /// The order of the output part's rows, and how far a group's pass has
+    /// followed it.
+    record: Vec<u8>,
+    followed: usize,
+    /// A row's values of a group, and where each is: `None` for a null.
+    cells: Vec<u8>,
+    spans: Vec<Option<(usize, usize)>>,
+    value: Vec<u8>,
+    /// The outputs, with their key ranges in `keys` until the install
+    /// copies them: each key after its `u16` length, the step allocating
+    /// nothing.
     outputs: Vec<Part>,
+    keys: Vec<u8>,
     pending: Option<Pending>,
 }
 
 impl Compaction {
-    /// A compaction of tree `tree` whose parts hold at most `rows_max` rows.
-    pub fn new(tree: u32, rows_max: u64) -> Compaction {
+    /// A compaction of tree `tree`, whose parts of `schema` hold at most
+    /// `rows_max` rows.
+    pub fn new(tree: u32, schema: &Schema, rows_max: u64) -> Compaction {
         let parts = inputs_max(0).max(inputs_max(1));
-        let blocks = usize::try_from(rows_max).expect("rows");
+        let blocks = schema.blocks_max(rows_max) as usize;
+        let bound: usize = schema.columns.iter().map(|t| t.bound() as usize).sum();
         Compaction {
             tree,
             rows_max,
@@ -292,20 +258,23 @@ impl Compaction {
             active: false,
             finished: false,
             steps: 0,
+            steps_max: 0,
             inputs: Vec::with_capacity(parts),
-            upper: Source::new(1, blocks),
-            lower: Source::new(parts, blocks),
+            sides: [
+                Side::new(schema, rows_max, 1),
+                Side::new(schema, rows_max, parts),
+            ],
             reservation: None,
             blocks: Vec::with_capacity(parts * (blocks + 1)),
-            out: Vec::with_capacity(CONTENT_SIZE),
-            at: 0,
-            rows: 0,
-            part_rows: 0,
-            data: Vec::with_capacity(blocks),
-            key_min: Vec::new(),
-            key_max: Vec::new(),
-            timestamps: (0, 0),
+            writer: Writer::new(schema.clone(), rows_max),
+            // Each input row, and each input part left.
+            record: Vec::with_capacity(parts * (rows_max as usize + 1)),
+            followed: 0,
+            cells: Vec::with_capacity(bound),
+            spans: Vec::with_capacity(schema.columns.len()),
+            value: Vec::with_capacity(bound),
             outputs: Vec::with_capacity(parts),
+            keys: Vec::with_capacity(parts * 2 * (2 + crate::manifest::KEY_SIZE_MAX)),
             pending: None,
         }
     }
@@ -341,144 +310,217 @@ impl Compaction {
             "a compaction out of level {level} of tree {} takes {count} parts: the tree is full",
             self.tree
         );
-        let mut data_blocks = 0;
+        let blocks = self.writer.schema().blocks_max(self.rows_max) + 1;
         for input in &self.inputs {
-            let blocks = input.size / BLOCK_SIZE as u64;
             assert!(
                 input.size.is_multiple_of(BLOCK_SIZE as u64)
-                    && (2..=self.rows_max + 1).contains(&blocks),
+                    && (5..=blocks).contains(&(input.size / BLOCK_SIZE as u64)),
                 "a part of at most {} rows",
                 self.rows_max
             );
-            data_blocks += blocks - 1;
         }
-        // Each output part's data blocks but the last hold more than
-        // SPACE - LONGEST bytes of rows, and the inputs hold at most SPACE
-        // bytes of rows per data block; nor does an output part have more
-        // data blocks than rows.
-        let by_bytes = data_blocks * SPACE as u64 / (SPACE - LONGEST + 1) as u64 + 2 * count;
-        let reservation = manifest.reserve(set, by_bytes.min(count * (self.rows_max + 1)))?;
-        self.upper.start(&self.inputs[..1]);
-        self.lower.start(&self.inputs[1..]);
-        self.timestamps = self.inputs.iter().fold((u64::MAX, 0), |(min, max), p| {
-            (min.min(p.timestamp_min), max.max(p.timestamp_max))
-        });
-        self.out.resize(CONTENT_SIZE, 0);
+        // No more output parts than inputs, each of at most `rows_max` rows.
+        // Their keys and String and Bytes contents are stored raw, so the
+        // inputs' data blocks hold them, all a part's blocks but its header
+        // and its key index, ordinal index and filter blocks, at least one
+        // of each; the rest of a row is the width.
+        let schema = self.writer.schema();
+        let data: u64 = self
+            .inputs
+            .iter()
+            .map(|p| p.size / BLOCK_SIZE as u64 - 4)
+            .sum();
+        let rows = count * self.rows_max;
+        let plain = data * CONTENT_SIZE as u64 + rows * schema.width() as u64;
+        let reserved = schema.blocks_within(count, rows, plain).min(count * blocks);
+        let reservation = manifest.reserve(set, reserved)?;
+        let [upper, lower] = &mut self.sides;
+        upper.start(&self.inputs[..1]);
+        lower.start(&self.inputs[1..]);
         self.blocks.clear();
         self.outputs.clear();
-        self.data.clear();
-        (self.at, self.rows, self.part_rows) = (part::ROWS, 0, 0);
+        self.keys.clear();
+        self.record.clear();
+        self.writer.start(level + 1);
         (self.level, self.active, self.finished, self.steps) = (level, true, false, 0);
+        self.steps_max = steps_max(self.writer.schema(), level, self.rows_max);
         self.op = op;
         self.reservation = Some(reservation);
         Ok(())
     }
 
-    /// The next step: the block to read or the block encoded into `block`,
-    /// a whole block whose header the grid seals, to write; `None` once
-    /// every output block is written.
-    pub fn step(&mut self, set: &mut FreeSet, block: &mut [u8]) -> Option<Io> {
+    /// The next step: the block to read, a chunk loaded or encoded, or the
+    /// block encoded into `block`, a whole block whose header the grid
+    /// seals, to write; `None` once every output block is written. A part
+    /// that breaks the format stops the compaction with its error.
+    pub fn step(&mut self, set: &mut FreeSet, block: &mut [u8]) -> Result<Option<Io>, Error> {
         assert!(
             self.active && self.pending.is_none(),
             "the last step is done"
         );
         if self.finished {
-            return None;
+            return Ok(None);
         }
-        let io = self.next(set, block);
+        let io = self.next(set, block)?;
         match io {
             Some(_) => {
                 self.steps += 1;
                 assert!(
-                    self.steps <= steps_max(self.level, self.rows_max),
+                    self.steps <= self.steps_max,
                     "a compaction within its steps"
                 );
             }
             None => self.finished = true,
         }
-        io
+        Ok(io)
     }
 
-    fn next(&mut self, set: &mut FreeSet, block: &mut [u8]) -> Option<Io> {
-        loop {
-            if let Some((reference, kind)) = self.upper.wants() {
-                self.pending = Some(Pending::Upper);
-                return Some(Io::Read(reference, kind));
-            }
-            if let Some((reference, kind)) = self.lower.wants() {
-                self.pending = Some(Pending::Lower);
-                return Some(Io::Read(reference, kind));
-            }
-            let upper = match (self.upper.peek(), self.lower.peek()) {
-                (None, None) => return self.emit(set, block),
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (Some((a, _)), Some((b, _))) if a == b => {
-                    // The row of the upper level is newer.
-                    self.lower.advance();
-                    continue;
-                }
-                (Some((a, _)), Some((b, _))) => a < b,
-            };
-            let source = if upper { &self.upper } else { &self.lower };
-            let (key, value) = source.peek().expect("a row");
-            let end = self.at + ROW + key.len() + value.len();
-            if self.part_rows == self.rows_max || end > CONTENT_SIZE {
-                return self.emit(set, block);
-            }
-            let source = if upper {
-                &mut self.upper
-            } else {
-                &mut self.lower
-            };
-            let (key, value) = source.peek().expect("a row");
-            self.at = part::put(&mut self.out, self.at, key, value).expect("the row fits");
-            if self.part_rows == 0 {
-                self.key_min.clear();
-                self.key_min.extend_from_slice(key);
-            }
-            self.key_max.clear();
-            self.key_max.extend_from_slice(key);
-            (self.rows, self.part_rows) = (self.rows + 1, self.part_rows + 1);
-            source.advance();
-        }
-    }
-
-    /// Hands out the output data block, or, once it is empty, the output
-    /// part's header; `None` when there is neither. Output part `k` of the
-    /// compaction at op `o` out of level `l` has the id of (tree, `o`,
-    /// `l + 1`, `k`).
-    fn emit(&mut self, set: &mut FreeSet, block: &mut [u8]) -> Option<Io> {
+    fn next(&mut self, set: &mut FreeSet, block: &mut [u8]) -> Result<Option<Io>, Error> {
         assert_eq!(block.len(), BLOCK_SIZE);
         let content = &mut block[HEADER_SIZE..];
-        let kind = if self.rows > 0 {
-            part::seal(&mut self.out, self.rows, self.at);
-            content.copy_from_slice(&self.out);
+        let kind = if let Some(index) = self.writer.block(content) {
             let ordinal = self.outputs.len() as u32;
             let id = part::id(self.tree, self.op, self.level + 1, ordinal);
-            grid::identify(block, id, self.data.len() as u32);
-            (self.at, self.rows) = (part::ROWS, 0);
+            grid::identify(block, id, index);
             BlockType::PartData
-        } else if !self.data.is_empty() {
-            part::encode_header(self.part_rows, &self.data, content);
-            BlockType::PartHeader
         } else {
-            return None;
+            match self.writer.pass() {
+                Pass::Blocks => {
+                    self.writer.header(content);
+                    BlockType::PartHeader
+                }
+                Pass::Keys => return self.keys(),
+                Pass::Group(g) => return self.gather(g),
+            }
         };
         let reservation = self.reservation.as_mut().expect("a reservation");
         let address = set.acquire_reserved(reservation);
         self.pending = Some(Pending::Write(address, kind));
-        Some(Io::Write(address, kind))
+        Ok(Some(Io::Write(address, kind)))
+    }
+
+    /// A step of the pass over the keys: merges the sides' keys into the
+    /// writer until a chunk is sealed or a block or a chunk is wanted.
+    fn keys(&mut self) -> Result<Option<Io>, Error> {
+        loop {
+            let [upper, lower] = &mut self.sides;
+            let a = match upper.key(0, &mut self.record)? {
+                Ok(key) => key,
+                Err(next) => return Ok(Some(io(&mut self.pending, 0, next))),
+            };
+            let b = match lower.key(LOWER, &mut self.record)? {
+                Ok(key) => key,
+                Err(next) => return Ok(Some(io(&mut self.pending, 1, next))),
+            };
+            let (side, key) = match (a, b) {
+                (None, None) => break,
+                (Some(a), None) => (0, a),
+                (None, Some(b)) => (1, b),
+                // The row of the upper level is newer.
+                (Some(a), Some(b)) if a == b => {
+                    self.record.push(LOWER);
+                    lower.keys.advance();
+                    continue;
+                }
+                (Some(a), Some(b)) if a < b => (0, a),
+                (Some(_), Some(b)) => (1, b),
+            };
+            if self.writer.taken() == self.rows_max {
+                break;
+            }
+            if !self.writer.key(key) {
+                self.writer.seal().expect("a part within its bounds");
+                return Ok(Some(Io::Chunk));
+            }
+            self.record.push(side | KEEP);
+            if side == 0 {
+                upper.keys.advance();
+            } else {
+                lower.keys.advance();
+            }
+        }
+        if self.writer.taken() == 0 {
+            // Every input row is merged: the compaction is written.
+            return Ok(None);
+        }
+        self.writer.end().expect("a part within its bounds");
+        self.followed = 0;
+        for side in &mut self.sides {
+            let (part, ordinal, k) = side.stops[0];
+            side.group
+                .seek(1, part, ordinal, (k != u64::MAX).then_some(k));
+        }
+        Ok(Some(Io::Chunk))
+    }
+
+    /// A step of group `g`'s pass: follows the record into the writer until
+    /// a chunk is sealed or a block or a chunk is wanted.
+    fn gather(&mut self, g: usize) -> Result<Option<Io>, Error> {
+        while let Some(&r) = self.record.get(self.followed) {
+            let s = usize::from(r & LOWER);
+            let side = &mut self.sides[s];
+            let (part, _, _) = side.group.at();
+            if r & NEXT != 0 {
+                side.group.seek(1 + g, part + 1, 0, None);
+                self.followed += 1;
+                continue;
+            }
+            match side.group.ensure(&mut side.parts)? {
+                Next::Ready => {}
+                next => return Ok(Some(io(&mut self.pending, s, next))),
+            }
+            if r & KEEP != 0 {
+                let header = side.parts.header(part);
+                self.cells.clear();
+                self.spans.clear();
+                for (j, &c) in header.schema.groups[g].iter().enumerate() {
+                    let (values, row) = side.group.values(header, j)?;
+                    let ty = header.schema.column(c);
+                    let at = self.cells.len();
+                    let cell = value(&values, row, fixed(ty.kind), &mut self.value)?;
+                    self.spans.push(cell.map(|v| {
+                        self.cells.extend_from_slice(v);
+                        (at, self.cells.len())
+                    }));
+                }
+                let cells = &self.cells;
+                let row = self.spans.iter().map(|s| s.map(|(a, b)| &cells[a..b]));
+                // An input's values are within the schema the writer checks.
+                if !self
+                    .writer
+                    .row(row)
+                    .map_err(|_| Error::Corrupt("a value of its column"))?
+                {
+                    self.writer.seal().expect("a part within its bounds");
+                    return Ok(Some(Io::Chunk));
+                }
+            }
+            self.sides[s].group.advance();
+            self.followed += 1;
+        }
+        for side in &mut self.sides {
+            side.stops[g] = side.group.at();
+        }
+        self.writer.end().expect("a part within its bounds");
+        if let Pass::Group(next) = self.writer.pass() {
+            self.followed = 0;
+            for side in &mut self.sides {
+                let (part, ordinal, k) = side.stops[next];
+                side.group
+                    .seek(1 + next, part, ordinal, (k != u64::MAX).then_some(k));
+            }
+        }
+        Ok(Some(Io::Chunk))
     }
 
     /// The content of the block the last step asked to read, after its grid
-    /// header, as the grid verified it.
-    pub fn read(&mut self, content: &[u8]) {
-        match self.pending.take() {
-            Some(Pending::Upper) => self.upper.read(content, Some(&mut self.blocks)),
-            Some(Pending::Lower) => self.lower.read(content, Some(&mut self.blocks)),
-            _ => panic!("a read was asked for"),
-        }
+    /// header, as the grid verified it. A header that breaks the format is
+    /// refused.
+    pub fn read(&mut self, content: &[u8]) -> Result<(), Error> {
+        let Some(Pending::Read(s)) = self.pending.take() else {
+            panic!("a read was asked for");
+        };
+        self.sides[s].parts.read(content)
     }
 
     /// The block the last step encoded was handed to the grid, which
@@ -489,21 +531,38 @@ impl Compaction {
         };
         assert_eq!(reference.address, address, "the block encoded");
         if kind == BlockType::PartData {
-            self.data.push(reference);
+            self.writer.written(reference);
             return;
+        }
+        let part = self.writer.part();
+        for key in [&part.key_min, &part.key_max] {
+            self.keys
+                .extend_from_slice(&(key.len() as u16).to_le_bytes());
+            self.keys.extend_from_slice(key);
         }
         self.outputs.push(Part {
             tree: self.tree,
             level: self.level + 1,
-            key_min: self.key_min.clone(),
-            key_max: self.key_max.clone(),
-            timestamp_min: self.timestamps.0,
-            timestamp_max: self.timestamps.1,
-            size: (self.data.len() as u64 + 1) * BLOCK_SIZE as u64,
+            key_min: Vec::new(),
+            key_max: Vec::new(),
+            timestamp_min: part.ts_min,
+            timestamp_max: part.ts_max,
+            size: (part.blocks.len() as u64 + 1) * BLOCK_SIZE as u64,
             header: reference,
         });
-        self.data.clear();
-        self.part_rows = 0;
+        self.record.clear();
+        self.writer.start(self.level + 1);
+    }
+
+    /// The work of its writer and its readers so far, for tests that bound
+    /// a step.
+    pub fn work(&self) -> Work {
+        let mut work = self.writer.work();
+        for side in &self.sides {
+            let read = side.parts.work;
+            (work.chunks, work.bytes) = (work.chunks + read.chunks, work.bytes + read.bytes);
+        }
+        work
     }
 
     /// Gives back the reservation of a compaction just started, which
@@ -519,12 +578,16 @@ impl Compaction {
     /// reservation.
     pub fn install(&mut self, set: &mut FreeSet, manifest: &mut Manifest) {
         assert!(self.active && self.finished, "every block is written");
+        self.blocks.clear();
+        for side in &self.sides {
+            for i in 0..side.parts.len() {
+                self.blocks.push(side.parts.parts[i].header.address);
+                let header = side.parts.header(i);
+                self.blocks.extend(header.blocks.iter().map(|r| r.address));
+            }
+        }
         let blocks: u64 = self.inputs.iter().map(|p| p.size / BLOCK_SIZE as u64).sum();
-        assert_eq!(
-            self.blocks.len() as u64,
-            blocks,
-            "every input block is read or clipped"
-        );
+        assert_eq!(self.blocks.len() as u64, blocks, "every input block");
         assert!(
             self.outputs.len() <= self.inputs.len(),
             "no more parts out than in"
@@ -535,10 +598,28 @@ impl Compaction {
         for &block in &self.blocks {
             set.release(block);
         }
-        for part in self.outputs.drain(..) {
+        let mut at = 0;
+        for mut part in self.outputs.drain(..) {
+            for key in [&mut part.key_min, &mut part.key_max] {
+                let len = usize::from(u16::from_le_bytes([self.keys[at], self.keys[at + 1]]));
+                key.extend_from_slice(&self.keys[at + 2..at + 2 + len]);
+                at += 2 + len;
+            }
             manifest.add(part).expect("room for the outputs");
         }
         set.forfeit(self.reservation.take().expect("a reservation"));
         self.active = false;
+    }
+}
+
+/// The step's result for what side `s`'s reader asked.
+fn io(pending: &mut Option<Pending>, s: usize, next: Next) -> Io {
+    match next {
+        Next::Read(reference, kind) => {
+            *pending = Some(Pending::Read(s));
+            Io::Read(reference, kind)
+        }
+        Next::Chunk => Io::Chunk,
+        Next::Ready => unreachable!("a reader that wants something"),
     }
 }

@@ -2,12 +2,12 @@
   "output_version": 1,
   "command": "block",
   "block": {
-    "address": 16,
-    "offset": 1076232192,
+    "address": 43,
+    "offset": 1079771136,
     "acquired_in_free_set": true,
-    "owner": "header of part 16 (tree 0, level 0)",
+    "owner": "header of part 43 (tree 0, level 0)",
     "type": 4,
-    "expected_checksum": "f4b0e4cc4a241edfff0553288025ce50",
+    "expected_checksum": "75708315143e4cf1d884988101dffc60",
     "verification": "ok"
   }
 }

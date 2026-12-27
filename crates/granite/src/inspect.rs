@@ -9,9 +9,10 @@
 //! superblock with `superblock::open`, the log with `wal::recovery`, blocks
 //! with `grid::Grid` against their references, the free set with
 //! `FreeSet::try_decode`, the manifest with `manifest::Loader`'s
-//! `try_decode` and `try_finish` and parts with `lsm::part`'s `try_header`
-//! and `try_rows`: the fallible forms of the decoders, so that a block whose
-//! checksum holds but whose content a writer's bug made wrong is a finding.
+//! `try_decode` and `try_finish` and parts with `columnar::part`'s
+//! `Header::decode`, `entry`, `chunk` and `rows`: the fallible forms of the
+//! decoders, so that a block whose checksum holds but whose content a
+//! writer's bug made wrong is a finding.
 //! A damaged structure is reported, never a reason to stop: the tool shows
 //! what the rest of the file still holds.
 //!
@@ -22,12 +23,13 @@
 //!   missing with its class (document 01, WAL recovery), and the repairs.
 //! - `manifest`: the log's blocks, the parts per tree and level, each part,
 //!   and what the walk of the checkpoint found.
-//! - `part <header address>`: a part's header and its data blocks, each with
-//!   its rows and key range, and how many rows lie in the part's manifest
-//!   range, which a part installed clipped narrows (document 01 section 4,
-//!   Relocatable parts). The tree writes the minimal part of document 01
-//!   section 3, which has no index blocks; the part format of section 4 is
-//!   not written into a tree yet, so a block of type 4 is always the former.
+//! - `part <header address>`: a part of the part format (document 01
+//!   section 4): its header, its blocks with their kind, its key index (the
+//!   first key of each key chunk), the statistics of its chunks per
+//!   sequence (the keys, then each group), and how many rows lie in the
+//!   part's manifest range, which a part installed clipped narrows
+//!   (Relocatable parts). A header of another format, such as the minimal
+//!   part trees wrote before version 5, is refused as damage.
 //! - `block <address>`: who names the block, and its verification against
 //!   that reference; or, for a block nothing names, whether it is zero or a
 //!   whole block left by an earlier write.
@@ -63,10 +65,11 @@ use std::process::ExitCode;
 
 use granite_base::constants::FORMAT;
 use granite_base::header::{Command, Header};
+use granite_columnar::codec::Kind;
+use granite_columnar::part::{CONTENT_SIZE, Header as PartHeader, Schema};
 use granite_io::Zone;
 use granite_io::message_pool::{Message, MessagePool};
 use granite_lsm::manifest::{Loader, Manifest, Part};
-use granite_lsm::part;
 use granite_storage::free_set::FreeSet;
 use granite_storage::grid::{self, BLOCK_SIZE, BlockType, Event, Grid, HEADER_SIZE, ReadError};
 use granite_storage::growth::GridSize;
@@ -238,7 +241,7 @@ enum Owner {
         level: u8,
         part: u64,
     },
-    /// Data block `index` of that part.
+    /// Block `index` of that part, from 0, which the header lists.
     PartData {
         tree: u32,
         level: u8,
@@ -263,7 +266,7 @@ impl fmt::Display for Owner {
                 index,
             } => write!(
                 f,
-                "data block {index} of part {part} (tree {tree}, level {level})"
+                "block {index} of part {part} (tree {tree}, level {level})"
             ),
         }
     }
@@ -403,7 +406,8 @@ impl WalView {
 /// A part the manifest names, and its header's data blocks once read.
 struct PartView {
     part: Part,
-    data: Option<(u64, Vec<Reference>)>,
+    /// Its header, if it decodes.
+    data: Option<PartHeader>,
 }
 
 /// The structures the superblock's checkpoint names, as far as they read.
@@ -744,15 +748,15 @@ impl<'a> File<'a> {
             };
             let header = self.own(&mut walk, p.header, BlockType::PartHeader, owner, true);
             let data = header.and_then(|block| {
-                match part::try_header(&block.bytes()[HEADER_SIZE..BLOCK_SIZE]) {
-                    Ok((rows, data)) => Some((rows, data.collect::<Vec<_>>())),
+                match PartHeader::decode(&block.bytes()[HEADER_SIZE..BLOCK_SIZE]) {
+                    Ok(header) => Some(header),
                     Err(problem) => {
-                        self.malformed(&mut walk, at, owner.to_string(), problem);
+                        self.malformed(&mut walk, at, owner.to_string(), format!("{problem:?}"));
                         None
                     }
                 }
             });
-            for (index, &reference) in data.iter().flat_map(|(_, d)| d).enumerate() {
+            for (index, &reference) in data.iter().flat_map(|h| &h.blocks).enumerate() {
                 let owner = Owner::PartData {
                     tree,
                     level,
@@ -915,21 +919,34 @@ impl<'a> File<'a> {
         let mut fields = vec![
             (
                 "format",
-                "minimal part (document 01 section 3, Flush)".into(),
+                "part format version 5 (document 01 section 4)".into(),
             ),
             ("manifest_entry", part_value(p)),
         ];
-        let Some((rows, data)) = data.clone() else {
+        let Some(h) = data.clone() else {
             fields.push(("findings", findings_value(&walk.findings)));
             return (Value::Map(fields), false);
         };
+        fields.extend([
+            ("schema", schema_value(&h.schema)),
+            ("level", h.level.into()),
+            ("rows", h.rows.into()),
+            ("timestamp_min", h.ts_min.into()),
+            ("timestamp_max", h.ts_max.into()),
+            ("key_min", bytes(&h.key_min)),
+            ("key_max", bytes(&h.key_max)),
+            (
+                "column_bytes",
+                Value::List(h.bytes.iter().map(|&b| b.into()).collect()),
+            ),
+        ]);
         let mut ok = true;
-        let mut blocks = Vec::new();
-        // A part installed clipped shows only the rows in its manifest range.
-        let mut visible = 0u64;
-        let shown = p.key_min.as_slice()..=p.key_max.as_slice();
-        for reference in data {
+        let mut list = Vec::new();
+        let mut contents = Vec::new();
+        for (index, &reference) in h.blocks.iter().enumerate() {
             let mut entry = vec![
+                ("index", index.into()),
+                ("kind", block_kind(&h, index).into()),
                 ("address", reference.address.into()),
                 ("checksum", checksum(reference.checksum)),
             ];
@@ -938,39 +955,61 @@ impl<'a> File<'a> {
                     ok = false;
                     entry.push(("problem", problem.to_string().into()));
                 }
-                Ok(block) => {
-                    let content = &block.bytes()[HEADER_SIZE..BLOCK_SIZE];
-                    let (mut n, mut size, mut first, mut last) = (0u64, 0u64, None, None);
-                    let mut problem = None;
-                    for row in part::try_rows(content) {
-                        let (key, value) = match row {
-                            Ok(row) => row,
-                            Err(e) => {
-                                problem = Some(format!("does not decode: {e}"));
-                                break;
-                            }
-                        };
-                        n += 1;
-                        visible += u64::from(shown.contains(&key));
-                        size += (key.len() + value.len()) as u64;
-                        first.get_or_insert_with(|| key.to_vec());
-                        last = Some(key.to_vec());
-                    }
-                    entry.push(("rows", n.into()));
-                    entry.push(("key_value_bytes", size.into()));
-                    entry.push(("key_first", first.as_deref().map(bytes).into()));
-                    entry.push(("key_last", last.as_deref().map(bytes).into()));
-                    if let Some(problem) = problem {
-                        ok = false;
-                        entry.push(("problem", problem.into()));
-                    }
+                Ok(block) => contents.push(block.bytes()[HEADER_SIZE..BLOCK_SIZE].to_vec()),
+            }
+            list.push(Value::Map(entry));
+        }
+        fields.push(("blocks", Value::List(list)));
+        if contents.len() != h.blocks.len() {
+            return (Value::Map(fields), false);
+        }
+        let contents: Vec<&[u8]> = contents.iter().map(Vec::as_slice).collect();
+        match key_index(&h, &contents) {
+            Ok(firsts) => fields.push((
+                "key_index",
+                Value::List(firsts.iter().map(|k| bytes(k)).collect()),
+            )),
+            Err(problem) => {
+                ok = false;
+                fields.push(("key_index", Value::Map(vec![("problem", problem.into())])));
+            }
+        }
+        let mut sequences = Vec::new();
+        for s in 0..=h.schema.groups.len() {
+            let mut entry = vec![(
+                "columns",
+                match s {
+                    0 => "keys".into(),
+                    _ => Value::List(
+                        h.schema.groups[s - 1]
+                            .iter()
+                            .map(|&c| u32::from(c).into())
+                            .collect(),
+                    ),
+                },
+            )];
+            match chunk_stats(&h, &contents, s) {
+                Ok(stats) => entry.extend(stats),
+                Err(problem) => {
+                    ok = false;
+                    entry.push(("problem", format!("{problem:?}").into()));
                 }
             }
-            blocks.push(Value::Map(entry));
+            sequences.push(Value::Map(entry));
         }
-        fields.push(("rows", rows.into()));
-        fields.push(("rows_in_manifest_range", visible.into()));
-        fields.push(("data_blocks", Value::List(blocks)));
+        fields.push(("chunks", Value::List(sequences)));
+        match h.rows(&contents, &[]) {
+            Ok(rows) => {
+                // A part installed clipped shows only the rows in its manifest range.
+                let shown = p.key_min.as_slice()..=p.key_max.as_slice();
+                let visible = rows.iter().filter(|(k, _)| shown.contains(&k.as_slice()));
+                fields.push(("rows_in_manifest_range", visible.count().into()));
+            }
+            Err(problem) => {
+                ok = false;
+                fields.push(("rows_problem", format!("{problem:?}").into()));
+            }
+        }
         (Value::Map(fields), ok)
     }
 
@@ -1256,6 +1295,102 @@ impl<'a> File<'a> {
     }
 }
 
+/// A part schema's columns, each its type, and its groups.
+fn schema_value(schema: &Schema) -> Value {
+    let column = |t: &granite_columnar::codec::Type| {
+        let kind = match t.kind {
+            Kind::Fixed(w) => format!("fixed {w}"),
+            Kind::Bytes(max) => format!("bytes {max}"),
+            Kind::String(max) => format!("string {max}"),
+        };
+        Value::from(if t.nullable { kind + " nullable" } else { kind })
+    };
+    let group = |g: &Vec<u16>| Value::List(g.iter().map(|&c| u32::from(c).into()).collect());
+    Value::Map(vec![
+        ("version", schema.version.into()),
+        (
+            "columns",
+            Value::List(schema.columns.iter().map(column).collect()),
+        ),
+        (
+            "groups",
+            Value::List(schema.groups.iter().map(group).collect()),
+        ),
+    ])
+}
+
+/// What block `index` of part `h` holds, by the header's counts.
+fn block_kind(h: &PartHeader, index: usize) -> &'static str {
+    let counts = [
+        h.data_blocks,
+        h.key_index_blocks,
+        h.ordinal_index_blocks,
+        h.filter_blocks,
+    ];
+    let ends = counts.iter().scan(0usize, |end, &n| {
+        *end += n as usize;
+        Some(*end)
+    });
+    let kinds = ["data", "key index", "ordinal index", "filter"];
+    kinds
+        .into_iter()
+        .zip(ends)
+        .find(|&(_, end)| index < end)
+        .map_or("beyond the counts", |(kind, _)| kind)
+}
+
+/// The key index of part `h`, from its blocks' `contents`: the first key of
+/// each key chunk, each a `u16` length and the key after a `u32` count per
+/// block.
+fn key_index(h: &PartHeader, contents: &[&[u8]]) -> Result<Vec<Vec<u8>>, String> {
+    let first = h.data_blocks as usize;
+    let mut firsts = Vec::new();
+    for block in &contents[first..first + h.key_index_blocks as usize] {
+        let take = |at: usize, n: usize| block.get(at..at + n).ok_or("past the block's end");
+        let n = u32::from_le_bytes(take(0, 4)?.try_into().expect("4 bytes"));
+        let mut at = 4;
+        for _ in 0..n {
+            let len = u16::from_le_bytes(take(at, 2)?.try_into().expect("2 bytes")) as usize;
+            firsts.push(take(at + 2, len)?.to_vec());
+            at += 2 + len;
+        }
+    }
+    if firsts.len() != h.key_chunks as usize {
+        return Err(format!(
+            "{} first keys for {} key chunks",
+            firsts.len(),
+            h.key_chunks
+        ));
+    }
+    Ok(firsts)
+}
+
+/// The chunks of sequence `s` of part `h` (the key chunks for 0, group
+/// `s - 1`'s after): how many, their rows, and their bytes in all, least
+/// and most, each read through its index entry and checked against it.
+fn chunk_stats(
+    h: &PartHeader,
+    contents: &[&[u8]],
+    s: usize,
+) -> Result<Vec<(&'static str, Value)>, granite_columnar::part::Error> {
+    let (base, count) = h.sequence(s);
+    let (mut rows, mut total, mut least, mut most) = (0u64, 0u64, CONTENT_SIZE as u64, 0u64);
+    for k in base..base + count {
+        let entry = h.entry(k, contents[h.place(k).0])?;
+        let length = h.chunk(&entry, contents[entry.block as usize])?.len() as u64;
+        rows += u64::from(entry.rows);
+        total += length;
+        (least, most) = (least.min(length), most.max(length));
+    }
+    Ok(vec![
+        ("chunks", count.into()),
+        ("rows", rows.into()),
+        ("bytes", total.into()),
+        ("bytes_least", if count == 0 { 0 } else { least }.into()),
+        ("bytes_most", most.into()),
+    ])
+}
+
 fn part_value(p: &Part) -> Value {
     Value::Map(vec![
         ("tree", p.tree.into()),
@@ -1312,6 +1447,35 @@ mod tests {
 
     fn verify(image: &Image) -> Vec<Finding> {
         File::new(image, layout(image).unwrap()).verify()
+    }
+
+    /// A data file whose trees wrote the minimal parts of before part
+    /// format version 5, the sample as it was then: both formats' blocks
+    /// are of types 4 and 5, and every part header is refused with the
+    /// format's typed error, never read as a part.
+    #[test]
+    fn a_file_of_minimal_parts_is_refused_with_a_typed_error() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/minimal.sectors");
+        let image = Image::decode(&std::fs::read(path).unwrap());
+        let mut file = File::new(&image, layout(&image).unwrap());
+        let walk = file.checkpoint().unwrap();
+        assert!(!walk.parts.is_empty());
+        for view in &walk.parts {
+            assert!(
+                view.data.is_none(),
+                "part {} decodes",
+                view.part.header.address
+            );
+            let header = view.part.header.address;
+            let refused = walk.findings.iter().find(|f| f.address == header).unwrap();
+            assert!(refused.damage, "{}", refused.problem);
+            assert!(
+                refused.problem.contains("does not decode: Version(")
+                    || refused.problem.contains("does not decode: Corrupt("),
+                "{}",
+                refused.problem
+            );
+        }
     }
 
     /// The zone, address and owner verify must name for a bit flipped at

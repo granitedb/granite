@@ -2,12 +2,12 @@
   "output_version": 1,
   "command": "block",
   "block": {
-    "address": 20,
-    "offset": 1076756480,
+    "address": 24,
+    "offset": 1077280768,
     "acquired_in_free_set": true,
     "owner": "free set block 0",
     "type": 2,
-    "expected_checksum": "3720fc86ee3f5aed13a8e60ec19e75e8",
+    "expected_checksum": "91c70ce96b53271b2c7599d26bcda498",
     "verification": "ok"
   }
 }

@@ -12,11 +12,11 @@ superblock:
     commit_op: 16
     checkpoint_op: 16
     manifest:
-      address: 19
-      checksum: b0207eea586fc08e6bcfb8f13010fc1d
+      address: 23
+      checksum: 742c98b03d36af5a8af23d0ab89acd47
     free_set:
-      address: 20
-      checksum: 3720fc86ee3f5aed13a8e60ec19e75e8
+      address: 24
+      checksum: 91c70ce96b53271b2c7599d26bcda498
     client_sessions:
       address: 0
       checksum: 00000000000000000000000000000000

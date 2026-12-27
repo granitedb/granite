@@ -138,7 +138,13 @@ fn scalar_text(value: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         Value::Text(s) => s.clone(),
-        Value::List(_) => "[]".to_string(),
+        // A list within a list, such as a schema's groups, goes on one line.
+        Value::List(items) => {
+            format!(
+                "[{}]",
+                items.iter().map(scalar_text).collect::<Vec<_>>().join(", ")
+            )
+        }
         Value::Map(_) => "{}".to_string(),
     }
 }
@@ -227,6 +233,18 @@ mod tests {
             text(&sample()),
             "output_version: 1\nname: a \"b\"\n\nempty: []\nitems:\n  - a: 1\n    b: none\n  - true\n\
              nested:\n  c: 000000000000000000000000000000ab\n"
+        );
+    }
+
+    #[test]
+    fn text_puts_a_list_within_a_list_on_one_line() {
+        let groups = Value::List(vec![
+            Value::List(vec![0u64.into()]),
+            Value::List(vec![1u64.into(), 2u64.into()]),
+        ]);
+        assert_eq!(
+            text(&Value::Map(vec![("groups", groups)])),
+            "groups:\n  - [0]\n  - [1, 2]\n"
         );
     }
 

@@ -130,7 +130,7 @@ fn each_subcommand_prints_its_expected_output_and_leaves_the_file_unchanged() {
     let (free_set, _) = inspect(&["free-set", "--json", p]);
     let chain = number_after(&free_set, "\"chain\"");
     let (data, _) = inspect(&["part", "--json", p, &part]);
-    let data = number_after(&data, "\"data_blocks\"");
+    let data = number_after(&data[data.find("\"blocks\"").unwrap()..], "\"address\"");
     let last = (zones(FORMAT.grid_growth_step)[Zone::Grid as usize].size / FORMAT.grid_block_size)
         .to_string();
     let runs: [(&str, &[&str], i32); 11] = [

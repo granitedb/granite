@@ -42,6 +42,13 @@ use granite_storage::free_set::{FreeSet, Reservation};
 use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
 use granite_storage::growth::NoSpace;
 
+/// Whether every byte of `bytes`, at most a block's content, is zero; one
+/// comparison, not a loop over bytes, which Miri would run byte by byte.
+fn zero(bytes: &[u8]) -> bool {
+    static ZERO: [u8; CONTENT_SIZE] = [0; CONTENT_SIZE];
+    *bytes == ZERO[..bytes.len()]
+}
+
 /// Levels of a tree, and the longest key a part's range may have: the
 /// part format's, which the tree writes.
 pub use granite_columnar::part::{KEY_SIZE_MAX, LEVELS};
@@ -896,7 +903,7 @@ impl Loader {
     pub fn try_decode(&mut self, content: &[u8]) -> Result<(), String> {
         assert!(self.next.address != 0 && content.len() == CONTENT_SIZE);
         let count = u32::from_le_bytes(content[COUNT..COUNT + 4].try_into().expect("4 bytes"));
-        if !crate::part::zero(&content[COUNT + 4..ENTRIES]) {
+        if !zero(&content[COUNT + 4..ENTRIES]) {
             return Err("zero after the count".to_string());
         }
         let entries = &content[ENTRIES..];
@@ -919,7 +926,7 @@ impl Loader {
                 .entry(part.id())
                 .or_insert((change == Change::Insert).then_some(part));
         }
-        if !crate::part::zero(&entries[at..]) {
+        if !zero(&entries[at..]) {
             return Err("zero after the entries".to_string());
         }
         self.blocks.push(self.next.address);

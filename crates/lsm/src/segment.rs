@@ -32,6 +32,7 @@
 use std::collections::BTreeMap;
 use std::ops::{Bound, RangeInclusive};
 
+use granite_columnar::part::Schema;
 use granite_storage::free_set::FreeSet;
 use granite_storage::growth::NoSpace;
 
@@ -77,7 +78,8 @@ pub struct Segments {
 impl Segments {
     /// The segments of table `table`, whose own tree id is below
     /// [`BUCKET_TREES`], in buckets `width` units of its time column wide,
-    /// with a pool of `open_max` trees as `Tree::new` builds them.
+    /// with a pool of `open_max` trees of rows of `schema` as `Tree::new`
+    /// builds them.
     // shortcut: an instance built at a checkpoint opens no bucket, so a bucket
     // whose levels were over their targets there starts its compactions only
     // at its next write, unlike on a replica that did not restart; the
@@ -87,6 +89,7 @@ impl Segments {
         table: u32,
         width: u64,
         open_max: usize,
+        schema: &Schema,
         capacity: u32,
         interval: u64,
         rows_max: u64,
@@ -97,7 +100,7 @@ impl Segments {
             width,
             interval,
             trees: (0..open_max)
-                .map(|_| Tree::new(CLOSED, capacity, interval, rows_max))
+                .map(|_| Tree::new(CLOSED, schema.clone(), capacity, interval, rows_max))
                 .collect(),
             open: BTreeMap::new(),
         }

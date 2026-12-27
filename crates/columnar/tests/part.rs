@@ -353,7 +353,9 @@ fn round_trips(kind: u64) {
                     plain <= TARGET
                 }
             };
+            let g = schema.groups.iter().position(|x| x == group).unwrap();
             for (i, e) in entries[k..k + chunks as usize].iter().enumerate() {
+                assert!(e.length as usize <= schema.chunk_max(g));
                 if group.len() == 1 {
                     assert!(e.rows as usize <= CHUNK_ROWS_MAX);
                 } else {
@@ -369,6 +371,15 @@ fn round_trips(kind: u64) {
             }
             k += chunks as usize;
         }
+
+        // The bounds a tree reserves and sizes its buffers by.
+        let n = rows.len() as u64;
+        assert!(u64::from(h.key_chunks) <= Schema::key_chunks_max(n));
+        assert!(h.entries() <= schema.chunks_max(n), "case {case}");
+        assert!(
+            part.blocks.len() as u64 <= schema.blocks_max(n),
+            "case {case}"
+        );
 
         // The same rows give the same bytes.
         let mut again = write(&schema, level, &borrow(&rows)).unwrap();
@@ -842,4 +853,84 @@ fn a_point_read_touches_bytes_independent_of_the_chunk_length() {
             println!("{layout:?}, {count} rows: at most {most} bytes touched per value");
         }
     }
+}
+
+/// A part of several filter blocks, written by a writer built for twice its
+/// rows: its filter is what `filter::build` gives for its keys, and each
+/// filter block visits its own keys' hashes and those of the two buckets
+/// at its ends, about twice a block's keys at most, never every key's.
+#[test]
+fn each_filter_block_visits_about_its_own_keys() {
+    use granite_columnar::filter::LINES_START;
+    use granite_columnar::writer::{Pass, Writer};
+    let n: u64 = if cfg!(miri) { 30_000 } else { 330_000 };
+    let schema = Schema::new(0, &fixed(&[1]), Layout::Row);
+    let keys: Vec<[u8; 8]> = (0..n).map(|i| (i * 0x9e37_79b9).to_be_bytes()).collect();
+    let mut keys = keys;
+    keys.sort();
+    let values = [0u8; 9];
+    let mut writer = Writer::new(schema, 2 * n);
+    writer.start(0);
+    let (mut blocks, mut visits) = (Vec::new(), Vec::new());
+    let mut content = vec![0; CONTENT_SIZE];
+    let mut drain = |writer: &mut Writer| loop {
+        let before = writer.work().hashes;
+        let Some(index) = writer.block(&mut content) else {
+            return;
+        };
+        visits.push((index, writer.work().hashes - before));
+        blocks.push(content.clone());
+    };
+    for key in &keys {
+        if !writer.key(key) {
+            writer.seal().unwrap();
+            drain(&mut writer);
+            assert!(writer.key(key));
+        }
+    }
+    writer.end().unwrap();
+    drain(&mut writer);
+    while let Pass::Group(_) = writer.pass() {
+        for _ in &keys {
+            if !writer.row_of(&values).unwrap() {
+                writer.seal().unwrap();
+                drain(&mut writer);
+                assert!(writer.row_of(&values).unwrap());
+            }
+        }
+        writer.end().unwrap();
+        drain(&mut writer);
+    }
+    let h = writer.part();
+    let first = (h.data_blocks + h.key_index_blocks + h.ordinal_index_blocks) as usize;
+    let filters = h.filter_blocks as usize;
+    assert!(cfg!(miri) || filters >= 3, "{filters} filter blocks");
+    let lines = filter::lines(n);
+    let expected = filter::build(keys.iter().map(|k| filter::hash(k)), lines).concat();
+    let per_block = LINES_PER_BLOCK * 64;
+    for j in 0..filters {
+        let block = &blocks[first + j];
+        assert!(block[..LINES_START].iter().all(|&b| b == 0));
+        let want = &expected
+            [(j * per_block).min(expected.len())..((j + 1) * per_block).min(expected.len())];
+        assert_eq!(
+            &block[LINES_START..LINES_START + want.len()],
+            want,
+            "filter block {j}"
+        );
+        assert!(block[LINES_START + want.len()..].iter().all(|&b| b == 0));
+    }
+    let keys_per_block = n.div_ceil(filters as u64);
+    let visited: Vec<u64> = (visits.iter())
+        .filter(|&&(i, _)| i as usize >= first)
+        .map(|&(_, v)| v)
+        .collect();
+    assert_eq!(visited.len(), filters);
+    for (j, &v) in visited.iter().enumerate() {
+        assert!(
+            v <= 2 * keys_per_block + keys_per_block / 10,
+            "filter block {j} visits {v} hashes, {keys_per_block} keys a block"
+        );
+    }
+    println!("{filters} filter blocks of {n} keys visit {visited:?} hashes");
 }

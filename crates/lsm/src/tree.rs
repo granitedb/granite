@@ -27,6 +27,8 @@
 //! every compaction ends within its half.
 
 use granite_base::constants::FORMAT;
+use granite_columnar::part::{BLOCKS_MAX, Schema};
+use granite_columnar::writer::{Pass, Work, Writer};
 use granite_storage::free_set::{FreeSet, Reservation};
 use granite_storage::grid::{self, BLOCK_SIZE, BlockType, HEADER_SIZE, Reference};
 use granite_storage::growth::NoSpace;
@@ -34,11 +36,10 @@ use granite_storage::growth::NoSpace;
 use crate::compaction::{self, Compaction, Io};
 use crate::manifest::{self, KEY_SIZE_MAX, LEVELS, Manifest, Part};
 use crate::memtable::{Full, Memtable, Memtables};
-use crate::part::{self, DATA_BLOCKS_MAX, ROW, SPACE};
+use crate::part;
 
-/// The longest row a part holds, with its length fields.
-pub(crate) const LONGEST: usize = ROW + KEY_SIZE_MAX + FORMAT.row_size_max as usize;
-const _: () = assert!(LONGEST < SPACE, "a row fits in a data block");
+/// Bytes of `_ts`, which a tree puts before each row's values.
+pub const TS: usize = 8;
 
 /// Why a beat did not happen; it changed nothing that a retry repeats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,33 +50,31 @@ pub enum Refused {
     ManifestFull,
 }
 
-/// The timestamps and the longest row of a memtable's inserts.
+/// The timestamps of a memtable's inserts.
 #[derive(Clone, Copy, Default)]
 struct Rows {
     timestamp_min: u64,
     timestamp_max: u64,
-    longest: usize,
 }
 
-/// A flush in progress.
+/// A flush in progress: the frozen memtable read once for its keys and
+/// once per group into the part writer, a chunk a step.
 struct Flush {
     rows: Rows,
     /// The part's id, from the tree and the op of the beat.
     id: u64,
     reservation: Reservation,
-    /// The next row to write, `0` once every row is.
+    /// The next row of the pass, `0` at its end.
     next: usize,
-    /// The rows in the data blocks encoded so far.
-    count: u64,
-    /// The block encoded and not yet written.
+    /// The block handed out and not yet written.
     encoded: Option<(u64, BlockType)>,
-    key_max: Vec<u8>,
     header: Option<Reference>,
 }
 
 /// One LSM tree: its memtables and the flush of the frozen one.
 pub struct Tree {
     pub(crate) id: u32,
+    pub(crate) schema: Schema,
     interval: u64,
     memtables: Memtables,
     mutable: Rows,
@@ -84,8 +83,9 @@ pub struct Tree {
     /// their newest rows.
     floor: u64,
     flush: Option<Flush>,
-    /// The data blocks the flush wrote, in key order.
-    data: Vec<Reference>,
+    writer: Writer,
+    /// An insert's row, `_ts` and the values.
+    row: Vec<u8>,
     /// Rows a part holds at most, the memtable's too.
     pub(crate) rows_max: u64,
     /// The compactions of a half interval, one per level of its parity, and
@@ -94,27 +94,33 @@ pub struct Tree {
     pending: Option<usize>,
 }
 
-/// The most data blocks rows of `total` bytes, none longer than `longest`,
-/// take. Each block but the last holds more than `SPACE - longest` bytes,
-/// or the row after it would have fit.
-fn blocks_max(total: u64, longest: usize) -> u64 {
-    assert!(total > 0 && longest <= LONGEST);
-    (total - 1) / (SPACE - longest + 1) as u64 + 1
+/// The most rows a tree of `schema` may hold in a part: the most whose
+/// part fits its header's references ([`Schema::blocks_max`]), so that
+/// writing a part is never refused.
+pub fn rows_limit(schema: &Schema) -> u64 {
+    let (mut low, mut high) = (1u64, 1 << 32);
+    assert!(schema.blocks_max(low) <= BLOCKS_MAX as u64);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if schema.blocks_max(mid) <= BLOCKS_MAX as u64 {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
 }
 
 impl Tree {
-    /// Tree `id`, with two memtables of `capacity` bytes and at most
-    /// `rows_max` rows, flushed every `interval` ops, an even number, into
-    /// parts of at most `rows_max` rows.
-    pub fn new(id: u32, capacity: u32, interval: u64, rows_max: u64) -> Tree {
+    /// Tree `id` of rows of `schema`, with two memtables of `capacity`
+    /// bytes and at most `rows_max` rows, flushed every `interval` ops, an
+    /// even number, into parts of at most `rows_max` rows, at most
+    /// [`rows_limit`].
+    pub fn new(id: u32, schema: Schema, capacity: u32, interval: u64, rows_max: u64) -> Tree {
         assert!(interval > 0 && interval.is_multiple_of(2));
-        // A data block holds a row at least.
-        assert!((1..=DATA_BLOCKS_MAX as u64).contains(&rows_max));
-        // A memtable's rows take fewer bytes in a part than in its arena.
-        let data_max = blocks_max(u64::from(capacity), LONGEST);
         assert!(
-            data_max <= DATA_BLOCKS_MAX as u64,
-            "a part of a full memtable of {capacity} bytes fits its header"
+            (1..=rows_limit(&schema)).contains(&rows_max),
+            "a part of {rows_max} rows fits its header"
         );
         Tree {
             id,
@@ -123,13 +129,20 @@ impl Tree {
             mutable: Rows::default(),
             floor: 0,
             flush: None,
-            data: Vec::with_capacity(data_max.min(rows_max) as usize),
+            writer: Writer::new(schema.clone(), rows_max),
+            row: Vec::with_capacity(TS + FORMAT.row_size_max as usize),
             rows_max,
             compactions: (0..LEVELS / 2)
-                .map(|_| Compaction::new(id, rows_max))
+                .map(|_| Compaction::new(id, &schema, rows_max))
                 .collect(),
             pending: None,
+            schema,
         }
+    }
+
+    /// The schema of the tree's rows, `_ts` first.
+    pub fn schema(&self) -> &Schema {
+        &self.schema
     }
 
     /// Compaction steps the caller runs after each op: the most steps the
@@ -138,16 +151,17 @@ impl Tree {
         let half = |parity: u8| -> u64 {
             (parity..LEVELS - 1)
                 .step_by(2)
-                .map(|level| compaction::steps_max(level, self.rows_max))
+                .map(|level| compaction::steps_max(&self.schema, level, self.rows_max))
                 .sum()
         };
         half(0).max(half(1)).div_ceil(self.interval / 2)
     }
 
-    /// Inserts `key` with `value`, written at `timestamp`, no older than any
-    /// before, into the mutable memtable, or returns [`Full`] and changes
-    /// nothing: when its arena has no room, or when it holds `rows_max`
-    /// rows and `key` is new.
+    /// Inserts `key` with `value`, the row of the table's columns as
+    /// [`Schema::table_row`] writes it, written at `timestamp`, no older
+    /// than any before, into the mutable memtable, with `timestamp` as its
+    /// `_ts`; or returns [`Full`] and changes nothing: when its arena has no
+    /// room, or when it holds `rows_max` rows and `key` is new.
     pub fn insert(&mut self, key: &[u8], value: &[u8], timestamp: u64) -> Result<(), Full> {
         assert!(key.len() <= KEY_SIZE_MAX, "a key of {} bytes", key.len());
         assert!(value.len() <= FORMAT.row_size_max as usize);
@@ -155,25 +169,31 @@ impl Tree {
             timestamp >= self.floor,
             "timestamps grow, past a frozen memtable's"
         );
+        self.row.clear();
+        self.row.extend_from_slice(&timestamp.to_le_bytes());
+        self.row.extend_from_slice(value);
+        assert!(
+            self.schema.canonical(&self.row),
+            "a row of the tree's schema"
+        );
         let mutable = self.memtables.mutable();
         let first = mutable.is_empty();
         if u64::from(mutable.len()) == self.rows_max && mutable.get(key).is_none() {
             return Err(Full);
         }
-        self.memtables.insert(key, value)?;
+        self.memtables.insert(key, &self.row)?;
         self.floor = timestamp;
         if first {
             self.mutable.timestamp_min = timestamp;
         }
         self.mutable.timestamp_max = timestamp;
-        self.mutable.longest = self.mutable.longest.max(ROW + key.len() + value.len());
         Ok(())
     }
 
     /// The newest value of `key` in the memtables, which hold every row not
-    /// yet in a part of the manifest.
+    /// yet in a part of the manifest, without its `_ts`.
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        self.memtables.get(key)
+        self.memtables.get(key).map(|row| &row[TS..])
     }
 
     /// The memtable that takes writes, then the one being flushed, if any.
@@ -302,25 +322,34 @@ impl Tree {
     /// `None` once every compaction's blocks are written. Hand the block
     /// read to [`Tree::compact_read`], or the grid's reference to
     /// [`Tree::compact_written`], before the next step.
-    pub fn compact_step(&mut self, set: &mut FreeSet, block: &mut [u8]) -> Option<Io> {
+    pub fn compact_step(
+        &mut self,
+        set: &mut FreeSet,
+        block: &mut [u8],
+    ) -> Result<Option<Io>, granite_columnar::part::Error> {
         assert!(self.pending.is_none(), "the last step is done");
         for (i, compaction) in self.compactions.iter_mut().enumerate() {
             if !compaction.active() {
                 continue;
             }
-            if let Some(io) = compaction.step(set, block) {
-                self.pending = Some(i);
-                return Some(io);
+            match compaction.step(set, block)? {
+                Some(Io::Chunk) => return Ok(Some(Io::Chunk)),
+                Some(io) => {
+                    self.pending = Some(i);
+                    return Ok(Some(io));
+                }
+                None => {}
             }
         }
-        None
+        Ok(None)
     }
 
     /// The content of the block the last step asked to read, after its grid
-    /// header, as the grid verified it.
-    pub fn compact_read(&mut self, content: &[u8]) {
+    /// header, as the grid verified it. A part that breaks the format is
+    /// refused with its error, and the compaction cannot go on.
+    pub fn compact_read(&mut self, content: &[u8]) -> Result<(), granite_columnar::part::Error> {
         let i = self.pending.take().expect("a step");
-        self.compactions[i].read(content);
+        self.compactions[i].read(content)
     }
 
     /// The block the last step encoded was handed to the grid, which
@@ -338,8 +367,13 @@ impl Tree {
         if memtable.is_empty() {
             return Ok(());
         }
-        let total = memtable.rows_size() + ROW as u64 * u64::from(memtable.len());
-        let reservation = manifest.reserve(set, blocks_max(total, self.mutable.longest) + 1)?;
+        let rows = u64::from(memtable.len());
+        // The memtable's rows are each key, `_ts` and the table row, so its
+        // bytes and 2 of key length a row are the part's plain bytes.
+        let plain = memtable.rows_size() + 2 * rows;
+        let blocks =
+            (self.schema.blocks_within(1, rows, plain)).min(self.schema.blocks_max(rows) + 1);
+        let reservation = manifest.reserve(set, blocks)?;
         self.memtables.freeze();
         self.floor = self
             .mutable
@@ -351,44 +385,54 @@ impl Tree {
             id: part::id(self.id, op, 0, 0),
             reservation,
             next: self.memtables.frozen().expect("frozen").first(),
-            count: 0,
             encoded: None,
-            key_max: Vec::new(),
             header: None,
         });
+        self.writer.start(0);
         Ok(())
     }
 
-    /// Encodes the flush's next block into `block`, a whole block whose
-    /// header the grid seals, a data block's identity included, and returns
-    /// the address and type to write it with, or `None` once every block is
-    /// written. Hand the grid's reference to [`Tree::written`] before the
-    /// next step.
-    pub fn step(&mut self, set: &mut FreeSet, block: &mut [u8]) -> Option<(u64, BlockType)> {
+    /// The flush's next step: hands out the next block of the part, encoded
+    /// into `block`, a whole block whose header the grid seals, a part
+    /// block's identity included, to write ([`Io::Write`]), or encodes one
+    /// chunk ([`Io::Chunk`]); `None` once every block is written. Hand the
+    /// grid's reference of a block to [`Tree::written`] before the next
+    /// step.
+    pub fn step(&mut self, set: &mut FreeSet, block: &mut [u8]) -> Option<Io> {
         assert_eq!(block.len(), BLOCK_SIZE);
         let flush = self.flush.as_mut()?;
         assert!(flush.encoded.is_none(), "the last block is written");
         if flush.header.is_some() {
             return None;
         }
-        let kind = if flush.next != 0 {
-            let memtable = self.memtables.frozen().expect("frozen");
-            let (next, rows, last) =
-                part::encode_data(memtable, flush.next, &mut block[HEADER_SIZE..]);
-            grid::identify(block, flush.id, self.data.len() as u32);
-            flush.next = next;
-            flush.count += u64::from(rows);
-            if next == 0 {
-                flush.key_max = last.to_vec();
-            }
+        let writer = &mut self.writer;
+        let kind = if let Some(index) = writer.block(&mut block[HEADER_SIZE..]) {
+            grid::identify(block, flush.id, index);
             BlockType::PartData
-        } else {
-            part::encode_header(flush.count, &self.data, &mut block[HEADER_SIZE..]);
+        } else if writer.pass() == Pass::Blocks {
+            writer.header(&mut block[HEADER_SIZE..]);
             BlockType::PartHeader
+        } else {
+            let memtable = self.memtables.frozen().expect("frozen");
+            while let Some((key, row, next)) = memtable.entry(flush.next) {
+                let taken = match writer.pass() {
+                    Pass::Keys => writer.key(key),
+                    // The tree checked every row when it was inserted.
+                    _ => writer.row_of(row).expect("a row of the schema"),
+                };
+                if !taken {
+                    writer.seal().expect("a part within its bounds");
+                    return Some(Io::Chunk);
+                }
+                flush.next = next;
+            }
+            writer.end().expect("a part within its bounds");
+            flush.next = memtable.first();
+            return Some(Io::Chunk);
         };
         let address = set.acquire_reserved(&mut flush.reservation);
         flush.encoded = Some((address, kind));
-        Some((address, kind))
+        Some(Io::Write(address, kind))
     }
 
     /// The block [`Tree::step`] encoded was handed to the grid, which
@@ -398,9 +442,28 @@ impl Tree {
         let (address, kind) = flush.encoded.take().expect("a block encoded");
         assert_eq!(reference.address, address, "the block encoded");
         match kind {
-            BlockType::PartData => self.data.push(reference),
+            BlockType::PartData => self.writer.written(reference),
             _ => flush.header = Some(reference),
         }
+    }
+
+    /// The flush's work so far, its part writer's, for tests that bound a
+    /// step.
+    pub fn work(&self) -> Work {
+        self.writer.work()
+    }
+
+    /// The compactions' work so far, their writers' and readers', for tests
+    /// that bound a step.
+    pub fn compact_work(&self) -> Work {
+        self.compactions
+            .iter()
+            .map(Compaction::work)
+            .fold(Work::default(), |a, b| Work {
+                chunks: a.chunks + b.chunks,
+                bytes: a.bytes + b.bytes,
+                hashes: a.hashes + b.hashes,
+            })
     }
 
     /// Finishes the flush, whose every block must be written and complete:
@@ -418,27 +481,25 @@ impl Tree {
         };
         let header = flush.header.expect("every block of the flush is written");
         let memtable = self.memtables.frozen().expect("frozen");
-        assert_eq!(
-            flush.count,
-            u64::from(memtable.len()),
-            "every row is written"
-        );
-        let first = memtable.first();
-        let (key_min, _, _) = memtable.entry(first).expect("a row");
+        let part = self.writer.part();
+        assert_eq!(part.rows, u64::from(memtable.len()), "every row is written");
+        // An overwritten key keeps only its newest row, so the oldest
+        // write's timestamp may be gone; the newest write's stays.
+        assert!(part.ts_min >= flush.rows.timestamp_min);
+        assert_eq!(part.ts_max, flush.rows.timestamp_max);
         manifest.add(Part {
             tree: self.id,
             level: 0,
-            key_min: key_min.to_vec(),
-            key_max: flush.key_max.clone(),
-            timestamp_min: flush.rows.timestamp_min,
-            timestamp_max: flush.rows.timestamp_max,
-            size: (self.data.len() as u64 + 1) * BLOCK_SIZE as u64,
+            key_min: part.key_min.clone(),
+            key_max: part.key_max.clone(),
+            timestamp_min: part.ts_min,
+            timestamp_max: part.ts_max,
+            size: (part.blocks.len() as u64 + 1) * BLOCK_SIZE as u64,
             header,
         })?;
         let flush = self.flush.take().expect("a flush");
         set.forfeit(flush.reservation);
         self.memtables.release();
-        self.data.clear();
         Ok(())
     }
 }
@@ -452,9 +513,35 @@ pub(crate) mod tests {
     use granite_storage::grid::HEADER_SIZE;
     use granite_storage::growth::GridSize;
 
+    use granite_columnar::codec::{Kind, Type};
+    use granite_columnar::filter::{self, LINE, LINES_PER_BLOCK};
+    use granite_columnar::part::{CONTENT_SIZE, Header, Layout};
+
     use super::*;
 
     const INTERVAL: u64 = 4;
+
+    /// The schema of the tests' trees: one Bytes column of up to 30,000
+    /// bytes.
+    pub(crate) fn schema() -> Schema {
+        let bytes = Type {
+            kind: Kind::Bytes(30_000),
+            nullable: false,
+        };
+        Schema::new(0, &[bytes], Layout::Row)
+    }
+
+    /// The row of [`schema`] whose column holds `raw`.
+    pub(crate) fn encoded(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        schema().table_row(&[Some(raw)], &mut out);
+        out
+    }
+
+    /// Tree `id` of rows of [`schema`].
+    pub(crate) fn test_tree(id: u32, capacity: u32, rows_max: u64) -> Tree {
+        Tree::new(id, schema(), capacity, INTERVAL, rows_max)
+    }
 
     /// Blocks written, by address: their type and their bytes, a whole
     /// block whose header holds what the tree put there (a data block's
@@ -480,12 +567,36 @@ pub(crate) mod tests {
         }
     }
 
-    /// Runs up to `steps` steps of the flush, writing to `disk`.
+    /// Checks that one step, which took the work from `before` to `after`,
+    /// handled at most one chunk or block: one chunk encoded or loaded or
+    /// one key index block searched; at most a chunk's values taken and a
+    /// block's bytes read, and the hashes of about two filter blocks' keys.
+    pub(crate) fn bounded(before: Work, after: Work) {
+        let keys = (LINES_PER_BLOCK * LINE * 8) as u64 / filter::BITS_PER_KEY;
+        assert!(after.chunks - before.chunks <= 1, "{before:?} to {after:?}");
+        assert!(
+            after.bytes - before.bytes <= 2 * CONTENT_SIZE as u64,
+            "{before:?} to {after:?}"
+        );
+        assert!(
+            after.hashes - before.hashes <= 2 * keys + keys / 10,
+            "{before:?} to {after:?}"
+        );
+    }
+
+    /// Runs up to `steps` steps of the flush, writing to `disk`, each
+    /// [`bounded`].
     pub(crate) fn drive(tree: &mut Tree, set: &mut FreeSet, disk: &mut Disk, steps: u64) {
         for _ in 0..steps {
             let mut block = vec![0; BLOCK_SIZE];
-            let Some((address, kind)) = tree.step(set, &mut block) else {
-                return;
+            let before = tree.work();
+            let step = tree.step(set, &mut block);
+            bounded(before, tree.work());
+            let (address, kind) = match step {
+                None => return,
+                Some(Io::Chunk) => continue,
+                Some(Io::Write(address, kind)) => (address, kind),
+                Some(Io::Read(..)) => unreachable!("a flush reads nothing"),
             };
             let reference = Reference {
                 address,
@@ -497,16 +608,21 @@ pub(crate) mod tests {
     }
 
     /// Runs up to `steps` compaction steps, reading from and writing to
-    /// `disk`; returns whether steps were left.
+    /// `disk`, each [`bounded`]; returns whether steps were left.
     pub(crate) fn compact(tree: &mut Tree, set: &mut FreeSet, disk: &mut Disk, steps: u64) -> bool {
         for _ in 0..steps {
             let mut block = vec![0; BLOCK_SIZE];
-            match tree.compact_step(set, &mut block) {
+            let before = tree.compact_work();
+            let step = tree.compact_step(set, &mut block);
+            bounded(before, tree.compact_work());
+            match step.expect("parts of the format") {
                 None => return false,
+                Some(Io::Chunk) => {}
                 Some(Io::Read(reference, kind)) => {
                     let (stored, block) = &disk[&reference.address];
                     assert_eq!((*stored, sum(&block[16..])), (kind, reference.checksum));
-                    tree.compact_read(&block[HEADER_SIZE..]);
+                    tree.compact_read(&block[HEADER_SIZE..])
+                        .expect("parts of the format");
                 }
                 Some(Io::Write(address, kind)) => {
                     let reference = Reference {
@@ -521,22 +637,29 @@ pub(crate) mod tests {
         true
     }
 
-    /// The rows of `part`, read from `disk`.
-    fn read(disk: &Disk, part: &Part) -> Vec<(Vec<u8>, Vec<u8>)> {
+    /// The rows of `part`, read from `disk`, each key and its values
+    /// without `_ts`.
+    pub(crate) fn read(disk: &Disk, part: &Part) -> Vec<(Vec<u8>, Vec<u8>)> {
         let (kind, header) = &disk[&part.header.address];
         assert_eq!(*kind, BlockType::PartHeader);
-        let (count, data) = part::header(&header[HEADER_SIZE..]);
-        let mut rows = Vec::new();
-        for reference in data {
-            let (kind, block) = &disk[&reference.address];
-            assert_eq!(
-                (*kind, sum(&block[16..])),
-                (BlockType::PartData, reference.checksum)
-            );
-            rows.extend(part::rows(&block[HEADER_SIZE..]).map(|(k, v)| (k.to_vec(), v.to_vec())));
-        }
-        assert_eq!(rows.len() as u64, count);
-        rows
+        let header = Header::decode(&header[HEADER_SIZE..]).expect("a part header");
+        let blocks: Vec<&[u8]> = header
+            .blocks
+            .iter()
+            .map(|reference| {
+                let (kind, block) = &disk[&reference.address];
+                assert_eq!(
+                    (*kind, sum(&block[16..])),
+                    (BlockType::PartData, reference.checksum)
+                );
+                &block[HEADER_SIZE..]
+            })
+            .collect();
+        let rows = header.rows(&blocks, &[]).expect("a part of the format");
+        assert_eq!(rows.len() as u64, header.rows);
+        rows.into_iter()
+            .map(|(k, v)| (k, v[TS..].to_vec()))
+            .collect()
     }
 
     /// A random workload of `ops` ops, a multiple of [`INTERVAL`], on two
@@ -566,7 +689,7 @@ pub(crate) mod tests {
     ) {
         let mut random = SplitMix64(seed);
         let mut steps = SplitMix64(schedule);
-        let mut trees = [0, 1].map(|id| Tree::new(id, 1_000_000, INTERVAL, rows_max));
+        let mut trees = [0, 1].map(|id| test_tree(id, 1_000_000, rows_max));
         let mut set = free_set();
         let mut manifest = Manifest::new(1_000);
         let mut disk = Disk::new();
@@ -576,7 +699,7 @@ pub(crate) mod tests {
             for _ in 0..random.next_u64() % 4 {
                 let t = (random.next_u64() % 2) as usize;
                 let key = (random.next_u64() % 200).to_be_bytes().to_vec();
-                let value = vec![op as u8; (random.next_u64() % value_max) as usize];
+                let value = encoded(&vec![op as u8; (random.next_u64() % value_max) as usize]);
                 trees[t].insert(&key, &value, op).unwrap();
                 models[t].insert(key, value);
             }
@@ -600,7 +723,7 @@ pub(crate) mod tests {
                     let mut block = vec![0; BLOCK_SIZE];
                     if half {
                         assert!(
-                            tree.compact_step(&mut set, &mut block).is_none(),
+                            tree.compact_step(&mut set, &mut block).unwrap().is_none(),
                             "the quota suffices"
                         );
                     }
@@ -636,14 +759,13 @@ pub(crate) mod tests {
 
     #[test]
     fn a_flushed_part_holds_the_memtable_rows_in_order() {
-        let mut tree = Tree::new(3, 1_000_000, INTERVAL, DATA_BLOCKS_MAX as u64);
+        let mut tree = test_tree(3, 1_000_000, rows_limit(&schema()));
         let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(10), Disk::new());
         let mut model = BTreeMap::new();
-        // Two data blocks under Miri, four natively.
         let count = if cfg!(miri) { 1_200 } else { 3_000 };
         for i in 0u64..count {
             let key = (i * 7919 % 3_001).to_be_bytes();
-            let value = vec![i as u8; (i % 300) as usize];
+            let value = encoded(&vec![i as u8; (i % 300) as usize]);
             tree.insert(&key, &value, 10 + i).unwrap();
             model.insert(key.to_vec(), value);
         }
@@ -674,7 +796,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_empty_memtable_produces_no_part() {
-        let mut tree = Tree::new(0, 60_000, INTERVAL, DATA_BLOCKS_MAX as u64);
+        let mut tree = test_tree(0, 60_000, rows_limit(&schema()));
         let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(10), Disk::new());
         let free = set.free();
         for op in 1..=12 {
@@ -685,34 +807,35 @@ pub(crate) mod tests {
         assert!(manifest.is_empty() && disk.is_empty());
         assert_eq!(set.free(), free);
         // An overwritten key leaves one row; the tree still flushes it.
-        tree.insert(b"k", b"1", 1).unwrap();
-        tree.insert(b"k", b"2", 2).unwrap();
+        tree.insert(b"k", &encoded(b"1"), 1).unwrap();
+        tree.insert(b"k", &encoded(b"2"), 2).unwrap();
         tree.beat(16, &mut set, &mut manifest).unwrap();
         drive(&mut tree, &mut set, &mut disk, u64::MAX);
         tree.beat(20, &mut set, &mut manifest).unwrap();
         let part = manifest.parts().next().unwrap();
-        assert_eq!(read(&disk, part), [(b"k".to_vec(), b"2".to_vec())]);
+        assert_eq!(read(&disk, part), [(b"k".to_vec(), encoded(b"2"))]);
     }
 
     #[test]
     fn writes_are_accepted_during_a_flush() {
-        let mut tree = Tree::new(0, 1_000_000, INTERVAL, DATA_BLOCKS_MAX as u64);
+        let mut tree = test_tree(0, 1_000_000, rows_limit(&schema()));
         let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(10), Disk::new());
         for i in 0u64..1_000 {
-            tree.insert(&i.to_be_bytes(), &[1; 200], 1).unwrap();
+            tree.insert(&i.to_be_bytes(), &encoded(&[1; 200]), 1)
+                .unwrap();
         }
         tree.beat(4, &mut set, &mut manifest).unwrap();
         drive(&mut tree, &mut set, &mut disk, 1);
         // Mid-flush: a new key and an overwrite of a key being flushed.
-        tree.insert(b"new", b"x", 5).unwrap();
-        tree.insert(&7u64.to_be_bytes(), b"y", 5).unwrap();
-        assert_eq!(tree.get(b"new"), Some(&b"x"[..]));
-        assert_eq!(tree.get(&7u64.to_be_bytes()), Some(&b"y"[..]));
-        assert_eq!(tree.get(&8u64.to_be_bytes()), Some(&[1; 200][..]));
+        tree.insert(b"new", &encoded(b"x"), 5).unwrap();
+        tree.insert(&7u64.to_be_bytes(), &encoded(b"y"), 5).unwrap();
+        assert_eq!(tree.get(b"new"), Some(&encoded(b"x")[..]));
+        assert_eq!(tree.get(&7u64.to_be_bytes()), Some(&encoded(b"y")[..]));
+        assert_eq!(tree.get(&8u64.to_be_bytes()), Some(&encoded(&[1; 200])[..]));
         drive(&mut tree, &mut set, &mut disk, u64::MAX);
         tree.beat(8, &mut set, &mut manifest).unwrap();
-        assert_eq!(tree.get(b"new"), Some(&b"x"[..]));
-        assert_eq!(tree.get(&7u64.to_be_bytes()), Some(&b"y"[..]));
+        assert_eq!(tree.get(b"new"), Some(&encoded(b"x")[..]));
+        assert_eq!(tree.get(&7u64.to_be_bytes()), Some(&encoded(b"y")[..]));
         assert_eq!(tree.get(&8u64.to_be_bytes()), None, "in the part now");
         let part = manifest.parts().next().unwrap();
         assert_eq!(read(&disk, part).len(), 1_000);
@@ -755,16 +878,17 @@ pub(crate) mod tests {
     fn compacting_a_clipped_part_writes_only_its_visible_rows() {
         let key = |i: u64| i.to_be_bytes().to_vec();
         for (min, max) in [(100, 199), (0, 51), (551, 10_000), (101, 101)] {
-            let mut tree = Tree::new(0, 1_000_000, INTERVAL, DATA_BLOCKS_MAX as u64);
+            let mut tree = test_tree(0, 1_000_000, rows_limit(&schema()));
             let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(10), Disk::new());
             let mut model = BTreeMap::new();
             for i in 0..300 {
-                tree.insert(&key(2 * i), &[i as u8; 40], 1).unwrap();
-                model.insert(key(2 * i), vec![i as u8; 40]);
+                tree.insert(&key(2 * i), &encoded(&[i as u8; 40]), 1)
+                    .unwrap();
+                model.insert(key(2 * i), encoded(&[i as u8; 40]));
             }
             tree.beat(4, &mut set, &mut manifest).unwrap();
             drive(&mut tree, &mut set, &mut disk, u64::MAX);
-            tree.insert(&key(1_000), b"newer", 5).unwrap();
+            tree.insert(&key(1_000), &encoded(b"newer"), 5).unwrap();
             tree.beat(8, &mut set, &mut manifest).unwrap();
             drive(&mut tree, &mut set, &mut disk, u64::MAX);
             tree.beat(12, &mut set, &mut manifest).unwrap();
@@ -796,8 +920,8 @@ pub(crate) mod tests {
                     (&rows[0].0, &rows[rows.len() - 1].0)
                 );
                 // Output k of the compaction at op 12 out of level 0.
-                let (_, data) = part::header(&disk[&part.header.address].1[HEADER_SIZE..]);
-                for (index, reference) in data.enumerate() {
+                let header = Header::decode(&disk[&part.header.address].1[HEADER_SIZE..]).unwrap();
+                for (index, reference) in header.blocks.iter().enumerate() {
                     let block = &disk[&reference.address].1;
                     assert_eq!(block[16..24], part::id(0, 12, 1, k as u32).to_le_bytes());
                     assert_eq!(block[28..32], (index as u32).to_le_bytes());
@@ -806,25 +930,149 @@ pub(crate) mod tests {
         }
     }
 
+    /// The reservations of flushes and compactions hold every block they
+    /// write, for random schemas in every layout: parts whose constant and
+    /// dictionary columns encode far better than their merge, the longest
+    /// keys and values, a clipped input, and a merge whose last output has
+    /// one row. A block past a reservation stops the test in
+    /// `FreeSet::acquire_reserved`; the test also compares each
+    /// compaction's blocks written with the blocks it reserved.
+    #[test]
+    fn reservations_hold_every_block_flushes_and_compactions_write() {
+        let cases = if cfg!(miri) { 2 } else { 200 };
+        for case in 0..cases {
+            let mut random = SplitMix64(0x7135 ^ case << 16);
+            let mut pick = |n: u64| random.next_u64() % n;
+            let types: Vec<Type> = (0..1 + pick(4))
+                .map(|_| {
+                    let max = [8, 300, 3_000][pick(3) as usize];
+                    let kind = match pick(4) {
+                        0 | 1 => Kind::Fixed([1, 2, 4, 8, 16][pick(5) as usize]),
+                        2 => Kind::Bytes(max),
+                        _ => Kind::String(max),
+                    };
+                    Type {
+                        kind,
+                        nullable: pick(4) == 0,
+                    }
+                })
+                .collect();
+            let n = types.len() as u16;
+            let layout = match pick(3) {
+                0 => Layout::Row,
+                1 => Layout::Columnar,
+                _ => {
+                    let k = 1 + pick(u64::from(n)) as u16;
+                    let groups = [(0..k).collect::<Vec<u16>>(), (k..n).collect()];
+                    Layout::Groups(groups.into_iter().filter(|g| !g.is_empty()).collect())
+                }
+            };
+            let schema = Schema::new(0, &types, layout);
+            // At least the 2 rows of the third part.
+            let rows_max = (2 + pick(if cfg!(miri) { 20 } else { 200 })).min(rows_limit(&schema));
+            let key_len = 8 + pick(KEY_SIZE_MAX as u64 - 7) as usize;
+            let key = |i: u64| [vec![0x5a; key_len - 8], i.to_be_bytes().to_vec()].concat();
+            // Each column's value: constant `c`, at its longest.
+            let row = |c: u8| {
+                let cells: Vec<Vec<u8>> = types
+                    .iter()
+                    .map(|t| {
+                        vec![
+                            c;
+                            t.max()
+                                .map_or(t.width() - usize::from(t.nullable), |m| m as usize)
+                        ]
+                    })
+                    .collect();
+                let cells: Vec<Option<&[u8]>> = cells.iter().map(|v| Some(&v[..])).collect();
+                let mut out = Vec::new();
+                schema.table_row(&cells, &mut out);
+                out
+            };
+            let longest = KEY_SIZE_MAX + TS + row(0).len() + 64;
+            let capacity = u32::try_from(4 * rows_max as usize * longest + (1 << 20)).unwrap();
+            let mut tree = Tree::new(0, schema.clone(), capacity, INTERVAL, rows_max);
+            let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(100), Disk::new());
+            // Even keys of 1, odd keys of 2, then key 0 and one past the
+            // others of 3 and 4: the merge interleaves them.
+            let parts: [Vec<(u64, u8)>; 5] = [
+                (0..rows_max).map(|i| (2 * i, 1)).collect(),
+                (0..rows_max).map(|i| (2 * i + 1, 2)).collect(),
+                vec![(0, 3), (2 * rows_max, 4)],
+                (0..rows_max).map(|i| (2 * i, 5)).collect(),
+                (0..rows_max).map(|i| (2 * i + 1, 6)).collect(),
+            ];
+            for (p, rows) in parts.iter().enumerate() {
+                for &(i, c) in rows {
+                    tree.insert(&key(i), &row(c), 1 + 4 * p as u64).unwrap();
+                }
+                tree.beat(4 + 4 * p as u64, &mut set, &mut manifest)
+                    .unwrap();
+                drive(&mut tree, &mut set, &mut disk, u64::MAX);
+            }
+            tree.beat(24, &mut set, &mut manifest).unwrap();
+            if case % 3 == 0 {
+                // The odd keys' part, clipped to its middle, as a move would install it.
+                let older = manifest.level(0, 0).nth(1).unwrap().clone();
+                manifest.remove(&older);
+                let clipped = Part {
+                    key_min: key(rows_max / 2),
+                    key_max: key(rows_max + rows_max / 2),
+                    ..older
+                };
+                manifest.add(clipped).unwrap();
+            }
+            let mut compacted = 0;
+            for op in (26..60).step_by(2) {
+                let available = set.available();
+                tree.compact(op, &mut set, &manifest).unwrap();
+                let reserved = available - set.available();
+                let before = disk.len();
+                compact(&mut tree, &mut set, &mut disk, u64::MAX);
+                let written = (disk.len() - before) as u64;
+                assert!(
+                    written <= reserved,
+                    "case {case}: {written} blocks written, {reserved} reserved"
+                );
+                compacted += u64::from(written > 0);
+                tree.beat(op, &mut set, &mut manifest).unwrap();
+            }
+            assert!(compacted >= 3, "case {case}: {compacted} compactions");
+            let rows = |p: &Part| {
+                Header::decode(&disk[&p.header.address].1[HEADER_SIZE..])
+                    .unwrap()
+                    .rows
+            };
+            let single = (1..LEVELS).any(|l| manifest.level(0, l).any(|p| rows(p) == 1));
+            assert!(
+                case % 3 == 0 || single,
+                "case {case}: a merge's last output of one row"
+            );
+        }
+    }
+
     #[test]
     #[should_panic(expected = "timestamps grow, past a frozen memtable's")]
     fn a_write_after_the_beat_at_its_op_is_rejected() {
-        let mut tree = Tree::new(0, 60_000, INTERVAL, DATA_BLOCKS_MAX as u64);
+        let mut tree = test_tree(0, 60_000, rows_limit(&schema()));
         let (mut set, mut manifest) = (free_set(), Manifest::new(10));
-        tree.insert(b"a", b"1", 4).unwrap();
+        tree.insert(b"a", &encoded(b"1"), 4).unwrap();
         tree.beat(4, &mut set, &mut manifest).unwrap();
-        let _ = tree.insert(b"b", b"2", 4);
+        let _ = tree.insert(b"b", &encoded(b"2"), 4);
     }
 
     #[test]
     fn exhaustion_is_refused_with_a_typed_error_and_changes_nothing() {
         // A full memtable refuses the insert.
-        let mut tree = Tree::new(0, 4_000, INTERVAL, DATA_BLOCKS_MAX as u64);
+        let mut tree = test_tree(0, 4_000, rows_limit(&schema()));
         let mut inserted = 0u32;
-        while tree.insert(&inserted.to_be_bytes(), &[0; 100], 1).is_ok() {
+        while tree
+            .insert(&inserted.to_be_bytes(), &encoded(&[0; 100]), 1)
+            .is_ok()
+        {
             inserted += 1;
         }
-        assert_eq!(tree.insert(b"x", &[0; 100], 1), Err(Full));
+        assert_eq!(tree.insert(b"x", &encoded(&[0; 100]), 1), Err(Full));
         assert_eq!(tree.memtables().0.len(), inserted);
 
         // A free set without room refuses the beat; it goes ahead once the grid grows.
@@ -840,7 +1088,7 @@ pub(crate) mod tests {
         assert_eq!(manifest.len(), 1);
 
         // A full manifest refuses the beat that would add a part, and keeps the flush.
-        tree.insert(b"y", b"1", 9).unwrap();
+        tree.insert(b"y", &encoded(b"1"), 9).unwrap();
         tree.beat(12, &mut set, &mut manifest).unwrap();
         drive(&mut tree, &mut set, &mut disk, u64::MAX);
         let free = set.free();
@@ -848,7 +1096,9 @@ pub(crate) mod tests {
             tree.beat(16, &mut set, &mut manifest),
             Err(Refused::ManifestFull)
         );
-        assert!(tree.flushing() && tree.get(b"y") == Some(&b"1"[..]) && set.free() == free);
+        assert!(
+            tree.flushing() && tree.get(b"y") == Some(&encoded(b"1")[..]) && set.free() == free
+        );
         let mut bigger = Manifest::new(2);
         manifest
             .parts()
@@ -865,11 +1115,12 @@ pub(crate) mod tests {
         assert!(tree.compacting());
 
         // A memtable of `rows_max` rows refuses a new key, not an overwrite.
-        let mut tree = Tree::new(1, 60_000, INTERVAL, 2);
-        tree.insert(b"a", b"1", 1).unwrap();
-        tree.insert(b"b", b"1", 1).unwrap();
-        assert_eq!(tree.insert(b"c", b"1", 1), Err(Full));
-        tree.insert(b"a", b"2", 1).unwrap();
-        assert_eq!(tree.get(b"a"), Some(&b"2"[..]));
+        let mut tree = test_tree(1, 60_000, 2);
+        let (one, two) = (encoded(b"1"), encoded(b"2"));
+        tree.insert(b"a", &one, 1).unwrap();
+        tree.insert(b"b", &one, 1).unwrap();
+        assert_eq!(tree.insert(b"c", &one, 1), Err(Full));
+        tree.insert(b"a", &two, 1).unwrap();
+        assert_eq!(tree.get(b"a"), Some(&two[..]));
     }
 }

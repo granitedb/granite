@@ -82,11 +82,38 @@ fn packed(n: usize, bits: u32) -> usize {
     (n * bits as usize).div_ceil(8)
 }
 
+/// Buffers the encoders reuse: once they are as large as the largest chunk,
+/// encoding allocates nothing.
+#[derive(Default)]
+pub struct Scratch {
+    /// The values as integers, sorted, for codecs 1 and 2.
+    ints: Vec<u128>,
+    /// The rows of the distinct values, in ascending byte order.
+    order: Vec<u32>,
+    /// A column chunk's validity flags and its values or offsets.
+    flags: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl Scratch {
+    /// Buffers for chunks of at most `rows` values and `bytes` bytes of
+    /// values or offsets.
+    pub fn with_capacity(rows: usize, bytes: usize) -> Scratch {
+        Scratch {
+            ints: Vec::with_capacity(rows),
+            order: Vec::with_capacity(rows),
+            flags: Vec::with_capacity(rows),
+            data: Vec::with_capacity(bytes),
+        }
+    }
+}
+
 /// The reference of codecs 1 and 2 and the bits of the largest difference
 /// from it, for values of `width` bytes, at most 16.
-fn frame(values: &[u8], width: usize) -> (u128, u32) {
+fn frame(values: &[u8], width: usize, v: &mut Vec<u128>) -> (u128, u32) {
     let m = mask(width);
-    let mut v: Vec<u128> = values.chunks(width).map(load).collect();
+    v.clear();
+    v.extend(values.chunks(width).map(load));
     v.sort_unstable();
     v.dedup();
     let (Some(&first), Some(&last)) = (v.first(), v.last()) else {
@@ -104,12 +131,13 @@ fn frame(values: &[u8], width: usize) -> (u128, u32) {
     (reference, bits(span.expect("a value")))
 }
 
-/// The distinct values, in ascending byte order.
-fn entries(values: &[u8], width: usize) -> Vec<&[u8]> {
-    let mut d: Vec<&[u8]> = values.chunks(width).collect();
-    d.sort_unstable();
-    d.dedup();
-    d
+/// The rows of the distinct values, one row each, in ascending byte order.
+fn entries(values: &[u8], width: usize, order: &mut Vec<u32>) {
+    let value = |i: &u32| &values[*i as usize * width..][..width];
+    order.clear();
+    order.extend(0..(values.len() / width) as u32);
+    order.sort_unstable_by(|a, b| value(a).cmp(value(b)));
+    order.dedup_by(|a, b| value(a) == value(b));
 }
 
 /// Bits of a dictionary index for `d` entries.
@@ -140,18 +168,28 @@ struct Analysis<'v> {
     width: usize,
     /// Reference and bits of codecs 1 and 2, if the values are integers.
     frame: Option<(u128, u32)>,
-    entries: Vec<&'v [u8]>,
+    /// The rows of the distinct values, in ascending byte order.
+    entries: &'v [u32],
+    values: &'v [u8],
 }
 
 impl<'v> Analysis<'v> {
-    fn new(values: &'v [u8], width: usize) -> Analysis<'v> {
+    fn new(values: &'v [u8], width: usize, scratch: &'v mut Scratch) -> Analysis<'v> {
         assert!(width > 0 && values.len().is_multiple_of(width));
+        let frame = (width <= INTEGER_WIDTH_MAX).then(|| frame(values, width, &mut scratch.ints));
+        entries(values, width, &mut scratch.order);
         Analysis {
             rows: values.len() / width,
             width,
-            frame: (width <= INTEGER_WIDTH_MAX).then(|| frame(values, width)),
-            entries: entries(values, width),
+            frame,
+            entries: &scratch.order,
+            values,
         }
+    }
+
+    /// Distinct value `i`, in ascending byte order.
+    fn entry(&self, i: usize) -> &'v [u8] {
+        &self.values[self.entries[i] as usize * self.width..][..self.width]
     }
 
     /// Bits per field of `codec`, if it can encode the values.
@@ -195,8 +233,13 @@ impl<'v> Analysis<'v> {
             }
             Codec::Dictionary => {
                 out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
-                self.entries.iter().for_each(|e| out.extend_from_slice(e));
-                let index = |v| self.entries.binary_search(&v).expect("an entry") as u64;
+                (0..self.entries.len()).for_each(|i| out.extend_from_slice(self.entry(i)));
+                let index = |v: &[u8]| {
+                    let found = self
+                        .entries
+                        .binary_search_by(|&e| self.values[e as usize * w..][..w].cmp(v));
+                    found.expect("an entry") as u64
+                };
                 pack(out, values.chunks(w).map(index), bits);
             }
         }
@@ -207,7 +250,12 @@ impl<'v> Analysis<'v> {
 /// Appends `values`, of `width` bytes each, encoded with the codec the rule
 /// picks, and returns it.
 pub fn encode(values: &[u8], width: usize, out: &mut Vec<u8>) -> Codec {
-    let a = Analysis::new(values, width);
+    encode_with(values, width, &mut Scratch::default(), out)
+}
+
+/// [`encode`], with the buffers of `scratch`.
+pub fn encode_with(values: &[u8], width: usize, scratch: &mut Scratch, out: &mut Vec<u8>) -> Codec {
+    let a = Analysis::new(values, width, scratch);
     let codec = CODECS
         .into_iter()
         .filter_map(|c| Some((a.size(c)?, c)))
@@ -222,7 +270,8 @@ pub fn encode(values: &[u8], width: usize, out: &mut Vec<u8>) -> Codec {
 /// false if it cannot encode them: codecs 1 and 2 need values of at most 16
 /// bytes that differ from the reference by at most 64 bits.
 pub fn encode_as(codec: Codec, values: &[u8], width: usize, out: &mut Vec<u8>) -> bool {
-    let a = Analysis::new(values, width);
+    let mut scratch = Scratch::default();
+    let a = Analysis::new(values, width, &mut scratch);
     let applies = a.size(codec).is_some();
     if applies {
         a.write(codec, values, out);
@@ -453,8 +502,19 @@ impl Type {
 /// same bytes. Refuses, before it appends anything, a String or Bytes value
 /// longer than its maximum and a String value that is not UTF-8.
 pub fn encode_values(ty: Type, values: &[Option<&[u8]>], out: &mut Vec<u8>) -> Result<(), Refused> {
+    encode_values_with(ty, values.iter().copied(), &mut Scratch::default(), out)
+}
+
+/// [`encode_values`], with the values one per row from `values`, which it
+/// goes through several times, and the buffers of `scratch`.
+pub fn encode_values_with<'v>(
+    ty: Type,
+    values: impl Iterator<Item = Option<&'v [u8]>> + Clone,
+    scratch: &mut Scratch,
+    out: &mut Vec<u8>,
+) -> Result<(), Refused> {
     if let Some(max) = ty.max() {
-        for v in values.iter().flatten() {
+        for v in values.clone().flatten() {
             if v.len() as u64 > u64::from(max) {
                 return Err(Refused::TooLong);
             }
@@ -464,17 +524,23 @@ pub fn encode_values(ty: Type, values: &[Option<&[u8]>], out: &mut Vec<u8>) -> R
         }
     }
     assert!(
-        ty.nullable || values.iter().all(Option::is_some),
+        ty.nullable || values.clone().all(|v| v.is_some()),
         "a null in a column that is not nullable"
     );
+    // Out of the scratch while it encodes them.
+    let (mut flags, mut data) = (
+        std::mem::take(&mut scratch.flags),
+        std::mem::take(&mut scratch.data),
+    );
     if ty.nullable {
-        let flags: Vec<u8> = values.iter().map(|v| u8::from(v.is_some())).collect();
-        encode(&flags, 1, out);
+        flags.clear();
+        flags.extend(values.clone().map(|v| u8::from(v.is_some())));
+        encode_with(&flags, 1, scratch, out);
     }
+    data.clear();
     match ty.kind {
         Kind::Fixed(w) => {
             let w = usize::from(w);
-            let mut data = Vec::with_capacity(values.len() * w);
             for v in values {
                 match v {
                     Some(v) => {
@@ -485,24 +551,22 @@ pub fn encode_values(ty: Type, values: &[Option<&[u8]>], out: &mut Vec<u8>) -> R
                     None => data.resize(data.len() + w, 0),
                 }
             }
-            encode(&data, w, out);
+            encode_with(&data, w, scratch, out);
         }
         Kind::Bytes(_) | Kind::String(_) => {
-            let (mut ends, mut end) = (Vec::with_capacity(4 * values.len()), 0u32);
-            for v in values {
+            let mut end = 0u32;
+            for v in values.clone() {
                 let len = u32::try_from(v.map_or(0, <[u8]>::len)).ok();
                 end = len
                     .and_then(|len| end.checked_add(len))
                     .expect("contents of less than 4 GiB");
-                ends.extend_from_slice(&end.to_le_bytes());
+                data.extend_from_slice(&end.to_le_bytes());
             }
-            encode(&ends, 4, out);
-            values
-                .iter()
-                .flatten()
-                .for_each(|v| out.extend_from_slice(v));
+            encode_with(&data, 4, scratch, out);
+            values.flatten().for_each(|v| out.extend_from_slice(v));
         }
     }
+    (scratch.flags, scratch.data) = (flags, data);
     Ok(())
 }
 

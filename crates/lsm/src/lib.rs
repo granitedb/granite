@@ -5,6 +5,7 @@ pub mod compaction;
 pub mod manifest;
 pub mod memtable;
 pub mod part;
+mod reader;
 pub mod scan;
 pub mod segment;
 pub mod tree;

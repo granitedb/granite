@@ -483,7 +483,7 @@ Design reference for the whole phase: `docs/01-storage.md`.
 
 **Gates.**
 - [ ] Model test: every point read returns the model's value, for present and absent keys, across flushes and compactions.
-- [ ] With filters and index blocks cached, a hit in a `row`-layout part at level L performs exactly one device read; in a `columnar` part, one per requested column, all submitted in one batch (counters).
+- [ ] With filters, index blocks and key chunks cached, a hit in a `row`-layout part at level L performs exactly one device read; in a `columnar` part, one per requested column, all submitted in one batch. With the part's key chunk not cached, a hit performs exactly one read more, before that batch (counters).
 - [ ] An insert of a time-ordered id newer than every part's key range performs zero device reads and zero filter probes (counter).
 - [ ] A batch of 1,000 lookups submits its reads together: the number of submission calls is bounded by a constant, not by 1,000 (counter).
 - [ ] A report gives point-read latency (median, p99, p99.9) by level depth 0 to 6 for each layout on real hardware, with a cold block cache and a warm one.

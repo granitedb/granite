@@ -638,6 +638,28 @@ fn chunks_beyond_the_data_blocks_are_refused() {
     }
 }
 
+/// An ordinal entry whose rows reach past the part's, even by wrapping
+/// around, is refused before a reader adds to its first row.
+#[test]
+fn entries_past_the_parts_rows_are_refused() {
+    let rows = golden_rows();
+    let mut part = write(&golden_schema(Layout::Row), 0, &borrow(&rows)).unwrap();
+    seal(&mut part);
+    let h = part.header.clone();
+    let last = h.entries() - 1;
+    let (block, at) = h.place(last);
+    let entry = h.entry(last, &part.blocks[block]).unwrap();
+    for (first, refused) in [
+        (entry.first, false),
+        (h.rows - u64::from(entry.rows) + 1, true),
+        (u64::MAX, true),
+    ] {
+        let mut bytes = part.blocks[block].clone();
+        bytes[at..at + 8].copy_from_slice(&first.to_le_bytes());
+        assert_eq!(h.entry(last, &bytes).is_err(), refused, "first {first}");
+    }
+}
+
 /// A header whose column has an unknown kind, or a fixed width over
 /// 65,535 bytes, is refused.
 #[test]

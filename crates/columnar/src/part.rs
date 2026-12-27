@@ -788,6 +788,7 @@ impl Header {
         };
         if entry.rows == 0
             || entry.length == 0
+            || (entry.first.checked_add(u64::from(entry.rows))).is_none_or(|end| end > self.rows)
             || entry.block >= self.data_blocks
             || u64::from(entry.offset) + u64::from(entry.length) > CONTENT_SIZE as u64
         {

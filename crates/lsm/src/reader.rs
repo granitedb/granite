@@ -47,6 +47,8 @@ enum Pending {
 /// compaction.
 pub(crate) struct Parts {
     pub(crate) parts: Vec<Part>,
+    /// The tree's schema, which every part's header must give.
+    schema: Schema,
     /// The decoded headers of the last parts opened, part `i` in slot
     /// `i % headers.len()`, and which part each slot holds.
     headers: Vec<Header>,
@@ -72,6 +74,7 @@ impl Parts {
         };
         Parts {
             parts: Vec::with_capacity(parts),
+            schema: schema.clone(),
             headers: (0..keep)
                 .map(|_| Header::with_capacity(schema, blocks))
                 .collect(),
@@ -148,6 +151,9 @@ impl Parts {
                     != part.size / granite_storage::grid::BLOCK_SIZE as u64
                 {
                     return Err(Error::Corrupt("a header of its manifest entry's size"));
+                }
+                if header.schema != self.schema {
+                    return Err(Error::Corrupt("a part of its tree's schema"));
                 }
                 self.slots[slot] = Some(i);
                 self.opened += 1;

@@ -74,7 +74,7 @@ Every number here comes from the simulator's data-center latency model (25 to 25
 
 ## Runs
 
-The seed gate runs are on d3090772, the card's last commit that changes the replica or the checker (0f25f53c after it only adds a test), with ring replication, the replica's default, at 4 jobs at nice 19 under the project's load lock. Each ran from a copy of the tree without its git directory, so the runner prints "commit unknown". Logs are kept outside the repository with the card's notes.
+The seed gate runs in this table are on d3090772, the last commit that changes the replica or the checker before the start_view fix ("A start_view from before a restart" below, which lists the runs repeated with it), with ring replication, the replica's default, at 4 jobs at nice 19 under the project's load lock. Each ran from a copy of the tree without its git directory, so the runner prints "commit unknown". Logs are kept outside the repository with the card's notes.
 
 | Scenario | Seeds | Failed |
 |---|---:|---:|
@@ -143,6 +143,26 @@ On 095d3a4f, before the long runs:
 | `clients` | 0 to 199 | 0 | 10 s |
 
 On f0b75a2e, with the gate 1 test's seed ranges added, the same runs again passed: `failover` 0 to 999 and the other four 0 to 199, 0 failed each.
+
+## A start_view from before a restart
+
+Review found this after the runs on d3090772. It is fixed in 1ce6ba68 and 43920a14. No seed run reported it; unit tests show each half, not a whole cluster losing an op.
+
+- A replica that restarts unsure where its log ends (recovering_head) asks its view's primary for the log. It took any start_view of that view as the answer, also one sent before its restart.
+- Such a start_view can be older than what the replica acknowledged. The replica then cut its log and could nack an op it had acknowledged. If the primary failed too, a view change could truncate a committed op.
+- With direct replication, a backup gets a view's ops only over the primary's own link, in order, so a start_view still queued there is never older than what the backup acknowledged. By ring, prepares come from another replica while the primary's link still connects, so it can be.
+- Now the request carries a nonce, the monotonic clock's reading at the restart, and the start_view that answers it carries the nonce back. In recovering_head, a replica takes a start_view of the view its log is from only with its own nonce. Document 02 sections 2 and 5 and document 02a R5.2a say so.
+- Tests: `recovering_head_adopts_no_start_view_of_its_view_from_before_the_restart` and `a_start_view_carries_back_the_nonce_of_its_request`, which fail without the fix. An assertion checks that a replica in recovering_head has a nonce before it asks (5dd00ded).
+
+Runs repeated on 43920a14, this branch merged with main and with the fix. The later commits change comments and this report only.
+
+| Scenario | Seeds | Result |
+|---|---:|---|
+| `recovery-exclusions` | 0 to 19,999 | the same 49 seeds with the same reasons as on d3090772, no violation |
+| `sync` | 0 to 999 | 0 failed |
+| `sync-crash` | 0 to 999 | 0 failed |
+
+These runs show that the fix breaks nothing they cover. They do not show that a run ever refused an old start_view; the two unit tests do. `just check` passed on the merged branch with the fix. Gate 4's `replica` run of 0 to 99,999 is repeated on 43920a14 too, and its result is recorded in the card's issue.
 
 ## Recovery seed 4522
 

@@ -14,6 +14,8 @@ workspace = true
 [dependencies]
 granite-base.workspace = true
 granite-storage.workspace = true
+# The part format it writes and reads (document 01 section 4).
+granite-columnar.workspace = true
 
 [dev-dependencies]
 granite-io.workspace = true

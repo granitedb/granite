@@ -12,7 +12,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-granite-lsm.workspace = true
 granite-base.workspace = true
 granite-storage.workspace = true
 # Buffers and the storage trait of the grid's chunk reads (crate::read);

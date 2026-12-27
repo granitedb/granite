@@ -173,8 +173,8 @@ Package names carry a `granite-` prefix (`crates/vsr` is the package `granite-vs
 | `crates/base` | Checksums, fixed-layout helpers, the message header, ids, error codes, constants | |
 | `crates/io` | Traits and the three backends | base |
 | `crates/storage` | Superblock, WAL, grid, free set, block cache | base, io |
-| `crates/lsm` | Memtable, manifest, levels, compaction, iterators | storage |
-| `crates/columnar` | Part format, codecs, filters, skip indexes | lsm |
+| `crates/columnar` | Part format, codecs, filters, skip indexes | storage |
+| `crates/lsm` | Memtable, manifest, levels, compaction, iterators, point reads | columnar |
 | `crates/types` | Type system, encodings, expressions | base |
 | `crates/schema` | Catalog objects and validation | types |
 | `crates/schemac` | Schema and program text syntax: compilers to the binary catalog and the program IR, printers back to text, program reports. Client tooling, never linked into the server | schema, txn |

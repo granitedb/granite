@@ -21,8 +21,8 @@ ALLOWED = {
     "granite-base": [],
     "granite-io": ["granite-base"],
     "granite-storage": ["granite-base", "granite-io"],
-    "granite-lsm": ["granite-storage"],
-    "granite-columnar": ["granite-lsm"],
+    "granite-columnar": ["granite-storage"],
+    "granite-lsm": ["granite-columnar"],
     "granite-types": ["granite-base"],
     "granite-schema": ["granite-types"],
     "granite-txn": ["granite-schema", "granite-lsm"],
@@ -73,7 +73,9 @@ def self_test():
     # The server never parses schema text (T1.4.5).
     assert "granite-schemac" not in below("granite")
     assert "granite-schemac" in below("granite-sim")
-    assert violations({"granite-lsm": ["granite-storage", "granite-base"]}) == []
+    assert violations({"granite-lsm": ["granite-columnar", "granite-storage", "granite-base"]}) == []
+    # The tree writes and reads parts (T1.3.5): the part format sits below it.
+    assert violations({"granite-columnar": ["granite-lsm"]}) == ["granite-columnar must not depend on granite-lsm"]
     # Injected bugs: wrong directions that form no cycle, so Cargo accepts them.
     assert violations({"granite-types": ["granite-base", "granite-io"]}) == [
         "granite-types must not depend on granite-io"

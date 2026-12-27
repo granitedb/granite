@@ -38,18 +38,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::ops::RangeInclusive;
 
-use granite_base::constants::FORMAT;
 use granite_storage::free_set::{FreeSet, Reservation};
 use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
 use granite_storage::growth::NoSpace;
 
-/// Levels of a tree: level 0, whose parts may overlap, and 1 to 6.
-pub const LEVELS: u8 = 7;
-/// Longest key a part's range may have: the largest primary key between a
-/// 64-bit token and a 64-bit timestamp (document 01 section 3, Keys).
-// shortcut: secondary index keys (document 01 section 6) may be longer;
-// raise this when their encoding is fixed.
-pub const KEY_SIZE_MAX: usize = FORMAT.primary_key_size_max as usize + 16;
+/// Levels of a tree, and the longest key a part's range may have: the
+/// part format's, which the tree writes.
+pub use granite_columnar::part::{KEY_SIZE_MAX, LEVELS};
 
 // The content of a manifest block, after the grid header: the reference of
 // the block before it (address `u64`, checksum `u128`; address 0 on the
@@ -971,6 +966,7 @@ impl Loader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use granite_base::constants::FORMAT;
     use granite_io::memory::SplitMix64;
     use granite_storage::growth::GridSize;
 

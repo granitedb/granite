@@ -30,9 +30,16 @@ use crate::codec::{self, Kind, Type, Values};
 use crate::filter::{self, LINE, LINES_PER_BLOCK, LINES_START};
 use granite_base::checksum::checksum;
 use granite_base::constants::FORMAT;
-use granite_lsm::manifest::{KEY_SIZE_MAX, LEVELS};
 use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
 
+/// Levels of a tree: level 0, whose parts may overlap, and 1 to 6
+/// (document 01 section 3, Levels).
+pub const LEVELS: u8 = 7;
+/// Longest key a part may hold: the largest primary key between a 64-bit
+/// token and a 64-bit timestamp (document 01 section 3, Keys).
+// shortcut: secondary index keys (document 01 section 6) may be longer;
+// raise this when their encoding is fixed.
+pub const KEY_SIZE_MAX: usize = FORMAT.primary_key_size_max as usize + 16;
 /// The part format version this code writes and reads.
 pub const VERSION: u16 = 5;
 /// The version of a group chunk's header, its first byte.

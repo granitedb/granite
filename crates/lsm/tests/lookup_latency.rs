@@ -240,7 +240,7 @@ fn point_read_latency_by_depth() {
         let mut lookup = Lookup::new(&tree, 1, 8);
         let mut random = granite_io::memory::SplitMix64(0x7135);
         for cached in [Cached::Cold, Cached::Warm, Cached::KeyChunkNot, Cached::All] {
-            let mut cache = Cache::new(4 * all.len());
+            let mut cache = Cache::new((4 * all.len()).next_multiple_of(8));
             let base: Vec<(Reference, BlockType)> = match cached {
                 Cached::Cold => vec![],
                 Cached::Warm => warm.clone(),

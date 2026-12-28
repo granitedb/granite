@@ -900,7 +900,7 @@ mod tests {
         println!("lookup model test: GRANITE_SEED={seed} GRANITE_CASES={cases}, {ops} ops a case");
         let (mut reads, mut hits, mut deepest, mut spanning) = (0u64, 0u64, 0u8, 0u64);
         for case in seed..seed + cases {
-            let mut random = SplitMix64(case.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut random = SplitMix64(case << 32);
             let mut pick = |n: u64| random.next_u64() % n;
             // A nullable Bytes after a String: a null's slot stays zero.
             let types = [

@@ -589,6 +589,36 @@ fn an_unknown_version_is_refused() {
     }
 }
 
+/// A header block with a byte other than zero after its references is
+/// refused, right after the last reference as in the block's last byte.
+#[test]
+fn a_byte_after_the_references_is_refused() {
+    let rows = golden_rows();
+    let mut part = write(&golden_schema(Layout::Row), 0, &borrow(&rows)).unwrap();
+    let header = seal(&mut part);
+    let last = part.header.blocks.last().unwrap();
+    let reference = [
+        &last.address.to_le_bytes()[..],
+        &last.checksum.to_le_bytes(),
+    ]
+    .concat();
+    let end = header
+        .windows(reference.len())
+        .rposition(|w| w == reference)
+        .unwrap()
+        + reference.len();
+    assert!(Header::decode(&header).is_ok());
+    for at in [end, header.len() - 1] {
+        let mut h = header.clone();
+        h[at] = 1;
+        assert_eq!(
+            Header::decode(&h),
+            Err(Error::Corrupt("zero after the references")),
+            "a byte at {at}"
+        );
+    }
+}
+
 /// A header whose rows would not fit its group's chunks, each at most a
 /// block once decoded, is refused, so a reader never allocates for rows the
 /// chunks cannot hold.

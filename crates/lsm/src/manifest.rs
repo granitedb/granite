@@ -38,16 +38,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::ops::RangeInclusive;
 
+use granite_columnar::part::zero;
 use granite_storage::free_set::{FreeSet, Reservation};
 use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
 use granite_storage::growth::NoSpace;
-
-/// Whether every byte of `bytes`, at most a block's content, is zero; one
-/// comparison, not a loop over bytes, which Miri would run byte by byte.
-fn zero(bytes: &[u8]) -> bool {
-    static ZERO: [u8; CONTENT_SIZE] = [0; CONTENT_SIZE];
-    *bytes == ZERO[..bytes.len()]
-}
 
 /// Levels of a tree, and the longest key a part's range may have: the
 /// part format's, which the tree writes.

@@ -47,6 +47,15 @@ pub const VERSION: u16 = 5;
 pub const CHUNK_VERSION: u8 = 1;
 /// Bytes of a block's content, after the grid header.
 pub const CONTENT_SIZE: usize = BLOCK_SIZE - HEADER_SIZE;
+
+/// Whether every byte of `bytes`, at most a block's content, is zero; one
+/// comparison, not a loop over bytes, which runs byte by byte even in a
+/// release build.
+pub fn zero(bytes: &[u8]) -> bool {
+    static ZERO: [u8; CONTENT_SIZE] = [0; CONTENT_SIZE];
+    *bytes == ZERO[..bytes.len()]
+}
+
 /// Byte target of a chunk of a multi-column group.
 pub const TARGET: usize = FORMAT.chunk_size_target as usize;
 /// Most rows in a chunk of a single-column group.
@@ -746,7 +755,7 @@ impl Header {
             let (address, checksum) = (c.u64()?, c.u128()?);
             self.blocks.push(Reference { address, checksum });
         }
-        if !content[c.at..].iter().all(|&b| b == 0) {
+        if !zero(&content[c.at..]) {
             return Err(Error::Corrupt("zero after the references"));
         }
         Ok(())

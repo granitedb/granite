@@ -1056,7 +1056,7 @@ pub(crate) mod tests {
                 out
             };
             let longest = KEY_SIZE_MAX + TS + row(0).len() + 64;
-            let capacity = u32::try_from(4 * rows_max as usize * longest + (1 << 20)).unwrap();
+            let capacity = u32::try_from(4 * rows_max as usize * longest + (1 << 21)).unwrap();
             let mut tree = Tree::new(0, schema.clone(), capacity, INTERVAL, rows_max);
             let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(100), Disk::new());
             // Even keys of 1, odd keys of 2, then key 0 and one past the

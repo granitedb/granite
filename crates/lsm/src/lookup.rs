@@ -926,12 +926,12 @@ mod tests {
             let schema = Schema::new(0, &types, layout);
             // A memtable holds `rows_max` rows: an interval inserts up to 12.
             let rows_max = 12 + pick(20);
-            let mut tree = Tree::new(0, schema.clone(), 1 << 20, INTERVAL, rows_max);
+            let mut tree = Tree::new(0, schema.clone(), 1 << 21, INTERVAL, rows_max);
             // A grid that grows, as no checkpoint frees a block.
-            let mut set = FreeSet::new(GridSize::new(0, 1_024 * FORMAT.grid_growth_step));
+            let mut set = FreeSet::new(GridSize::new(0, 1_000 * FORMAT.grid_growth_step));
             let (mut manifest, mut disk) = (Manifest::new(1_000), Disk::new());
             let mut lookup = Lookup::new(&tree, 64, 64);
-            let mut cache = Cache::new(if cfg!(miri) { 16 } else { 256 });
+            let mut cache = Cache::new(if cfg!(miri) { 16 } else { 248 });
             let mut model = BTreeMap::new();
             // The lookup in flight: its keys, their rows when it started,
             // and the half intervals it has seen end.
@@ -1042,7 +1042,7 @@ mod tests {
         }; 3];
         let schema = Schema::new(0, &types, layout);
         assert!(rows <= rows_limit(&schema));
-        let capacity = u32::try_from(rows * (32 + 3 * u64::from(width + 8)) + (1 << 20)).unwrap();
+        let capacity = u32::try_from(rows * (32 + 3 * u64::from(width + 8)) + (1 << 21)).unwrap();
         let mut tree = Tree::new(0, schema.clone(), capacity, INTERVAL, rows);
         let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(100), Disk::new());
         for p in 0..7u8 {
@@ -1123,7 +1123,7 @@ mod tests {
         for layout in [Layout::Row, Layout::Columnar] {
             let groups = if layout == Layout::Row { 1 } else { 3 };
             let (tree, _set, manifest, disk) = levels(layout.clone(), rows, width);
-            let mut cache = Cache::new(if cfg!(miri) { 128 } else { 512 });
+            let mut cache = Cache::new(if cfg!(miri) { 128 } else { 504 });
             let keyed = warm(&manifest, &disk, &mut cache);
             let mut lookup = Lookup::new(&tree, 1, 8);
             for level in 7 - levels_tried..7u8 {

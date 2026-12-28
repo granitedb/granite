@@ -113,7 +113,7 @@ fn build(layout: Layout, rows: u64, dir: &std::path::Path) -> (Tree, Manifest, D
     let types = [Type::fixed(16); COLUMNS];
     let schema = Schema::new(0, &types, layout);
     assert!(rows <= rows_limit(&schema));
-    let capacity = u32::try_from(rows * (64 + 17 * COLUMNS as u64) + (1 << 20)).unwrap();
+    let capacity = u32::try_from(rows * (64 + 17 * COLUMNS as u64) + (1 << 21)).unwrap();
     let mut tree = Tree::new(0, schema.clone(), capacity, 4, rows);
     let mut set = FreeSet::new(GridSize::new(0, 16 * FORMAT.grid_growth_step));
     set.grown();

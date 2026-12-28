@@ -382,7 +382,7 @@ fn the_slices_of_point_reads() {
     }
     let (batch, batches) = (1_000, 25);
     let mut lookup = Lookup::new(&shard.trees[0], batch, batch);
-    let mut cache = Cache::new(256);
+    let mut cache = Cache::new(248);
     let (mut slices, mut adds, mut batches_time) =
         (Histogram::new(), Histogram::new(), Histogram::new());
     let mut found = 0;

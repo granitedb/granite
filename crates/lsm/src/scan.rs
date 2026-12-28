@@ -589,7 +589,7 @@ mod tests {
         };
         let typed = |e: Error| matches!(e, Error::Version(_) | Error::Corrupt(_));
         // Row counts whose low bytes read as this version, and others.
-        for rows in [1, 4, 5, 31, 1_000, 5 | 1 << 16, u64::from(u16::MAX) + 6] {
+        for rows in [1, 4, 5, 31, 1_000, 0x1_0005, u64::from(u16::MAX) + 6] {
             let refused = Header::decode(&minimal(rows)).unwrap_err();
             assert!(typed(refused), "{rows} rows: {refused:?}");
         }

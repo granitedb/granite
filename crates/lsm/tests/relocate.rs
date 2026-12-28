@@ -341,7 +341,7 @@ fn one_case(seed: u64, case: u64, operations: usize) -> (u64, u64) {
     copied.add(copy.clone()).unwrap();
     // Under Miri, where each 128 KiB block scanned costs seconds, the
     // address check runs natively only.
-    if case % 10 == 0 && !cfg!(miri) {
+    if case.is_multiple_of(10) && !cfg!(miri) {
         check_no_address_outside_the_header(&mut disk, &part, case);
         check_no_address_outside_the_header(&mut disk, &copy, case);
     }

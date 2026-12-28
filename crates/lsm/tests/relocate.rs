@@ -298,83 +298,106 @@ fn borrow(keys: &(Bound<Vec<u8>>, Bound<Vec<u8>>)) -> (Bound<&[u8]>, Bound<&[u8]
 /// one to three such copies in level 1 of a manifest, each clipped to a
 /// random key range, the ranges disjoint, where only the rows inside them
 /// may come back. The first case of every ten also scans the part's blocks,
-/// as written and as copied, for the part's own addresses.
+/// as written and as copied, for the part's own addresses. The cases run
+/// on four threads (one under Miri), each from its own generator, started
+/// from the seed and the case number, so a seed gives the same cases
+/// whichever thread runs them.
 #[test]
 fn copied_and_clipped_parts_read_as_their_model() {
     let (cases, operations): (u64, usize) = if cfg!(miri) { (1, 12) } else { (1_000, 1_000) };
+    let threads = if cfg!(miri) { 1 } else { 4 };
     let seed = seed();
-    let mut random = SplitMix64(seed);
-    let (mut reads, mut blocks) = (0u64, 0u64);
-    for case in 0..cases {
-        let mut disk = Disk::default();
-        let id = (random.next_u64() % 16) as u32;
-        let op = 4 * (1 + random.next_u64() % 1_000);
-        let (tree, part, model) = build(&mut random, &mut disk, id, op);
-        let copy = relocate(&mut disk, &part, base(0), 0, &part.key_min, &part.key_max);
-        let mut written = Manifest::new(1);
-        written.add(part.clone()).unwrap();
-        let mut copied = Manifest::new(1);
-        copied.add(copy.clone()).unwrap();
-        // Under Miri, where each 128 KiB block scanned costs seconds, the
-        // address check runs natively only.
-        if case % 10 == 0 && !cfg!(miri) {
-            check_no_address_outside_the_header(&mut disk, &part, case);
-            check_no_address_outside_the_header(&mut disk, &copy, case);
-        }
-        blocks += data(&mut disk, &part).len() as u64 + 1;
-
-        // One to three disjoint visible ranges, from sorted random keys; one
-        // under Miri, where each copy seals and verifies two more blocks.
-        let ranges = if cfg!(miri) { 1 } else { 3 };
-        let mut bounds: Vec<Vec<u8>> = (0..2 + 2 * (random.next_u64() % ranges))
-            .map(|_| match random.next_u64() % 3 {
-                0 => point(&mut random, &model),
-                _ => (random.next_u64() | 1 << 63).to_be_bytes().to_vec(),
+    let (reads, blocks) = std::thread::scope(|s| {
+        let runs: Vec<_> = (0..threads)
+            .map(|t| {
+                s.spawn(move || {
+                    (t..cases)
+                        .step_by(threads as usize)
+                        .map(|case| one_case(seed, case, operations))
+                        .fold((0, 0), |(r, b), (rc, bc)| (r + rc, b + bc))
+                })
             })
             .collect();
-        bounds.sort();
-        bounds.dedup();
-        if bounds.len() % 2 == 1 {
-            bounds.pop();
-        }
-        let visible: Vec<(Vec<u8>, Vec<u8>)> = bounds
-            .chunks(2)
-            .filter(|b| b.len() == 2)
-            .map(|b| (b[0].clone(), b[1].clone()))
-            .collect();
-        let mut clipped = Manifest::new(3);
-        for (j, (min, max)) in visible.iter().enumerate() {
-            let copy = relocate(&mut disk, &part, base(1 + j as u64), 1, min, max);
-            clipped.add(copy).unwrap();
-        }
-
-        let all = [(Bound::Unbounded, Bound::Unbounded)];
-        let whole = [(part.key_min.clone(), part.key_max.clone())];
-        let mut scans = [(); 3].map(|()| Scan::new(&tree));
-        for n in 0..operations.saturating_sub(model.len()) {
-            let keys = if n == 0 {
-                all[0].clone()
-            } else if random.next_u64() % 4 < 3 {
-                let key = point(&mut random, &model);
-                (Included(key.clone()), Included(key))
-            } else {
-                range(&mut random, &model)
-            };
-            let keys = borrow(&keys);
-            let as_written = scan(&mut scans[0], &tree, &written, &mut disk, keys);
-            assert_eq!(as_written, expected(&model, keys, &whole), "case {case}");
-            let as_copied = scan(&mut scans[1], &tree, &copied, &mut disk, keys);
-            assert_eq!(as_copied, as_written, "case {case}: the copy differs");
-            let as_clipped = scan(&mut scans[2], &tree, &clipped, &mut disk, keys);
-            assert_eq!(
-                as_clipped,
-                expected(&model, keys, &visible),
-                "case {case}: clipped to {visible:?}"
-            );
-            reads += 3;
-        }
-    }
+        runs.into_iter()
+            .map(|run| run.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .fold((0, 0), |(r, b), (rc, bc)| (r + rc, b + bc))
+    });
     println!("{cases} parts, {blocks} blocks, {reads} reads compared");
+}
+
+/// Case `case` of the model test of `seed`, its reads compared and the
+/// blocks of its part.
+fn one_case(seed: u64, case: u64, operations: usize) -> (u64, u64) {
+    let mut random = SplitMix64(seed ^ case << 32);
+    let mut reads = 0u64;
+    let mut disk = Disk::default();
+    let id = (random.next_u64() % 16) as u32;
+    let op = 4 * (1 + random.next_u64() % 1_000);
+    let (tree, part, model) = build(&mut random, &mut disk, id, op);
+    let copy = relocate(&mut disk, &part, base(0), 0, &part.key_min, &part.key_max);
+    let mut written = Manifest::new(1);
+    written.add(part.clone()).unwrap();
+    let mut copied = Manifest::new(1);
+    copied.add(copy.clone()).unwrap();
+    // Under Miri, where each 128 KiB block scanned costs seconds, the
+    // address check runs natively only.
+    if case % 10 == 0 && !cfg!(miri) {
+        check_no_address_outside_the_header(&mut disk, &part, case);
+        check_no_address_outside_the_header(&mut disk, &copy, case);
+    }
+    let blocks = data(&mut disk, &part).len() as u64 + 1;
+
+    // One to three disjoint visible ranges, from sorted random keys; one
+    // under Miri, where each copy seals and verifies two more blocks.
+    let ranges = if cfg!(miri) { 1 } else { 3 };
+    let mut bounds: Vec<Vec<u8>> = (0..2 + 2 * (random.next_u64() % ranges))
+        .map(|_| match random.next_u64() % 3 {
+            0 => point(&mut random, &model),
+            _ => (random.next_u64() | 1 << 63).to_be_bytes().to_vec(),
+        })
+        .collect();
+    bounds.sort();
+    bounds.dedup();
+    if bounds.len() % 2 == 1 {
+        bounds.pop();
+    }
+    let visible: Vec<(Vec<u8>, Vec<u8>)> = bounds
+        .chunks(2)
+        .filter(|b| b.len() == 2)
+        .map(|b| (b[0].clone(), b[1].clone()))
+        .collect();
+    let mut clipped = Manifest::new(3);
+    for (j, (min, max)) in visible.iter().enumerate() {
+        let copy = relocate(&mut disk, &part, base(1 + j as u64), 1, min, max);
+        clipped.add(copy).unwrap();
+    }
+
+    let all = [(Bound::Unbounded, Bound::Unbounded)];
+    let whole = [(part.key_min.clone(), part.key_max.clone())];
+    let mut scans = [(); 3].map(|()| Scan::new(&tree));
+    for n in 0..operations.saturating_sub(model.len()) {
+        let keys = if n == 0 {
+            all[0].clone()
+        } else if random.next_u64() % 4 < 3 {
+            let key = point(&mut random, &model);
+            (Included(key.clone()), Included(key))
+        } else {
+            range(&mut random, &model)
+        };
+        let keys = borrow(&keys);
+        let as_written = scan(&mut scans[0], &tree, &written, &mut disk, keys);
+        assert_eq!(as_written, expected(&model, keys, &whole), "case {case}");
+        let as_copied = scan(&mut scans[1], &tree, &copied, &mut disk, keys);
+        assert_eq!(as_copied, as_written, "case {case}: the copy differs");
+        let as_clipped = scan(&mut scans[2], &tree, &clipped, &mut disk, keys);
+        assert_eq!(
+            as_clipped,
+            expected(&model, keys, &visible),
+            "case {case}: clipped to {visible:?}"
+        );
+        reads += 3;
+    }
+    (reads, blocks)
 }
 
 /// Gate 2: two parts of the same rows, written by two trees, have data

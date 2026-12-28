@@ -679,7 +679,8 @@ impl Header {
         self.key_max.clear();
         self.key_max.extend_from_slice(c.take(key_max)?);
         let s = &mut self.schema;
-        (s.columns.clear(), self.bytes.clear());
+        s.columns.clear();
+        self.bytes.clear();
         for _ in 0..columns {
             let (byte, size) = (c.u8()?, c.u32()?);
             let kind = match byte & 0x7f {

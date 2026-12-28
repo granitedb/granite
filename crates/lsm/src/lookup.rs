@@ -307,7 +307,8 @@ impl Lookup {
 
     /// A round of reads with none asked for yet.
     fn new_round(&mut self) {
-        (self.reads.clear(), self.wants.clear());
+        self.reads.clear();
+        self.wants.clear();
         self.round += 1;
     }
 
@@ -934,7 +935,8 @@ mod tests {
             let mut model = BTreeMap::new();
             // The lookup in flight: its keys, their rows when it started,
             // and the half intervals it has seen end.
-            let mut flight: Option<(Vec<Vec<u8>>, Vec<Option<Vec<u8>>>, u64)> = None;
+            type Flight = (Vec<Vec<u8>>, Vec<Option<Vec<u8>>>, u64);
+            let mut flight: Option<Flight> = None;
             for op in 1..=ops {
                 if set.growth().is_some() {
                     set.grown();
@@ -1150,7 +1152,7 @@ mod tests {
                     &manifest,
                     &disk,
                     &mut cache,
-                    &[k.clone()],
+                    std::slice::from_ref(&k),
                 );
                 assert!(row[0].is_some());
                 assert_eq!(rounds, [groups], "{layout:?} level {level}");
@@ -1213,7 +1215,7 @@ mod tests {
                     &manifest,
                     &disk,
                     &mut cache,
-                    &[k.clone()],
+                    std::slice::from_ref(k),
                 )
                 .1
                 .len()

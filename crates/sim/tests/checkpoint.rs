@@ -202,7 +202,7 @@ fn at_the_grid_limit_the_next_write_that_needs_a_block_gets_no_space() {
             }
             for t in 0..shard.trees.len() {
                 let tree = &mut shard.trees[t];
-                match tree.beat_reserve(op, &mut shard.store.set, &mut shard.manifest) {
+                match tree.beat_reserve(op, &mut shard.store.set, &shard.manifest) {
                     Ok(()) => {}
                     Err(Refused::NoSpace) => refused = Some(op),
                     Err(Refused::ManifestFull) => panic!("the manifest has room"),
@@ -263,7 +263,7 @@ fn at_the_grid_limit_the_next_write_that_needs_a_block_gets_no_space() {
         (tree.beat_install(refused, &mut shard.store.set, &mut shard.manifest)).unwrap();
     }
     for tree in &mut shard.trees {
-        again |= tree.beat_reserve(refused, &mut shard.store.set, &mut shard.manifest)
+        again |= tree.beat_reserve(refused, &mut shard.store.set, &shard.manifest)
             == Err(Refused::NoSpace);
     }
     assert!(again, "still at the limit");

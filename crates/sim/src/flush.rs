@@ -350,7 +350,7 @@ impl<'a> Shard<'a> {
                     .expect("room");
             }
             for tree in &mut self.trees {
-                tree.beat_reserve(op, &mut self.store.set, &mut self.manifest)
+                tree.beat_reserve(op, &mut self.store.set, &self.manifest)
                     .expect("room");
             }
         }

@@ -26,6 +26,9 @@ const PARTS: u64 = 2;
 const ROWS: u64 = 200;
 const KEY: usize = 520;
 
+/// Rows as a scan returns them: each key and its values.
+type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// Key `n`: its number, then bytes of 0xff.
 fn key(n: u64) -> Vec<u8> {
     let mut k = vec![0xff; KEY];
@@ -124,7 +127,7 @@ impl Parts {
     }
 
     /// The rows a scan of the tree from `low` returns, and its error.
-    fn scan(&self, low: Bound<&[u8]>) -> (Vec<(Vec<u8>, Vec<u8>)>, Option<Error>) {
+    fn scan(&self, low: Bound<&[u8]>) -> (Rows, Option<Error>) {
         let mut scan = Scan::new(&self.tree);
         scan.start(
             &self.tree,

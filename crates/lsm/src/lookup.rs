@@ -23,6 +23,7 @@
 //! columns are read; `_ts` alone, a group of its own under `columnar`, is
 //! not.
 
+use granite_columnar::codec::Values;
 use granite_columnar::filter;
 use granite_columnar::part::{Entry, Error, Header, KEY_SIZE_MAX, Schema, TARGET};
 use granite_storage::cache::Cache;
@@ -158,6 +159,8 @@ pub struct Lookup {
     groups: Vec<usize>,
     offsets: Vec<usize>,
     scratch: Vec<usize>,
+    /// Where each column of a group chunk starts.
+    starts: Vec<usize>,
     width: usize,
     /// Bytes of a row at its largest, without `_ts`.
     bound: usize,
@@ -212,6 +215,7 @@ impl Lookup {
         Lookup {
             batch,
             reading: vec![Group::Done; batch * groups.len()],
+            starts: Vec::with_capacity(schema.groups.iter().map(Vec::len).max().unwrap_or(0)),
             groups,
             offsets,
             scratch,
@@ -720,13 +724,16 @@ impl Lookup {
                 return Err(Error::Corrupt("a chunk within the format's bound"));
             }
             let chunk = header.chunk(&entry, content)?;
+            // Each column's start once, as a scan finds them: parsing each
+            // column from the chunk's start would parse every one before it.
+            header.starts(g, entry.rows, chunk, &mut self.starts)?;
             let r = (ordinal - entry.first) as usize;
-            for &c in &self.schema.groups[g] {
+            for (j, &c) in self.schema.groups[g].iter().enumerate() {
                 if c == 0 {
                     continue;
                 }
                 let ty = self.schema.column(c);
-                let values = header.column(g, c, entry.rows, chunk)?;
+                let (values, _) = Values::parse(&chunk[self.starts[j]..], entry.rows as usize, ty)?;
                 let at = self.offsets[usize::from(c)] - TS;
                 let Some(v) = value(&values, r, fixed(ty.kind), &mut self.value)? else {
                     continue;

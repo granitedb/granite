@@ -89,22 +89,26 @@ impl Drive {
         reference
     }
 
-    /// Reads every block of `reads` at once.
+    /// Reads every block of `reads`, 32 at once: a columnar lookup of many
+    /// groups submits more reads than the pool has buffers. The portable
+    /// backend runs one read at a time either way.
     fn read_all(&mut self, reads: &[(Reference, BlockType)], out: &mut Vec<(Reference, Vec<u8>)>) {
-        for &(reference, kind) in reads {
-            let message = self.pool.acquire().expect("a buffer");
-            self.grid
-                .read(&mut self.io, reference, kind, message)
-                .unwrap();
-        }
         out.clear();
-        for _ in reads {
-            match self.complete() {
-                Event::Read { reference, result } => {
-                    let block = result.expect("the block reads back");
-                    out.push((reference, block.bytes()[..BLOCK_SIZE].to_vec()));
+        for batch in reads.chunks(32) {
+            for &(reference, kind) in batch {
+                let message = self.pool.acquire().expect("a buffer");
+                self.grid
+                    .read(&mut self.io, reference, kind, message)
+                    .unwrap();
+            }
+            for _ in batch {
+                match self.complete() {
+                    Event::Read { reference, result } => {
+                        let block = result.expect("the block reads back");
+                        out.push((reference, block.bytes()[..BLOCK_SIZE].to_vec()));
+                    }
+                    event => panic!("{event:?}"),
                 }
-                event => panic!("{event:?}"),
             }
         }
     }

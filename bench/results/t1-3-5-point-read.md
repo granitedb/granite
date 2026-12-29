@@ -21,6 +21,7 @@ The code is in `crates/lsm/src/lookup.rs`, `crates/columnar/src/part.rs`, `crate
 - **Conditions.** The Mac was in use by other work throughout, at a load of 3 to 8.
   - The runs of the latency and slice tests held the project's lock and the machine-wide heavy-work lock, one test at a time, at normal priority.
   - Runs marked "nice 19" ran at the lowest priority.
+  - On 2026-12-29 the Mac ran on battery and slept from 00:20 to 02:55 EST. By `pmset -g log` no run reported here fell in a sleep: the run on 4319bebb ended at 00:14, and the runs on 6c0ef0cd ran from 03:12 to 03:35.
 - **Code.** The latency tables, the 1,024-column runs, the review's slice runs and the model test are on 6c0ef0cd, the branch after the review. Other product code is 736df6fa unless stated. The slow-slice printing is from 4c144df1, and changes no product code.
 - **Old copy.** "The old copy" is 19501f9b, the branch before the reader's new checks. It has the same slice printing, patched in.
 

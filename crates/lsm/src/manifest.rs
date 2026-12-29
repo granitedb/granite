@@ -38,9 +38,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::ops::RangeInclusive;
 
-use granite_columnar::part::zero;
+use granite_columnar::part::{CONTENT_SIZE, zero};
 use granite_storage::free_set::{FreeSet, Reservation};
-use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
+use granite_storage::grid::Reference;
 use granite_storage::growth::NoSpace;
 
 /// Levels of a tree, and the longest key a part's range may have: the
@@ -53,7 +53,6 @@ pub use granite_columnar::part::{KEY_SIZE_MAX, LEVELS};
 // end of the block.
 const COUNT: usize = 24;
 const ENTRIES: usize = 32;
-const CONTENT_SIZE: usize = BLOCK_SIZE - HEADER_SIZE;
 /// Bytes of a block's content that hold entries.
 const SPACE: usize = CONTENT_SIZE - ENTRIES;
 /// Bytes of an entry before its keys: change `u8`, level `u8`, tree `u32`,

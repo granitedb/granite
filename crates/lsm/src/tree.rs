@@ -574,8 +574,9 @@ pub(crate) mod tests {
 
     /// The row of [`schema`] whose column holds `raw`.
     pub(crate) fn encoded(raw: &[u8]) -> Vec<u8> {
+        static SCHEMA: std::sync::OnceLock<Schema> = std::sync::OnceLock::new();
         let mut out = Vec::new();
-        schema().table_row(&[Some(raw)], &mut out);
+        SCHEMA.get_or_init(schema).table_row(&[Some(raw)], &mut out);
         out
     }
 

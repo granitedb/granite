@@ -916,6 +916,14 @@ impl<'a> File<'a> {
             );
         };
         let PartView { part: p, data } = &walk.parts[i];
+        // The format only of a header that decodes as it.
+        let Some(h) = data.clone() else {
+            let fields = vec![
+                ("manifest_entry", part_value(p)),
+                ("findings", findings_value(&walk.findings)),
+            ];
+            return (Value::Map(fields), false);
+        };
         let mut fields = vec![
             (
                 "format",
@@ -923,10 +931,6 @@ impl<'a> File<'a> {
             ),
             ("manifest_entry", part_value(p)),
         ];
-        let Some(h) = data.clone() else {
-            fields.push(("findings", findings_value(&walk.findings)));
-            return (Value::Map(fields), false);
-        };
         fields.extend([
             ("schema", schema_value(&h.schema)),
             ("level", h.level.into()),
@@ -1474,6 +1478,16 @@ mod tests {
                     || refused.problem.contains("does not decode: Corrupt("),
                 "{}",
                 refused.problem
+            );
+        }
+        // Shown, such a part names no format.
+        for header in walk.parts.iter().map(|v| v.part.header.address) {
+            let (Value::Map(fields), false) = file.part_value(header) else {
+                panic!("part {header} shown as sound");
+            };
+            assert!(
+                fields.iter().all(|(name, _)| *name != "format"),
+                "part {header}"
             );
         }
     }

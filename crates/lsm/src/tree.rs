@@ -970,6 +970,26 @@ pub(crate) mod tests {
                 ..older
             };
             manifest.add(clipped.clone()).unwrap();
+            // A lookup in the clipped part finds only its visible rows.
+            let keys: Vec<Vec<u8>> = (0..=600)
+                .step_by(if cfg!(miri) { 37 } else { 1 })
+                .chain([min.saturating_sub(1), min, max, max + 1, 1_000])
+                .map(key)
+                .collect();
+            let mut lookup = crate::lookup::Lookup::new(&tree, keys.len(), 4);
+            let mut cache = granite_storage::cache::Cache::new(64);
+            let (found, _) =
+                crate::lookup::tests::look(&mut lookup, &tree, &manifest, &disk, &mut cache, &keys);
+            for (k, row) in keys.iter().zip(found) {
+                let expected = match *k == key(1_000) {
+                    true => Some(encoded(b"newer")),
+                    false => model
+                        .get(k)
+                        .filter(|_| (key(min)..=key(max)).contains(k))
+                        .cloned(),
+                };
+                assert_eq!(row, expected, "clipped to {min}..={max}, key {k:?}");
+            }
             tree.compact(12, &mut set, &manifest).unwrap();
             compact(&mut tree, &mut set, &mut disk, u64::MAX);
             tree.beat(14, &mut set, &mut manifest).unwrap();

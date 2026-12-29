@@ -830,7 +830,7 @@ fn find(chunk: &[u8], rows: u32, key: &[u8], indexed: bool) -> Result<Option<u64
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use granite_base::constants::FORMAT;
@@ -882,7 +882,7 @@ mod tests {
 
     /// Runs a lookup of `keys` to its end, reading from `disk` through
     /// `cache`; returns each key's row and the reads of each round.
-    fn look(
+    pub(crate) fn look(
         lookup: &mut Lookup,
         tree: &Tree,
         manifest: &Manifest,

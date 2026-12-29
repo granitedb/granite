@@ -21,6 +21,10 @@
 //! After each lookup the blocks it read are dropped from the cache again,
 //! but in the state "all". Every step and read of a lookup is timed too: a
 //! slice of the shard thread, which must stay under 1 ms.
+//!
+//! `GRANITE_COLUMNS` sets the columns (20 by default), `GRANITE_ROWS` the
+//! rows a part (20,000), and `GRANITE_CACHED` the states, a list of `cold`,
+//! `warm`, `key-chunk-not` and `all` (all four).
 
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -43,7 +47,6 @@ use granite_storage::growth::GridSize;
 
 const TAG: Tag = 1 << 40;
 const SLICE: u64 = 1_000_000;
-const COLUMNS: usize = 20;
 
 fn env(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|v| v.parse().ok())
@@ -109,11 +112,16 @@ impl Drive {
 
 /// The tree of the module's doc in `layout`, `rows` rows a part, on a data
 /// file in `dir`.
-fn build(layout: Layout, rows: u64, dir: &std::path::Path) -> (Tree, Manifest, Drive) {
-    let types = [Type::fixed(16); COLUMNS];
+fn build(
+    layout: Layout,
+    rows: u64,
+    columns: usize,
+    dir: &std::path::Path,
+) -> (Tree, Manifest, Drive) {
+    let types = vec![Type::fixed(16); columns];
     let schema = Schema::new(0, &types, layout);
     assert!(rows <= rows_limit(&schema));
-    let capacity = u32::try_from(rows * (64 + 17 * COLUMNS as u64) + (1 << 21)).unwrap();
+    let capacity = u32::try_from(rows * (64 + 17 * columns as u64) + (1 << 21)).unwrap();
     let mut tree = Tree::new(0, schema.clone(), capacity, 4, rows);
     let mut set = FreeSet::new(GridSize::new(0, 16 * FORMAT.grid_growth_step));
     set.grown();
@@ -134,7 +142,7 @@ fn build(layout: Layout, rows: u64, dir: &std::path::Path) -> (Tree, Manifest, D
     for p in 0..7u8 {
         let op = 4 * (u64::from(p) + 1);
         for n in 0..rows {
-            let cells: Vec<[u8; 16]> = (0..COLUMNS)
+            let cells: Vec<[u8; 16]> = (0..columns)
                 .map(|_| {
                     (u128::from(random.next_u64()) << 64 | u128::from(random.next_u64()))
                         .to_le_bytes()
@@ -221,6 +229,17 @@ fn quantiles(h: &Histogram) -> String {
 fn point_read_latency_by_depth() {
     let lookups = env("GRANITE_LOOKUPS").unwrap_or(1_000);
     let rows = env("GRANITE_ROWS").unwrap_or(20_000);
+    let columns = env("GRANITE_COLUMNS").unwrap_or(20) as usize;
+    let states = std::env::var("GRANITE_CACHED").unwrap_or("cold,warm,key-chunk-not,all".into());
+    let states: Vec<Cached> = (states.split(','))
+        .map(|s| match s {
+            "cold" => Cached::Cold,
+            "warm" => Cached::Warm,
+            "key-chunk-not" => Cached::KeyChunkNot,
+            "all" => Cached::All,
+            s => panic!("GRANITE_CACHED: no state {s}"),
+        })
+        .collect();
     let dir = std::env::var("GRANITE_BENCH_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| {
@@ -228,18 +247,18 @@ fn point_read_latency_by_depth() {
         });
     std::fs::create_dir_all(&dir).unwrap();
     println!(
-        "{lookups} lookups a line, parts of {rows} rows of {COLUMNS} columns of 16 bytes and `_ts`, data file in {}",
+        "{lookups} lookups a line, parts of {rows} rows of {columns} columns of 16 bytes and `_ts`, data file in {}",
         dir.display()
     );
     println!("| Layout | Cache | Depth | Reads a lookup | Median µs | p99 µs | p99.9 µs |");
     println!("|---|---|---|---|---|---|---|");
     let (mut slices, mut slow) = (Histogram::new(), Vec::new());
     for layout in [Layout::Row, Layout::Columnar] {
-        let (tree, manifest, mut drive) = build(layout.clone(), rows, &dir);
+        let (tree, manifest, mut drive) = build(layout.clone(), rows, columns, &dir);
         let [warm, keyed, all] = blocks(&manifest, &mut drive);
         let mut lookup = Lookup::new(&tree, 1, 8);
         let mut random = granite_io::memory::SplitMix64(0x7135);
-        for cached in [Cached::Cold, Cached::Warm, Cached::KeyChunkNot, Cached::All] {
+        for &cached in &states {
             let mut cache = Cache::new((4 * all.len()).next_multiple_of(8));
             let base: Vec<(Reference, BlockType)> = match cached {
                 Cached::Cold => vec![],

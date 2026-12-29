@@ -4,12 +4,14 @@
 //! asks for real hardware.
 //!
 //! A tree of 7 parts, part `p` at level `p` holding the keys equal to `p`
-//! modulo 7, of random values, is written through the grid into a data file opened with
-//! `F_NOCACHE`, so a read the block cache misses goes to the drive. A
+//! modulo 7, of random values, is written through the grid into a data file
+//! opened past the system's cache (`O_DIRECT` on Linux, `F_NOCACHE` on
+//! macOS), so a read the block cache misses goes to the drive. A
 //! lookup of a key at depth `d` passes the filters of the parts above it
 //! and reads the part at level `d`. Each lookup is timed from its start to
 //! its end, its reads submitted together and completed through the
-//! portable backend, in four states of the block cache:
+//! system's own backend, io_uring on Linux and the portable one on macOS,
+//! which runs one read at a time, in four states of the block cache:
 //!
 //! - cold: empty;
 //! - warm: every part's header, filter, key index and ordinal index blocks
@@ -34,7 +36,10 @@ use granite_columnar::codec::Type;
 use granite_columnar::part::{Header, Layout, Schema};
 use granite_io::histogram::Histogram;
 use granite_io::message_pool::MessagePool;
-use granite_io::portable::Portable;
+#[cfg(target_os = "macos")]
+use granite_io::portable::Portable as Backend;
+#[cfg(target_os = "linux")]
+use granite_io::uring::Uring as Backend;
 use granite_io::{Completion, Tag};
 use granite_lsm::compaction::Io;
 use granite_lsm::lookup::{Lookup, Step};
@@ -58,7 +63,7 @@ fn key(k: u64) -> [u8; 8] {
 
 /// The drive, through the grid.
 struct Drive {
-    io: Portable,
+    io: Backend,
     grid: Grid,
     pool: MessagePool,
 }
@@ -133,11 +138,16 @@ fn build(
     let sector = FORMAT.sector_size;
     let path = dir.join("data");
     let _ = std::fs::remove_file(&path);
-    let io = Portable::open(&path, [sector, sector, sector, grid_size], 64).unwrap();
+    let zones = [sector, sector, sector, grid_size];
+    let pool = MessagePool::new(64);
+    #[cfg(target_os = "macos")]
+    let io = Backend::open(&path, zones, 64).unwrap();
+    #[cfg(target_os = "linux")]
+    let io = Backend::open(&path, zones, 64, &pool).unwrap();
     let mut drive = Drive {
         io,
         grid: Grid::new(TAG, 64),
-        pool: MessagePool::new(64),
+        pool,
     };
     let mut manifest = Manifest::new(100);
     let mut block = vec![0; BLOCK_SIZE];

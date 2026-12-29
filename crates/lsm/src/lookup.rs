@@ -284,6 +284,10 @@ impl Lookup {
     pub fn add(&mut self, tree: &Tree, manifest: &Manifest, key: &[u8]) {
         assert_eq!(tree.schema(), &self.schema, "a tree of the lookup's schema");
         assert_eq!(
+            tree.rows_max, self.rows_max,
+            "the lookup's headers hold the tree's parts"
+        );
+        assert_eq!(
             manifest.checkpoints(),
             self.epoch,
             "keys added before a checkpoint"
@@ -422,12 +426,8 @@ impl Lookup {
                     self.progress = true;
                 }
                 Stage::Header => {
-                    if let Some(s) = state.slot {
-                        // The slot is decoding this part's header.
-                        assert!(self.slots[s].ready);
-                        self.states[i].stage = Stage::Filter;
-                        continue;
-                    }
+                    // Taking a header moves its key on: none is here with a slot.
+                    debug_assert!(state.slot.is_none());
                     let held = (self.slots.iter())
                         .position(|s| s.part == Some(part) && (s.ready || s.holders > 0));
                     if let Some(s) = held {

@@ -153,7 +153,7 @@ fn flush_compaction_and_scan_steps_allocate_nothing() {
         })
         .collect();
     let keys: Vec<[u8; 8]> = (0..64u64)
-        .map(|i| (i * 7 * 31 + i % 2).to_be_bytes())
+        .map(|i| (i * 7 * 19 + (i / 2) % 2).to_be_bytes())
         .collect();
     let mut lookup = Lookup::new(&tree, keys.len(), 4);
     let mut cache = Cache::new(16);

@@ -174,6 +174,9 @@ pub struct Lookup {
     rows: Vec<u8>,
     value: Vec<u8>,
     slots: Vec<Slot>,
+    /// Where the search for a free slot begins: the slots are taken in
+    /// turn, so a header decoded stays for as long as the others last.
+    free: usize,
     reads: Vec<(Reference, BlockType)>,
     wants: Vec<(usize, Want)>,
     /// This round's reads by address: open addressing with a fixed hash,
@@ -237,6 +240,7 @@ impl Lookup {
                     header: Header::with_capacity(&schema, blocks),
                 })
                 .collect(),
+            free: 0,
             reads: Vec::with_capacity(batch * (1 + schema.groups.len())),
             wants: Vec::with_capacity(batch * (1 + schema.groups.len())),
             asked: vec![(0, 0); (2 * batch * (1 + schema.groups.len())).next_power_of_two()],
@@ -437,9 +441,14 @@ impl Lookup {
                         self.progress = true;
                         continue;
                     }
-                    let Some(s) = self.slots.iter().position(|s| s.holders == 0) else {
+                    let len = self.slots.len();
+                    let Some(s) = (0..len)
+                        .map(|o| (self.free + o) % len)
+                        .find(|&s| self.slots[s].holders == 0)
+                    else {
                         return Ok(());
                     };
+                    self.free = (s + 1) % len;
                     let slot = &mut self.slots[s];
                     (slot.part, slot.ready, slot.holders) = (Some(part), false, 1);
                     self.states[i].slot = Some(s);
@@ -958,7 +967,8 @@ mod tests {
             // A grid that grows, as no checkpoint frees a block.
             let mut set = FreeSet::new(GridSize::new(0, 1_000 * FORMAT.grid_growth_step));
             let (mut manifest, mut disk) = (Manifest::new(1_000), Disk::new());
-            let mut lookup = Lookup::new(&tree, 64, 64);
+            // Fewer header slots than parts a batch enters: keys wait for one.
+            let mut lookup = Lookup::new(&tree, 64, 1 + pick(8) as usize);
             let mut cache = Cache::new(if cfg!(miri) { 16 } else { 248 });
             let mut model = BTreeMap::new();
             // The lookup in flight: its keys, their rows when it started,

@@ -31,7 +31,7 @@ use granite_storage::grid::{BLOCK_SIZE, BlockType, HEADER_SIZE, Reference};
 
 use crate::compaction::parts_bound;
 use crate::manifest::{LEVELS, Manifest};
-use crate::reader::{check, fixed, key_index, value};
+use crate::reader::{check, fixed, search, value};
 use crate::tree::{TS, Tree};
 
 /// Most parts a key's range can be in: every part of level 0 at its bound,
@@ -633,18 +633,8 @@ impl Lookup {
                     mut candidate,
                 },
             ) => {
-                let (count, firsts) = key_index(content)?;
-                let (mut at, mut beyond) = (0, false);
-                for n in 0..count {
-                    let len = firsts.get(at..at + 2).ok_or(KEY_INDEX)?;
-                    let len = usize::from(u16::from_le_bytes([len[0], len[1]]));
-                    let first_key = firsts.get(at + 2..at + 2 + len).ok_or(KEY_INDEX)?;
-                    if first_key > key {
-                        beyond = true;
-                        break;
-                    }
-                    (candidate, at) = (Some(first + n), at + 2 + len);
-                }
+                let (count, last, beyond) = search(content, key)?;
+                candidate = last.map(|n| first + n).or(candidate);
                 if !beyond && block + 1 < header.key_index_blocks {
                     Stage::KeyIndex {
                         block: block + 1,
@@ -1232,6 +1222,52 @@ mod tests {
         let (row, rounds) = look(&mut lookup, &tree, &manifest, &disk, &mut cache, &[newer]);
         assert_eq!((row, rounds), (vec![None], vec![]));
         assert_eq!((lookup.stats().reads, lookup.stats().probes), (0, 0));
+    }
+
+    /// A part whose key index takes two blocks: about 15,000 keys of the
+    /// longest size. A scan and a lookup share the search of a key index
+    /// block; the lookup finds keys indexed in either.
+    #[test]
+    #[cfg_attr(miri, ignore = "two key index blocks take 15,000 keys of 528 bytes")]
+    fn a_lookup_searches_a_second_key_index_block() {
+        let rows = 15_200u64;
+        let schema = Schema::new(0, &[Type::fixed(8)], Layout::Row);
+        assert!(rows <= rows_limit(&schema));
+        // The even keys are the part's.
+        let long = |i: u64| [vec![b'k'; KEY_SIZE_MAX - 8], (2 * i).to_be_bytes().to_vec()].concat();
+        let odd = |i: u64| {
+            [
+                vec![b'k'; KEY_SIZE_MAX - 8],
+                (2 * i + 1).to_be_bytes().to_vec(),
+            ]
+            .concat()
+        };
+        let row = |i: u64| {
+            let mut row = Vec::new();
+            schema.table_row(&[Some(&i.to_le_bytes())], &mut row);
+            row
+        };
+        let capacity = u32::try_from(rows * (KEY_SIZE_MAX as u64 + 64) + (1 << 21)).unwrap();
+        let mut tree = Tree::new(0, schema.clone(), capacity, INTERVAL, rows);
+        let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(10), Disk::new());
+        for i in 0..rows {
+            tree.insert(&long(i), &row(i), 1).unwrap();
+        }
+        flush(&mut tree, &mut set, &mut manifest, &mut disk, INTERVAL);
+        let part = manifest.parts().next().unwrap().clone();
+        assert_eq!(header(&disk, &part).key_index_blocks, 2);
+        let mut cases: Vec<(Vec<u8>, Option<Vec<u8>>)> = (0..rows)
+            .step_by(97)
+            .chain([rows - 1])
+            .map(|i| (long(i), Some(row(i))))
+            .collect();
+        cases.extend((0..rows).step_by(1_001).map(|i| (odd(i), None)));
+        let keys: Vec<Vec<u8>> = cases.iter().map(|(k, _)| k.clone()).collect();
+        let mut lookup = Lookup::new(&tree, keys.len(), 8);
+        let mut cache = Cache::new(64);
+        let (found, _) = look(&mut lookup, &tree, &manifest, &disk, &mut cache, &keys);
+        let expected: Vec<Option<Vec<u8>>> = cases.into_iter().map(|(_, r)| r).collect();
+        assert_eq!(found, expected);
     }
 
     /// A key whose row has more groups than a step's work: its groups' data

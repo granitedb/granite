@@ -655,18 +655,10 @@ impl Source {
                 Ok(index) => index,
                 Err(next) => return Ok(Some(next)),
             };
-            let (count, firsts) = key_index(index)?;
-            let searched = 4 + firsts.len() as u64;
-            let (mut at, mut beyond) = (0, false);
-            for n in 0..count {
-                let len = firsts.get(at..at + 2).ok_or(CORRUPT)?;
-                let len = usize::from(u16::from_le_bytes([len[0], len[1]]));
-                let key = firsts.get(at + 2..at + 2 + len).ok_or(CORRUPT)?;
-                if key > &self.target[..] {
-                    beyond = true;
-                    break;
-                }
-                (candidate, at) = (first + n, at + 2 + len);
+            let searched = index.len() as u64;
+            let (count, last, beyond) = search(index, &self.target)?;
+            if let Some(n) = last {
+                candidate = first + n;
             }
             self.parts.work.chunks += 1;
             self.parts.work.bytes += searched;
@@ -799,11 +791,22 @@ impl Source {
 
 const CORRUPT: Error = Error::Corrupt("a key index block holds its entries");
 
-/// The entry count and the entries of a key index block.
-pub(crate) fn key_index(index: &[u8]) -> Result<(u32, &[u8]), Error> {
+/// Searches a key index block for `key`: its entry count, the last of its
+/// entries whose first key is at or below `key`, and whether one's is above
+/// it, which ends the search in this block. A scan and a lookup share it.
+pub(crate) fn search(index: &[u8], key: &[u8]) -> Result<(u32, Option<u32>, bool), Error> {
     let count = u32::from_le_bytes(index.get(..4).ok_or(CORRUPT)?.try_into().expect("4"));
     if count == 0 {
         return Err(CORRUPT);
     }
-    Ok((count, &index[4..]))
+    let (mut at, mut last) = (4, None);
+    for n in 0..count {
+        let len = index.get(at..at + 2).ok_or(CORRUPT)?;
+        let len = usize::from(u16::from_le_bytes([len[0], len[1]]));
+        if index.get(at + 2..at + 2 + len).ok_or(CORRUPT)? > key {
+            return Ok((count, last, true));
+        }
+        (last, at) = (Some(n), at + 2 + len);
+    }
+    Ok((count, last, false))
 }

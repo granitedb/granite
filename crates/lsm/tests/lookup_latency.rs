@@ -233,7 +233,7 @@ fn point_read_latency_by_depth() {
     );
     println!("| Layout | Cache | Depth | Reads a lookup | Median µs | p99 µs | p99.9 µs |");
     println!("|---|---|---|---|---|---|---|");
-    let mut slices = Histogram::new();
+    let (mut slices, mut slow) = (Histogram::new(), Vec::new());
     for layout in [Layout::Row, Layout::Columnar] {
         let (tree, manifest, mut drive) = build(layout.clone(), rows, &dir);
         let [warm, keyed, all] = blocks(&manifest, &mut drive);
@@ -271,23 +271,23 @@ fn point_read_latency_by_depth() {
                         let reads: Vec<(Reference, BlockType)> = match step {
                             Step::Read(reads) => reads.to_vec(),
                             Step::Busy => {
-                                slices.record(slice.elapsed().as_nanos() as u64);
+                                record(&mut slices, &mut slow, slice);
                                 continue;
                             }
                             Step::Done => {
-                                slices.record(slice.elapsed().as_nanos() as u64);
+                                record(&mut slices, &mut slow, slice);
                                 break;
                             }
                             step => panic!("{step:?}"),
                         };
-                        slices.record(slice.elapsed().as_nanos() as u64);
+                        record(&mut slices, &mut slow, slice);
                         drive.read_all(&reads, &mut read);
                         for (j, (reference, _)) in reads.iter().enumerate() {
                             let at = read.iter().position(|(r, _)| r == reference).unwrap();
                             let (_, block) = read.swap_remove(at);
                             let slice = Instant::now();
                             lookup.read(&manifest, j, &block, &mut cache);
-                            slices.record(slice.elapsed().as_nanos() as u64);
+                            record(&mut slices, &mut slow, slice);
                             done.push(reference.address);
                         }
                     }
@@ -316,5 +316,17 @@ fn point_read_latency_by_depth() {
         slices.quantile(999_000),
         slices.max()
     );
-    assert!(slices.max() < SLICE, "a slice ran {} ns", slices.max());
+    println!("slices of {SLICE} ns or more, (index, ns): {slow:?}");
+    assert!(slices.max() < SLICE, "slices ran {slow:?} (index, ns)");
+}
+
+/// Records the slice started at `slice`; one of [`SLICE`] or more also by its
+/// index in the run, so that a slow slice of the work is told from preemption,
+/// which falls on another index each run.
+fn record(slices: &mut Histogram, slow: &mut Vec<(u64, u64)>, slice: Instant) {
+    let ns = slice.elapsed().as_nanos() as u64;
+    if ns >= SLICE {
+        slow.push((slices.count(), ns));
+    }
+    slices.record(ns);
 }

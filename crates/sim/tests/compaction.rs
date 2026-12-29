@@ -310,7 +310,7 @@ fn the_slices_of_compaction() {
     let mut shard = Shard::with(store, Manifest::new(PARTS_MAX), &pool, WORST);
     let mut random = SplitMix64(0x0057_0125);
     let (mut steps, mut tasks) = (Histogram::new(), Histogram::new());
-    let mut over = 0;
+    let (mut over, mut slow) = (0, Vec::new());
     for op in 1..=ops {
         loop {
             let start = Instant::now();
@@ -333,7 +333,7 @@ fn the_slices_of_compaction() {
                     shard.trees[0].compact_written(reference);
                 }
             }
-            steps.record(step);
+            record(&mut steps, &mut slow, step);
             tasks.record(start.elapsed().as_nanos() as u64);
             over += u64::from(step >= SLICE);
         }
@@ -353,7 +353,8 @@ fn the_slices_of_compaction() {
         quantiles(&steps),
         quantiles(&tasks)
     );
-    assert!(steps.max() < SLICE, "a step ran {} ns", steps.max());
+    println!("steps of {SLICE} ns or more, (index, ns): {slow:?}");
+    assert!(steps.max() < SLICE, "steps ran {slow:?} (index, ns)");
 }
 
 /// Point reads of the worst-case workload's tree, its keys of 528 bytes
@@ -385,6 +386,7 @@ fn the_slices_of_point_reads() {
     let mut cache = Cache::new(248);
     let (mut slices, mut adds, mut batches_time) =
         (Histogram::new(), Histogram::new(), Histogram::new());
+    let (mut slow, mut slow_adds) = (Vec::new(), Vec::new());
     let mut found = 0;
     for b in 0..batches {
         let keys: Vec<Vec<u8>> = (0..batch)
@@ -400,11 +402,11 @@ fn the_slices_of_point_reads() {
         let start = Instant::now();
         let slice = Instant::now();
         lookup.start(&shard.manifest);
-        slices.record(slice.elapsed().as_nanos() as u64);
+        record(&mut slices, &mut slow, slice.elapsed().as_nanos() as u64);
         for k in &keys {
             let slice = Instant::now();
             lookup.add(&shard.trees[0], &shard.manifest, k);
-            adds.record(slice.elapsed().as_nanos() as u64);
+            record(&mut adds, &mut slow_adds, slice.elapsed().as_nanos() as u64);
         }
         loop {
             let slice = Instant::now();
@@ -413,18 +415,18 @@ fn the_slices_of_point_reads() {
                 lookup::Step::Read(reads) => reads.len(),
                 lookup::Step::Busy => 0,
                 lookup::Step::Done => {
-                    slices.record(slice.elapsed().as_nanos() as u64);
+                    record(&mut slices, &mut slow, slice.elapsed().as_nanos() as u64);
                     break;
                 }
                 step => panic!("{step:?}"),
             };
-            slices.record(slice.elapsed().as_nanos() as u64);
+            record(&mut slices, &mut slow, slice.elapsed().as_nanos() as u64);
             for j in 0..n {
                 let (reference, kind) = lookup.reads()[j];
                 let block = shard.store.read(reference, kind).expect("reads back");
                 let slice = Instant::now();
                 lookup.read(&shard.manifest, j, &block.bytes()[..BLOCK_SIZE], &mut cache);
-                slices.record(slice.elapsed().as_nanos() as u64);
+                record(&mut slices, &mut slow, slice.elapsed().as_nanos() as u64);
             }
         }
         batches_time.record(start.elapsed().as_nanos() as u64);
@@ -450,6 +452,17 @@ fn the_slices_of_point_reads() {
         batches_time.quantile(500_000),
         batches_time.max()
     );
-    assert!(slices.max() < SLICE, "a slice ran {} ns", slices.max());
-    assert!(adds.max() < SLICE, "an add ran {} ns", adds.max());
+    println!("slices of {SLICE} ns or more, (index, ns): {slow:?}; adds: {slow_adds:?}");
+    assert!(slices.max() < SLICE, "slices ran {slow:?} (index, ns)");
+    assert!(adds.max() < SLICE, "adds ran {slow_adds:?} (index, ns)");
+}
+
+/// Records `ns` in `h`; a time of [`SLICE`] or more also by its index in the
+/// run, so that a slow slice of the work is told from preemption, which falls
+/// on another index each run.
+fn record(h: &mut Histogram, slow: &mut Vec<(u64, u64)>, ns: u64) {
+    if ns >= SLICE {
+        slow.push((h.count(), ns));
+    }
+    h.record(ns);
 }

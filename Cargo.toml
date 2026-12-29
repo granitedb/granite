@@ -44,6 +44,11 @@ all = { level = "warn", priority = -1 }
 undocumented_unsafe_blocks = "deny"
 allow_attributes_without_reason = "deny"
 
+# The tests, the simulator's above all, run many times faster for a slightly
+# longer build. Assertions and overflow checks stay on, as in every profile.
+[profile.test]
+opt-level = 1
+
 [profile.release]
 # Assertions and overflow checks stay enabled in release builds.
 debug-assertions = true

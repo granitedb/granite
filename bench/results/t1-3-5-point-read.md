@@ -6,7 +6,7 @@ This report covers the measurements of card T1.3.5 (docs/tasks/phase-1.md):
 - the 1 ms slice gate (gate 6);
 - what format 5 costs in space and in write amplification.
 
-It also records two decisions on checks that stay on the read path, and how the tests were sized for Miri.
+It also records two decisions on checks that stay on the read path, how the tests were sized for Miri, and what the review of the lookup changed.
 
 The code is in `crates/lsm/src/lookup.rs`, `crates/columnar/src/part.rs`, `crates/lsm/src/reader.rs` and `crates/lsm/src/compaction.rs`. The tests are:
 
@@ -21,7 +21,7 @@ The code is in `crates/lsm/src/lookup.rs`, `crates/columnar/src/part.rs`, `crate
 - **Conditions.** The Mac was in use by other work throughout, at a load of 3 to 8.
   - The runs of the latency and slice tests held the project's lock and the machine-wide heavy-work lock, one test at a time, at normal priority.
   - Runs marked "nice 19" ran at the lowest priority.
-- **Code.** The product code is 736df6fa unless stated. The slow-slice printing is from 4c144df1, and changes no product code.
+- **Code.** The latency tables, the 1,024-column runs, the review's slice runs and the model test are on 6c0ef0cd, the branch after the review. Other product code is 736df6fa unless stated. The slow-slice printing is from 4c144df1, and changes no product code.
 - **Old copy.** "The old copy" is 19501f9b, the branch before the reader's new checks. It has the same slice printing, patched in.
 
 These are development-machine numbers. They are interim: the latency gate asks for real hardware and stays open.
@@ -37,66 +37,68 @@ The block cache is in one of four states:
 - **warm, key chunk not cached:** warm, less the data blocks of the key chunks;
 - **all cached:** every block of every part.
 
-The table is the third of three runs, at normal priority, at a load of 4.4 falling to 3.0. The last two columns give the medians of the first two runs (loads 7.6 to 5.7 and 5.7 to 4.4), so the third is not the best of three.
+The table is the third of three runs on 6c0ef0cd, at normal priority, between 03:18 and 03:23 EST on 2026-12-29, at a load of 2.0 to 2.3. The last two columns give the medians of the first two runs (loads 3.0 to 2.0), so the third is not the best of three.
 
 | Layout | Cache | Depth | Reads a lookup | Median µs | p99 µs | p99.9 µs | Median, run 1 | Median, run 2 |
 |---|---|---|---|---|---|---|---|---|
-| Row | cold | 0 | 5.00 | 892.9 | 991.2 | 1163.3 | 892.9 | 843.8 |
-| Row | cold | 1 | 8.01 | 1425.4 | 1818.6 | 2326.5 | 1294.3 | 1425.4 |
-| Row | cold | 2 | 10.05 | 1785.9 | 6094.8 | 7798.8 | 1753.1 | 1753.1 |
-| Row | cold | 3 | 12.06 | 2129.9 | 2719.7 | 8060.9 | 2326.5 | 2129.9 |
-| Row | cold | 4 | 14.10 | 2457.6 | 3833.9 | 8781.8 | 2261.0 | 2195.5 |
-| Row | cold | 5 | 16.11 | 2850.8 | 3506.2 | 5439.5 | 2326.5 | 2195.5 |
-| Row | cold | 6 | 18.20 | 2523.1 | 3964.9 | 5701.6 | 2048.0 | 3178.5 |
-| Row | warm | 0 | 1.00 | 190.5 | 231.4 | 290.8 | 165.9 | 182.3 |
-| Row | warm | 1 | 0.99 | 194.6 | 223.2 | 307.2 | 174.1 | 194.6 |
-| Row | warm | 2 | 0.99 | 194.6 | 215.0 | 323.6 | 165.9 | 190.5 |
-| Row | warm | 3 | 1.00 | 194.6 | 247.8 | 315.4 | 194.6 | 194.6 |
-| Row | warm | 4 | 0.99 | 198.7 | 282.6 | 389.1 | 194.6 | 194.6 |
-| Row | warm | 5 | 0.99 | 194.6 | 215.0 | 223.2 | 186.4 | 198.7 |
-| Row | warm | 6 | 0.99 | 198.7 | 356.4 | 548.9 | 194.6 | 202.8 |
-| Row | warm, key chunk not cached | 0 | 2.00 | 364.5 | 614.4 | 6225.9 | 348.2 | 364.5 |
-| Row | warm, key chunk not cached | 1 | 2.00 | 372.7 | 405.5 | 548.9 | 299.0 | 364.5 |
-| Row | warm, key chunk not cached | 2 | 2.02 | 364.5 | 548.9 | 565.2 | 438.3 | 372.7 |
-| Row | warm, key chunk not cached | 3 | 2.02 | 372.7 | 565.2 | 696.3 | 413.7 | 372.7 |
-| Row | warm, key chunk not cached | 4 | 2.04 | 372.7 | 581.6 | 696.3 | 430.1 | 364.5 |
-| Row | warm, key chunk not cached | 5 | 2.04 | 380.9 | 729.1 | 991.2 | 454.7 | 380.9 |
-| Row | warm, key chunk not cached | 6 | 2.06 | 380.9 | 565.2 | 712.7 | 421.9 | 372.7 |
-| Row | all cached | 0 | 0.00 | 10.9 | 14.0 | 20.7 | 12.4 | 10.6 |
-| Row | all cached | 1 | 0.00 | 16.3 | 20.2 | 24.3 | 19.2 | 16.3 |
-| Row | all cached | 2 | 0.00 | 19.2 | 25.9 | 29.4 | 21.2 | 20.2 |
-| Row | all cached | 3 | 0.00 | 21.8 | 30.0 | 48.6 | 26.4 | 22.8 |
-| Row | all cached | 4 | 0.00 | 24.8 | 32.5 | 39.4 | 28.4 | 24.8 |
-| Row | all cached | 5 | 0.00 | 27.4 | 35.3 | 40.4 | 32.5 | 27.9 |
-| Row | all cached | 6 | 0.00 | 30.0 | 37.4 | 39.4 | 35.3 | 30.0 |
-| Columnar | cold | 0 | 24.00 | 4390.9 | 14549.0 | 15335.4 | 4390.9 | 4390.9 |
-| Columnar | cold | 1 | 27.00 | 4915.2 | 7143.4 | 12189.7 | 3768.3 | 4915.2 |
-| Columnar | cold | 2 | 29.05 | 5177.3 | 5963.8 | 6619.1 | 4161.5 | 5177.3 |
-| Columnar | cold | 3 | 31.06 | 5570.6 | 7929.9 | 19136.5 | 5177.3 | 5570.6 |
-| Columnar | cold | 4 | 33.10 | 5963.8 | 8060.9 | 10092.5 | 5570.6 | 5963.8 |
-| Columnar | cold | 5 | 35.12 | 6225.9 | 7536.6 | 14549.0 | 6225.9 | 6357.0 |
-| Columnar | cold | 6 | 37.20 | 6619.1 | 22806.5 | 31195.1 | 6619.1 | 6750.2 |
-| Columnar | warm | 0 | 20.00 | 3571.7 | 6357.0 | 8192.0 | 3506.2 | 3637.2 |
-| Columnar | warm | 1 | 20.00 | 3375.1 | 5439.5 | 7929.9 | 3637.2 | 3637.2 |
-| Columnar | warm | 2 | 20.00 | 3440.6 | 5177.3 | 8781.8 | 3571.7 | 3637.2 |
-| Columnar | warm | 3 | 20.00 | 3571.7 | 4030.5 | 6488.1 | 3571.7 | 3637.2 |
-| Columnar | warm | 4 | 20.00 | 3702.8 | 5177.3 | 17563.6 | 3571.7 | 3702.8 |
-| Columnar | warm | 5 | 20.00 | 3637.2 | 4390.9 | 5177.3 | 3637.2 | 3637.2 |
-| Columnar | warm | 6 | 20.00 | 3702.8 | 4784.1 | 5570.6 | 3571.7 | 3702.8 |
-| Columnar | warm, key chunk not cached | 0 | 21.00 | 3899.4 | 5832.7 | 10616.8 | 3702.8 | 3833.9 |
-| Columnar | warm, key chunk not cached | 1 | 21.00 | 3833.9 | 7012.4 | 9568.3 | 3702.8 | 3702.8 |
-| Columnar | warm, key chunk not cached | 2 | 21.02 | 3899.4 | 6881.3 | 10616.8 | 3047.4 | 3768.3 |
-| Columnar | warm, key chunk not cached | 3 | 21.02 | 3768.3 | 5701.6 | 10092.5 | 2981.9 | 3768.3 |
-| Columnar | warm, key chunk not cached | 4 | 21.04 | 3768.3 | 4653.1 | 6094.8 | 2916.4 | 3768.3 |
-| Columnar | warm, key chunk not cached | 5 | 21.04 | 3637.2 | 5308.4 | 8781.8 | 3244.0 | 3833.9 |
-| Columnar | warm, key chunk not cached | 6 | 21.06 | 3768.3 | 4653.1 | 5568.4 | 3440.6 | 3768.3 |
-| Columnar | all cached | 0 | 0.00 | 76.8 | 82.9 | 93.2 | 78.8 | 78.8 |
-| Columnar | all cached | 1 | 0.00 | 82.9 | 93.2 | 99.3 | 82.9 | 82.9 |
-| Columnar | all cached | 2 | 0.00 | 87.0 | 133.1 | 282.6 | 87.0 | 89.1 |
-| Columnar | all cached | 3 | 0.00 | 89.1 | 99.3 | 111.6 | 89.1 | 91.1 |
-| Columnar | all cached | 4 | 0.00 | 91.1 | 340.0 | 663.6 | 93.2 | 91.1 |
-| Columnar | all cached | 5 | 0.00 | 95.2 | 157.7 | 186.4 | 95.2 | 97.3 |
-| Columnar | all cached | 6 | 0.00 | 97.3 | 137.2 | 181.9 | 97.3 | 97.3 |
+| Row | cold | 0 | 5.00 | 1065.0 | 1163.3 | 1261.6 | 1024.0 | 1024.0 |
+| Row | cold | 1 | 6.01 | 1556.5 | 36175.9 | 39170.1 | 1556.5 | 1392.6 |
+| Row | cold | 2 | 7.05 | 1490.9 | 2261.0 | 4784.1 | 1687.6 | 1687.6 |
+| Row | cold | 3 | 8.06 | 1818.6 | 2457.6 | 2654.2 | 1851.4 | 1884.2 |
+| Row | cold | 4 | 9.10 | 1949.7 | 2654.2 | 2785.3 | 2195.5 | 2195.5 |
+| Row | cold | 5 | 10.12 | 2326.5 | 3178.5 | 3309.6 | 1523.7 | 2015.2 |
+| Row | cold | 6 | 11.20 | 2588.7 | 3571.7 | 6094.8 | 1163.3 | 1916.9 |
+| Row | warm | 0 | 1.00 | 215.0 | 282.6 | 299.0 | 157.7 | 266.2 |
+| Row | warm | 1 | 0.99 | 247.8 | 290.8 | 307.2 | 153.6 | 227.3 |
+| Row | warm | 2 | 0.99 | 239.6 | 323.6 | 405.5 | 178.2 | 215.0 |
+| Row | warm | 3 | 1.00 | 256.0 | 307.2 | 356.4 | 239.6 | 202.8 |
+| Row | warm | 4 | 0.99 | 231.4 | 315.4 | 348.2 | 239.6 | 194.6 |
+| Row | warm | 5 | 0.99 | 247.8 | 323.6 | 1196.0 | 243.7 | 210.9 |
+| Row | warm | 6 | 0.99 | 231.4 | 323.6 | 430.1 | 256.0 | 231.4 |
+| Row | warm, key chunk not cached | 0 | 2.00 | 487.4 | 548.9 | 712.7 | 323.6 | 454.7 |
+| Row | warm, key chunk not cached | 1 | 2.00 | 512.0 | 598.0 | 809.2 | 340.0 | 421.9 |
+| Row | warm, key chunk not cached | 2 | 2.02 | 446.5 | 647.2 | 794.6 | 356.4 | 446.5 |
+| Row | warm, key chunk not cached | 3 | 2.02 | 479.2 | 745.5 | 827.4 | 512.0 | 503.8 |
+| Row | warm, key chunk not cached | 4 | 2.04 | 495.6 | 778.2 | 811.0 | 454.7 | 495.6 |
+| Row | warm, key chunk not cached | 5 | 2.04 | 446.5 | 761.9 | 1065.0 | 462.8 | 454.7 |
+| Row | warm, key chunk not cached | 6 | 2.06 | 495.6 | 794.6 | 843.8 | 471.0 | 487.4 |
+| Row | all cached | 0 | 0.00 | 11.6 | 17.2 | 17.6 | 6.1 | 15.2 |
+| Row | all cached | 1 | 0.00 | 9.9 | 15.2 | 21.2 | 6.2 | 11.1 |
+| Row | all cached | 2 | 0.00 | 8.6 | 16.3 | 20.2 | 6.5 | 9.3 |
+| Row | all cached | 3 | 0.00 | 7.7 | 15.5 | 19.2 | 6.3 | 8.3 |
+| Row | all cached | 4 | 0.00 | 7.1 | 13.2 | 16.6 | 6.5 | 7.7 |
+| Row | all cached | 5 | 0.00 | 6.7 | 15.0 | 19.2 | 6.5 | 7.0 |
+| Row | all cached | 6 | 0.00 | 6.5 | 13.4 | 15.2 | 6.5 | 6.6 |
+| Columnar | cold | 0 | 24.00 | 6225.9 | 12451.8 | 140509.2 | 5439.5 | 6488.1 |
+| Columnar | cold | 1 | 25.01 | 6750.2 | 8781.8 | 12714.0 | 5439.5 | 6750.2 |
+| Columnar | cold | 2 | 26.05 | 7012.4 | 9568.3 | 13500.4 | 5832.7 | 6225.9 |
+| Columnar | cold | 3 | 27.06 | 7274.5 | 9830.4 | 13238.3 | 5570.6 | 7012.4 |
+| Columnar | cold | 4 | 28.10 | 7536.6 | 9568.3 | 15597.6 | 5701.6 | 6619.1 |
+| Columnar | cold | 5 | 29.12 | 7012.4 | 9830.4 | 13762.6 | 6225.9 | 6488.1 |
+| Columnar | cold | 6 | 30.20 | 7143.4 | 10092.5 | 15335.4 | 7274.5 | 7929.9 |
+| Columnar | warm | 0 | 20.00 | 4784.1 | 7143.4 | 11141.1 | 4653.1 | 4522.0 |
+| Columnar | warm | 1 | 20.00 | 5439.5 | 7143.4 | 10092.5 | 5439.5 | 4522.0 |
+| Columnar | warm | 2 | 20.00 | 4915.2 | 7798.8 | 10354.7 | 4784.1 | 4784.1 |
+| Columnar | warm | 3 | 20.00 | 5439.5 | 7274.5 | 12714.0 | 5570.6 | 5308.4 |
+| Columnar | warm | 4 | 20.00 | 5046.3 | 7012.4 | 9568.3 | 5570.6 | 4784.1 |
+| Columnar | warm | 5 | 20.00 | 5439.5 | 7274.5 | 9568.3 | 5439.5 | 5570.6 |
+| Columnar | warm | 6 | 20.00 | 5570.6 | 7667.7 | 10616.8 | 5308.4 | 5570.6 |
+| Columnar | warm, key chunk not cached | 0 | 21.00 | 5439.5 | 21233.7 | 30146.6 | 5439.5 | 4784.1 |
+| Columnar | warm, key chunk not cached | 1 | 21.00 | 4784.1 | 6488.1 | 11665.4 | 4915.2 | 5308.4 |
+| Columnar | warm, key chunk not cached | 2 | 21.02 | 4653.1 | 5832.7 | 6619.1 | 4915.2 | 5701.6 |
+| Columnar | warm, key chunk not cached | 3 | 21.02 | 4784.1 | 5701.6 | 8519.7 | 5963.8 | 5832.7 |
+| Columnar | warm, key chunk not cached | 4 | 21.04 | 5046.3 | 6881.3 | 7929.9 | 5308.4 | 4784.1 |
+| Columnar | warm, key chunk not cached | 5 | 21.04 | 5832.7 | 8192.0 | 11141.1 | 5832.7 | 5439.5 |
+| Columnar | warm, key chunk not cached | 6 | 21.06 | 5832.7 | 10879.0 | 124780.5 | 5963.8 | 5832.7 |
+| Columnar | all cached | 0 | 0.00 | 85.0 | 282.6 | 331.8 | 87.0 | 87.0 |
+| Columnar | all cached | 1 | 0.00 | 68.6 | 78.8 | 89.1 | 70.7 | 70.7 |
+| Columnar | all cached | 2 | 0.00 | 68.6 | 78.8 | 87.0 | 70.7 | 70.7 |
+| Columnar | all cached | 3 | 0.00 | 68.6 | 80.9 | 85.0 | 72.7 | 70.7 |
+| Columnar | all cached | 4 | 0.00 | 68.6 | 78.8 | 82.9 | 70.7 | 70.7 |
+| Columnar | all cached | 5 | 0.00 | 68.6 | 82.9 | 89.1 | 72.7 | 70.7 |
+| Columnar | all cached | 6 | 0.00 | 68.6 | 80.9 | 87.0 | 74.8 | 70.7 |
+
+"Cold" means the block cache is empty, not the lookup. The test reuses one lookup, and since 2137fb3b its header slots are taken in turn, so the headers of the parts a key passed stay decoded from earlier lookups. Before the review a cold key read every part's header again: on 736df6fa a cold Row lookup read 5, 8, 10 and up to 18.2 blocks at depths 0, 1, 2 and 6, against 5, 6, 7 and up to 11.2 now.
 
 What the "cold" lines can and cannot show:
 
@@ -110,7 +112,47 @@ Reads a lookup, against the read-counter gate:
 - Row, warm: 0.99 to 1.00 reads, the hit's data block.
 - Columnar, warm: 20.00 reads, one a column.
 - Without the key chunk cached, both pay one more read: 2.00 to 2.06 for Row, 21.00 to 21.06 for Columnar.
-- Cold, each level the lookup passes adds 2 to 3 reads, those of the part above it.
+- Cold, each level the lookup passes adds about 1 read, the part's filter line, with its header still decoded (see above).
+
+### 1,024 columns
+
+The review asked whether a wide table keeps a lookup's slices under 1 ms. The same test, with `GRANITE_COLUMNS=1024`, builds 7 parts of 2,000 rows each and runs 200 lookups a line, warm and all cached. The table is the third of three runs on 6c0ef0cd, between 03:13 and 03:16 EST on 2026-12-29, at a load of 3.0 to 4.2. The last column is the one run on 4319bebb, the branch before the review, at 00:12 EST, at a load of 7.2 falling to 4.9.
+
+| Layout | Cache | Depth | Reads a lookup | Median µs | p99 µs | p99.9 µs | Median, run 1 | Median, run 2 | Median, 4319bebb |
+|---|---|---|---|---|---|---|---|---|---|
+| Row | warm | 0 | 1.00 | 235.5 | 495.6 | 1528.5 | 235.5 | 235.5 | 11403.3 |
+| Row | warm | 1 | 0.99 | 235.5 | 282.6 | 282.7 | 243.7 | 243.7 | 11141.1 |
+| Row | warm | 2 | 1.00 | 239.6 | 299.0 | 1207.7 | 243.7 | 231.4 | 11141.1 |
+| Row | warm | 3 | 1.00 | 235.5 | 282.6 | 347.9 | 239.6 | 239.6 | 11403.3 |
+| Row | warm | 4 | 1.00 | 239.6 | 282.6 | 294.5 | 239.6 | 227.3 | 11403.3 |
+| Row | warm | 5 | 0.99 | 231.4 | 256.0 | 271.8 | 239.6 | 235.5 | 11403.3 |
+| Row | warm | 6 | 0.99 | 235.5 | 1359.9 | 1405.5 | 239.6 | 235.5 | 11403.3 |
+| Row | all cached | 0 | 0.00 | 48.6 | 68.6 | 79.8 | 50.7 | 49.7 | 11141.1 |
+| Row | all cached | 1 | 0.00 | 48.6 | 93.2 | 161.6 | 49.7 | 49.7 | 11141.1 |
+| Row | all cached | 2 | 0.00 | 49.7 | 63.0 | 66.1 | 49.7 | 49.7 | 10879.0 |
+| Row | all cached | 3 | 0.00 | 51.7 | 63.0 | 65.1 | 49.7 | 49.7 | 11141.1 |
+| Row | all cached | 4 | 0.00 | 49.7 | 63.0 | 111.4 | 49.7 | 50.7 | 11141.1 |
+| Row | all cached | 5 | 0.00 | 51.7 | 65.0 | 68.1 | 49.7 | 50.7 | 11141.1 |
+| Row | all cached | 6 | 0.00 | 50.7 | 58.9 | 63.4 | 50.7 | 50.7 | 11141.1 |
+| Columnar | warm | 0 | 256.00 | 47710.2 | 68157.4 | 530747.6 | 49807.4 | 46661.6 | 39321.6 |
+| Columnar | warm | 1 | 256.00 | 47710.2 | 57147.4 | 117994.1 | 48758.8 | 41418.8 | 47710.2 |
+| Columnar | warm | 2 | 256.00 | 45613.1 | 89129.0 | 107632.8 | 47710.2 | 45613.1 | 45613.1 |
+| Columnar | warm | 3 | 256.00 | 48758.8 | 50855.9 | 54468.8 | 47710.2 | 46661.6 | 46661.6 |
+| Columnar | warm | 4 | 256.00 | 49807.4 | 52953.1 | 53513.2 | 47710.2 | 47710.2 | 45613.1 |
+| Columnar | warm | 5 | 256.00 | 48758.8 | 52953.1 | 56692.6 | 47710.2 | 48758.8 | 46661.6 |
+| Columnar | warm | 6 | 256.00 | 49807.4 | 57147.4 | 71317.8 | 48758.8 | 50855.9 | 45613.1 |
+| Columnar | all cached | 0 | 0.00 | 2015.2 | 2261.0 | 2321.0 | 2015.2 | 2015.2 | 2588.7 |
+| Columnar | all cached | 1 | 0.00 | 2015.2 | 2048.0 | 2180.7 | 2015.2 | 1982.5 | 2654.2 |
+| Columnar | all cached | 2 | 0.00 | 2015.2 | 2080.8 | 2182.1 | 2015.2 | 1982.5 | 2654.2 |
+| Columnar | all cached | 3 | 0.00 | 2015.2 | 2326.5 | 2502.2 | 2015.2 | 2015.2 | 2588.7 |
+| Columnar | all cached | 4 | 0.00 | 2015.2 | 2048.0 | 2114.6 | 2015.2 | 1982.5 | 2588.7 |
+| Columnar | all cached | 5 | 0.00 | 2015.2 | 2048.0 | 2118.3 | 2048.0 | 1982.5 | 2588.7 |
+| Columnar | all cached | 6 | 0.00 | 2015.2 | 2255.4 | 2255.4 | 2015.2 | 1982.5 | 2654.2 |
+
+- **On 4319bebb a Row lookup of 1,024 columns took about 11 ms, all of it in one slice.** Finding a key's columns cost a pass over the chunk for each column. Of its 553,193 slices, 4,217 ran 1 ms or more, 2,801 of them 10 ms or more, the longest 33.8 ms. One fell in nearly every Row lookup.
+- **Since 2cc963d0 a key's columns are found in one pass over its chunk.** A Row lookup is down to 0.24 ms warm and 0.05 ms all cached. Since 32f0905c a step also takes at most 16 data blocks, and a key goes on at its next group in the next step.
+- **Columnar, warm, reads 256 blocks a lookup**, four columns' chunks to a block. The portable backend reads them one after another, so the 45 to 50 ms is that backend's sequence of 256 reads, about as on 4319bebb.
+- **A flush step stays under 1 ms at 1,024 columns:** the longest was 0.23 ms for Row and 0.57 ms for Columnar, at a different part and step in each run. For information only: the latency test prints each flush's longest step since 653ad324.
 
 ## Read counters and batches (gates 2 to 4)
 
@@ -121,7 +163,9 @@ These gates are counters in unit tests of `crates/lsm/src/lookup.rs`. All passed
   - with the key chunk not cached: a round of one read, then the round of the groups.
 - `a_key_above_every_part_reads_nothing_and_probes_no_filter`: an insert of a time-ordered key newer than every part's range does 0 reads and 0 filter probes.
 - `a_batch_of_1000_lookups_takes_the_rounds_of_its_slowest_key`: 1,000 cold keys in 7 parts take 9 submissions and 35 reads of 35 blocks. A single key of the batch, alone, takes 23 rounds. With a cache of 8 blocks, the batch takes 15 submissions and 85 reads.
-- In the simulator, `the_slices_of_point_reads` reads 25 batches of 1,000 keys of the worst-case workload in 264 submissions, 27,633 reads in all, about 10.6 submissions a batch.
+- In the simulator, `the_slices_of_point_reads` reads 25 batches of 1,000 keys of the worst-case workload in 245 submissions, 27,557 reads in all, about 9.8 submissions a batch, on 6c0ef0cd (264 and 27,633 on 736df6fa).
+- `a_key_of_many_groups_reads_its_missing_block_in_one_submission`: a key of a columnar part whose groups' blocks are more than a step takes, some cached and one not, takes several steps and exactly one submission.
+- `keys_that_share_blocks_do_not_hold_the_pass`: 2 and 3 neighbouring keys of a columnar part with 15, 16, 17 and 32 columns, cold, with only the key chunk's block cached, and with the index blocks let go between rounds. On 3f32e796 and 4319bebb a key whose blocks another key had asked for held the pass, and the caller stepped forever (6c0ef0cd). The helper that drives a lookup's rounds now fails a round that takes more steps than a bound on its work.
 
 **Each block once a round** (c814ea6e). Before, the same batch of 1,000 cold keys read 6,012 blocks in 17 submissions through a cache of 64 blocks: keys that needed the same block each read it. Now a round reads each block once, and the keys that need it take it from the cache. These numbers are from debug runs of the unit test.
 
@@ -185,6 +229,23 @@ Before the header's zero check was fixed (5885f961), one latency run under a loa
   - The latency test never had a run without a slice of 1 ms or more. A clean run would only show that nothing interrupted the process for 110 s, which on this machine is luck. (a) shows what (b) was there to show, so this does not count against the gate.
 
 The gate is met, on the rule above.
+
+### The review's runs
+
+The review reopened the gate: a wide table had not been measured. On 4319bebb, with 1,024 columns, nearly every Row lookup had a slice of about 11 ms (see "1,024 columns" above), the same piece of work at every index, which is what the rule calls slow by itself. The runs on 6c0ef0cd, at normal priority, one at a time, between 03:12 and 03:24 EST on 2026-12-29, at a load of 1.9 to 4.2:
+
+| Test | Runs | Slices a run | Slices of 1 ms or more, by run | An index slow in two runs | A run with none |
+|---|---|---|---|---|---|
+| latency, 1,024 columns | 3 | 729,018 | 17 (15 of them between indexes 489305 and 489881, a burst of 10 to 42.7 ms), 0, 1 (2.2 ms) | none | run 2, its longest 0.6 ms |
+| latency, 20 columns | 3 | 854,602 | 26, 31, 45, the longest 13.6 ms | none | no |
+| point-read slices | 5 | 51,695 | 0 in each, the longest 0.047 ms | none | all five |
+
+- (a) holds in each test: no index of 1 ms or more occurs in two runs, and none lies within 5 of one in another run.
+- (b) holds for the 1,024-column runs and the point-read test. The 20-column latency test had no clean run, as before.
+- The tests have fewer slices than on 736df6fa: 854,602 against 966,795 in the latency test, 51,695 against 52,361 in the point-read test. The review's commits change the steps and reads a lookup takes; within one code the count is the same in every run, as the rule needs.
+- The compaction steps were not run again: no product code of compaction or flush changed since 736df6fa. The reader's shared search of a key index block (af1eff2f) is covered by the scan tests.
+
+The gate is met on 6c0ef0cd too.
 
 What this cannot show: how long a slice takes on a machine under real load, where preemption adds to it. The gate bounds the work a slice does, not the time the operating system gives it.
 
@@ -320,10 +381,21 @@ The checks cost nothing measurable in a step. Scans were not timed apart from co
 
 1. **The header's zero tail.** `Header::decode_into` checks that the header block is zero after its last reference, on every decode. Since 5885f961 that is one comparison against a zero block.
    - It costs about 2.5 µs a decode, where the byte loop before cost about 60 µs.
-   - A lookup with at least as many header slots as the parts it enters decodes each header once, so a warm lookup does not pay it. A lookup with fewer header slots than parts pays it again on each part: about 7 × 2.5 µs, about 9% of the Row warm median of 194.6 µs.
+   - Since 2137fb3b the header slots are taken in turn, so a header decoded stays until every other slot has been used. A lookup with at least as many header slots as the parts it enters decodes each header once, and a lookup reused for the next batch finds them still decoded: neither a warm lookup nor, in the latency test, a cold one pays it. A lookup with fewer header slots than parts pays it again on each part: about 7 × 2.5 µs, about 9% of the Row warm median of 194.6 µs on 736df6fa.
    - The caller chooses the number of slots, and no caller outside tests exists yet.
    - These timings were taken under a load of 33 to 52.
 2. **The chunk checksum on every load.** Document 01 requires each chunk to be checked against its entry's checksum before it is decoded, so a chunk is checked again on every load, even from a block already verified as a whole: 56% of the relocate test's samples, a figure from a debug build.
+
+## What the review changed
+
+The review of the lookup found these, each fixed in its own commit, with a test:
+
+- A key's columns were found with a pass over its chunk for each column, about 11 ms a lookup at 1,024 columns. One pass now finds them all (2cc963d0).
+- A step had no bound on the data blocks a key took from the cache. It now takes at most 16, and a key cut off goes on at its group in the same round, also when one of its blocks is already asked for (32f0905c).
+- Header slots were taken lowest first. They are now taken in turn (2137fb3b).
+- A dead branch went, and a lookup checks that the tree's part rows match its own (3e4a2709).
+- A scan and a lookup share the search of a key index block, and a test reads a second key index block (af1eff2f). A lookup is tested on a clipped part (46491fcb). `granite inspect part` names the format only for a header that decodes (3f32e796).
+- Two keys whose blocks are shared, in a part of 16 or more groups: the second found the blocks asked for by the first, spent the step's work and held the pass, so the round's reads never went out. A visit now moves a key on or passes it (6c0ef0cd). The hang was older than the review's commits, and no test had two keys and 16 groups together.
 
 ## Miri
 
@@ -331,6 +403,8 @@ Format 5 costs more per row to encode and check. Under Miri, the lsm crate's tes
 
 - The slowest tests run fewer rows under Miri, the fewest that still give each test the structure it checks (89abc68a). The tree tests' row helper builds its schema once (c2672f94).
 - That brings the run to about 1,080 s here, about 25 minutes on CI. CI's limit for the job is now 45 minutes (93f6617a); the job is not a required check.
+- One lsm test is ignored under Miri: `a_lookup_searches_a_second_key_index_block`, which needs about 15,200 keys of 528 bytes to fill a second key index block. It runs natively only, as the review asked. Every other lsm test runs under Miri.
+- **The review's tests under real Miri on 6c0ef0cd:** the lookup tests and the clipped-part test passed with no undefined behaviour, 8 tests in 1,183 s on Miri's clock, run beside five processes of the model test. The two new tests take most of it: `a_key_of_many_groups_reads_its_missing_block_in_one_submission` 347 s and `keys_that_share_blocks_do_not_hold_the_pass` 346 s. They add some 700 s to the lsm job, about 41 minutes on CI by the ratio above, near its 45-minute limit. Times taken beside other work run high, so this is an upper estimate.
 
 ## The full check
 
@@ -347,6 +421,7 @@ The full check counts as passed on f02621f9, with no_allocation re-run on the ne
 
   The lint and the fuzz targets' check passed too.
 - **The Miri stand-in.** It failed only in `no_allocation`, whose lookup keys went past its rows at its Miri size. That was fixed in 736df6fa, where it passed.
+- **On 6c0ef0cd:** 1,000 cases of 1,000 ops of the lookup model test passed (release, 10 processes of 100 cases, 75 to 97 s each). 264 cases drew a wide table of 16 to 40 columns, in the row or the columnar layout; a third of the batches are runs of neighbouring keys, and the cache is 8, 16 or 248 blocks. The full check was not run again on 6c0ef0cd.
 - **On 736df6fa:**
   - 1,000 cases of 1,000 ops of the lookup model test: every point read matched the model, for present and absent keys, across flushes and compactions (release, nice 19, 10 processes of 100 cases).
   - All lsm tests under real Miri: 65 passed, with no undefined behaviour.

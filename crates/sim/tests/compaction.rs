@@ -122,6 +122,11 @@ const IDENTITY: Shape = Shape {
     compact: true,
 };
 
+/// The identity test's grid: two growth steps. Its parts of at most 64
+/// small rows take 5 blocks each in format 5, against 2 before, so one step
+/// no longer holds its live parts and the blocks waiting for a checkpoint.
+const IDENTITY_GRID: u64 = 2 * FORMAT.grid_growth_step;
+
 /// The rows of op `op` of workload `workload`: up to 2 per tree, keys
 /// drawn uniformly from 20,000, values of up to 64, 500 or 4,000 bytes as
 /// the workload says, each beginning with the op.
@@ -158,7 +163,7 @@ fn instance(
         ..Faults::default()
     };
     let mut shard = Shard::with(
-        Store::new(workload, faults, pool),
+        Store::with_limit(workload, faults, pool, IDENTITY_GRID),
         Manifest::new(PARTS_MAX),
         pool,
         IDENTITY,

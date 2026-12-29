@@ -1115,12 +1115,15 @@ mod tests {
 
     #[test]
     fn a_hit_reads_one_block_a_group_with_indexes_and_key_chunks_cached() {
+        // Under Miri, the fewest rows that put the hit's chunks past the key
+        // chunks' block: the rows' chunks in a row part, each column's in a
+        // columnar one.
         let (rows, width, levels_tried) = if cfg!(miri) {
-            (60, 3_000, 1)
+            ([15, 46], 3_000, 1)
         } else {
-            (2_000, 300, 7)
+            ([2_000; 2], 300, 7)
         };
-        for layout in [Layout::Row, Layout::Columnar] {
+        for (layout, rows) in [Layout::Row, Layout::Columnar].into_iter().zip(rows) {
             let groups = if layout == Layout::Row { 1 } else { 3 };
             let (tree, _set, manifest, disk) = levels(layout.clone(), rows, width);
             let mut cache = Cache::new(if cfg!(miri) { 128 } else { 504 });

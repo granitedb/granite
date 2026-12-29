@@ -885,12 +885,15 @@ pub(crate) mod tests {
     fn writes_are_accepted_during_a_flush() {
         let mut tree = test_tree(0, 1_000_000, rows_limit(&schema()));
         let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(10), Disk::new());
-        for i in 0u64..1_000 {
+        // Under Miri, rows enough that one step leaves the flush under way.
+        let rows = if cfg!(miri) { 250 } else { 1_000 };
+        for i in 0u64..rows {
             tree.insert(&i.to_be_bytes(), &encoded(&[1; 200]), 1)
                 .unwrap();
         }
         tree.beat(4, &mut set, &mut manifest).unwrap();
         drive(&mut tree, &mut set, &mut disk, 1);
+        assert!(tree.flushing(), "one step leaves the flush under way");
         // Mid-flush: a new key and an overwrite of a key being flushed.
         tree.insert(b"new", &encoded(b"x"), 5).unwrap();
         tree.insert(&7u64.to_be_bytes(), &encoded(b"y"), 5).unwrap();
@@ -903,7 +906,7 @@ pub(crate) mod tests {
         assert_eq!(tree.get(&7u64.to_be_bytes()), Some(&encoded(b"y")[..]));
         assert_eq!(tree.get(&8u64.to_be_bytes()), None, "in the part now");
         let part = manifest.parts().next().unwrap();
-        assert_eq!(read(&disk, part).len(), 1_000);
+        assert_eq!(read(&disk, part).len() as u64, rows);
     }
 
     #[test]

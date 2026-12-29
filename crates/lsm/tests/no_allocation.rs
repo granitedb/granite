@@ -66,7 +66,7 @@ fn counted<T>(count: &mut u64, f: impl FnOnce() -> T) -> T {
 fn flush_compaction_and_scan_steps_allocate_nothing() {
     // Parts of several chunks per group, natively several data blocks.
     let (rows, capacity) = if cfg!(miri) {
-        (1_300u64, 400_000)
+        (700u64, 400_000)
     } else {
         (5_000, 2 << 20)
     };
@@ -152,8 +152,10 @@ fn flush_compaction_and_scan_steps_allocate_nothing() {
             (address, block)
         })
         .collect();
+    // Rows a stride apart, a prime, the largest of them below `rows`.
+    let stride = if cfg!(miri) { 11 } else { 19 };
     let keys: Vec<[u8; 8]> = (0..64u64)
-        .map(|i| (i * 7 * 19 + (i / 2) % 2).to_be_bytes())
+        .map(|i| (i * 7 * stride + (i / 2) % 2).to_be_bytes())
         .collect();
     let mut lookup = Lookup::new(&tree, keys.len(), 4);
     let mut cache = Cache::new(16);

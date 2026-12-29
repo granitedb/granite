@@ -22,8 +22,14 @@ const INTERVAL: u64 = 4;
 const PARTS: u64 = 2;
 
 /// Rows of a part, keys of 520 bytes and values of 1,000: a few rows a
-/// chunk, so a part of these rows has several of each sequence.
-const ROWS: u64 = 200;
+/// chunk, so a part of these rows has several of each sequence. Under Miri,
+/// where the checksums of these bytes take most of the time, the fewest that
+/// give two key chunks: a key chunk holds 62 keys.
+const ROWS: u64 = if cfg!(miri) { 63 } else { 200 };
+
+/// Rows enough for three chunks of each sequence, for the tests that change
+/// the third: under Miri the fewest that give three key chunks.
+const CHUNKS: u64 = if cfg!(miri) { 125 } else { 200 };
 const KEY: usize = 520;
 
 /// Rows as a scan returns them: each key and its values.
@@ -66,6 +72,14 @@ fn parts(rows: u64) -> Parts {
         tree.finish(&mut set, &mut manifest).unwrap();
     }
     assert_eq!(manifest.level(0, 0).count() as u64, PARTS);
+    // Several chunks, so entries, in each sequence, at every size.
+    for part in manifest.parts() {
+        let h = Header::decode(&disk[&part.header.address].1[HEADER_SIZE..]).unwrap();
+        assert!(
+            h.key_chunks >= 2 && h.chunks.iter().all(|&c| c >= 2),
+            "{h:?}"
+        );
+    }
     Parts {
         tree,
         set,
@@ -265,7 +279,7 @@ fn a_header_of_more_chunks_than_its_rows_take_is_refused() {
 /// chunk before: a scan from that key would skip the rest of that chunk.
 #[test]
 fn a_key_index_below_its_chunks_first_key_is_refused() {
-    let mut parts = parts(ROWS);
+    let mut parts = parts(CHUNKS);
     let part = parts.part();
     let header = parts.header(&part);
     assert!(header.key_chunks >= 3, "{} key chunks", header.key_chunks);
@@ -293,7 +307,7 @@ fn a_key_index_below_its_chunks_first_key_is_refused() {
 fn overlapping_chunk_entries_are_refused() {
     let follow = Error::Corrupt("chunks follow each other");
     let overlapping = || {
-        let mut parts = parts(ROWS);
+        let mut parts = parts(CHUNKS);
         let part = parts.part();
         let header = parts.header(&part);
         let (base, count) = header.sequence(1);

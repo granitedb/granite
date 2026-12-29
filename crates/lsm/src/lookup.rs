@@ -137,6 +137,9 @@ struct Key {
     /// The header slot held, and reads outstanding.
     slot: Option<usize>,
     waiting: u32,
+    /// The group a step's work ended its groups' reads at: the pass goes
+    /// on from there, in the same round, though some are outstanding.
+    cut: Option<u32>,
     /// The row's length, once found.
     found: Option<usize>,
 }
@@ -293,6 +296,7 @@ impl Lookup {
             stage: Stage::Next,
             slot: None,
             waiting: 0,
+            cut: None,
             found: None,
         };
         if let Some(row) = tree.get(key) {
@@ -340,8 +344,13 @@ impl Lookup {
         let mut work = 0;
         while self.cursor < self.states.len() {
             let i = self.cursor;
-            if self.states[i].waiting == 0 && !matches!(self.states[i].stage, Stage::Done) {
-                if let Err(error) = self.advance(i, cache, &mut work) {
+            let state = self.states[i];
+            if (state.waiting == 0 || state.cut.is_some()) && !matches!(state.stage, Stage::Done) {
+                let moved = match state.cut {
+                    Some(_) => self.groups(i, cache, &mut work),
+                    None => self.advance(i, cache, &mut work),
+                };
+                if let Err(error) = moved {
                     self.corrupt = Some(error);
                     return Step::Corrupt(error);
                 }
@@ -477,11 +486,15 @@ impl Lookup {
     }
 
     /// Moves key `i`'s reads of its row's groups on: each group's entry,
-    /// then, once every entry is known, every chunk's data block at once.
+    /// then, once every entry is known, every chunk's data block, all in
+    /// one round. A step's work may end them part-way, cached blocks taken
+    /// or not; the key is then `cut`, and the pass goes on with it in the
+    /// next step, before the round's reads go out.
     fn groups(&mut self, i: usize, cache: &mut Cache, work: &mut u32) -> Result<(), Error> {
         let n = self.groups.len();
         let slot = self.states[i].slot.expect("a slot");
-        for k in 0..n {
+        let resumed = self.states[i].cut.take();
+        for k in (0..n).filter(|_| resumed.is_none()) {
             while let Group::Search { lo, hi } = self.reading[i * n + k] {
                 if *work >= STEP_WORK {
                     return Ok(());
@@ -497,25 +510,25 @@ impl Lookup {
                 }
             }
         }
-        if self.states[i].waiting > 0 {
+        if self.states[i].waiting > 0 && resumed.is_none() {
             return Ok(());
         }
-        // Every chunk's read goes in this round, past the step's work if
-        // need be: at most one a group.
-        for k in 0..n {
+        for k in resumed.unwrap_or(0) as usize..n {
             let Group::Found(entry) = self.reading[i * n + k] else {
                 continue;
             };
-            let riding = (0..n).any(
-                |o| matches!(self.reading[i * n + o], Group::Reading(e) if e.block == entry.block),
-            );
+            if *work >= STEP_WORK {
+                self.states[i].cut = Some(k as u32);
+                return Ok(());
+            }
             self.reading[i * n + k] = Group::Reading(entry);
-            if !riding {
-                let reference = self.slots[slot].header.blocks[entry.block as usize];
-                let want = Want::Data(entry.block);
-                if !self.want(i, reference, BlockType::PartData, want, cache, work)? {
-                    self.reading[i * n + k] = Group::Found(entry);
-                }
+            let reference = self.slots[slot].header.blocks[entry.block as usize];
+            let want = Want::Data(entry.block);
+            // A block this key asked for already serves this group too.
+            if !self.want(i, reference, BlockType::PartData, want, cache, work)?
+                && self.asked(reference).map(|j| self.wants[j].0) != Ok(i)
+            {
+                self.reading[i * n + k] = Group::Found(entry);
             }
         }
         if self.states[i].waiting == 0
@@ -546,24 +559,32 @@ impl Lookup {
             self.take(i, want, &block[HEADER_SIZE..])?;
             return Ok(true);
         }
+        let Err(h) = self.asked(reference) else {
+            return Ok(false);
+        };
+        self.asked[h] = (self.round, self.reads.len() as u32);
+        self.reads.push((reference, kind));
+        self.wants.push((i, want));
+        self.states[i].waiting += 1;
+        Ok(true)
+    }
+
+    /// The place of `reference` in this round's reads, or the free entry of
+    /// `asked` for it.
+    fn asked(&self, reference: Reference) -> Result<usize, usize> {
         let mask = self.asked.len() - 1;
         // Fibonacci hashing: fixed, and spreads runs of addresses.
         let mut h = (reference.address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & mask;
         loop {
             let (round, j) = self.asked[h];
             if round != self.round {
-                break;
+                return Err(h);
             }
             if self.reads[j as usize].0 == reference {
-                return Ok(false);
+                return Ok(j as usize);
             }
             h = (h + 1) & mask;
         }
-        self.asked[h] = (self.round, self.reads.len() as u32);
-        self.reads.push((reference, kind));
-        self.wants.push((i, want));
-        self.states[i].waiting += 1;
-        Ok(true)
     }
 
     /// Key `i` takes the `content` of the block it wanted.
@@ -1201,6 +1222,95 @@ mod tests {
         let (row, rounds) = look(&mut lookup, &tree, &manifest, &disk, &mut cache, &[newer]);
         assert_eq!((row, rounds), (vec![None], vec![]));
         assert_eq!((lookup.stats().reads, lookup.stats().probes), (0, 0));
+    }
+
+    /// A key whose row has more groups than a step's work: its groups' data
+    /// blocks, all cached but the first and last that hold no key chunk,
+    /// take several steps and one submission. Its first read is outstanding
+    /// when a step ends its groups part-way.
+    #[test]
+    fn a_key_of_many_groups_reads_its_missing_block_in_one_submission() {
+        // Under Miri the groups' chunks take two blocks, the first with the
+        // key chunks: the key's later groups wait for its own read of the
+        // second.
+        let (columns, rows) = (40, if cfg!(miri) { 300 } else { 2_000 });
+        let schema = Schema::new(0, &vec![Type::fixed(16); columns], Layout::Columnar);
+        assert!(rows <= rows_limit(&schema));
+        let capacity = u32::try_from(rows * (64 + 17 * columns as u64) + (1 << 21)).unwrap();
+        let mut tree = Tree::new(0, schema.clone(), capacity, INTERVAL, rows);
+        let (mut set, mut manifest, mut disk) = (free_set(), Manifest::new(10), Disk::new());
+        let mut random = SplitMix64(0x7135);
+        let mut last = Vec::new();
+        for n in 0..rows {
+            let cells: Vec<[u8; 16]> = (0..columns)
+                .map(|_| {
+                    (u128::from(random.next_u64()) << 64 | u128::from(random.next_u64()))
+                        .to_le_bytes()
+                })
+                .collect();
+            let cells: Vec<Option<&[u8]>> = cells.iter().map(|c| Some(&c[..])).collect();
+            last.clear();
+            schema.table_row(&cells, &mut last);
+            tree.insert(&key(n), &last, 1).unwrap();
+        }
+        flush(&mut tree, &mut set, &mut manifest, &mut disk, INTERVAL);
+        let part = manifest.parts().next().unwrap().clone();
+        let n = rows - 1;
+        let chunks = row_blocks(&disk, &part, n);
+        assert_eq!(chunks.len(), columns);
+        let h = header(&disk, &part);
+        let (base, count) = h.sequence(0);
+        let keyed = (base..base + count)
+            .map(|e| {
+                h.entry(e, &block(&disk, h.blocks[h.place(e).0])[HEADER_SIZE..])
+                    .unwrap()
+            })
+            .find(|e| e.first <= n && n < e.first + u64::from(e.rows))
+            .unwrap();
+        let keyed = h.blocks[keyed.block as usize].address;
+        let others: Vec<u64> = chunks
+            .iter()
+            .map(|r| r.address)
+            .filter(|&a| a != keyed)
+            .collect();
+        let missing = BTreeSet::from([others[0], others[others.len() - 1]]);
+        assert_eq!(missing.len(), if cfg!(miri) { 1 } else { 2 });
+        let mut cache = Cache::new((disk.len() + 1).next_multiple_of(8));
+        cache.insert(part.header, &block(&disk, part.header));
+        for &r in header(&disk, &part)
+            .blocks
+            .iter()
+            .filter(|r| !missing.contains(&r.address))
+        {
+            cache.insert(r, &block(&disk, r));
+        }
+        let mut lookup = Lookup::new(&tree, 1, 8);
+        lookup.start(&manifest);
+        lookup.add(&tree, &manifest, &key(n));
+        let (mut busy, mut rounds) = (0, Vec::new());
+        loop {
+            match lookup.step(&manifest, &mut cache) {
+                Step::Busy => busy += 1,
+                Step::Read(reads) => {
+                    let reads = reads.to_vec();
+                    rounds.push(reads.len());
+                    for (j, &(r, _)) in reads.iter().enumerate() {
+                        lookup.read(&manifest, j, &block(&disk, r), &mut cache);
+                    }
+                }
+                Step::Done => break,
+                step => panic!("{step:?}"),
+            }
+        }
+        println!("{columns} groups: {busy} busy steps, rounds {rounds:?}");
+        assert_eq!(rounds, [missing.len()]);
+        assert_eq!(lookup.stats().submissions, 1);
+        // A probe and a data block a group, each a unit of a step's work.
+        assert!(
+            busy >= 2 * columns / STEP_WORK as usize,
+            "{busy} busy steps"
+        );
+        assert_eq!(lookup.get(0), Some(&last[..]));
     }
 
     #[test]

@@ -42,9 +42,10 @@ fmt-check:
     cargo fmt --all -- --check
     cargo fmt --manifest-path gateway/Cargo.toml -- --check
 
-# Run clippy with warnings as errors, the determinism bans and the unsafe rule (docs/coding-rules.md).
+# Run clippy with warnings as errors, the determinism bans and the unsafe rule (docs/coding-rules.md), and check that the fuzz targets, outside the workspace, build.
 lint:
     python3 tools/lint.py
+    cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets
 
 # Check the SQL gateway, which is built outside the workspace.
 gateway:

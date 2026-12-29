@@ -119,7 +119,7 @@ fn build(
     dir: &std::path::Path,
 ) -> (Tree, Manifest, Drive) {
     let types = vec![Type::fixed(16); columns];
-    let schema = Schema::new(0, &types, layout);
+    let schema = Schema::new(0, &types, layout.clone());
     assert!(rows <= rows_limit(&schema));
     let capacity = u32::try_from(rows * (64 + 17 * columns as u64) + (1 << 21)).unwrap();
     let mut tree = Tree::new(0, schema.clone(), capacity, 4, rows);
@@ -154,13 +154,25 @@ fn build(
             tree.insert(&key(7 * n + u64::from(p)), &row, op).unwrap();
         }
         tree.beat(op, &mut set, &mut manifest).unwrap();
-        while let Some(io) = tree.step(&mut set, &mut block) {
+        // The flush's longest step, for the writer's slices: (ns, index).
+        let (mut steps, mut longest) = (0u64, (0, 0));
+        loop {
+            let start = Instant::now();
+            let Some(io) = tree.step(&mut set, &mut block) else {
+                break;
+            };
+            longest = longest.max((start.elapsed().as_nanos() as u64, steps));
+            steps += 1;
             let Io::Write(address, kind) = io else {
                 continue;
             };
             let reference = drive.write(address, kind, &block);
             tree.written(reference);
         }
+        println!(
+            "{layout:?} part {p}: {steps} flush steps, the longest {} ns at step {}",
+            longest.0, longest.1
+        );
         tree.finish(&mut set, &mut manifest).unwrap();
         let part = manifest.level(0, 0).next().unwrap().clone();
         manifest.remove(&part);

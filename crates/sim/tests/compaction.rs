@@ -11,7 +11,8 @@
 //! `GRANITE_WORKLOADS=<first>,<count>` runs part of the 100 workloads, and
 //! `GRANITE_OPS=<n>` and `GRANITE_CASES=<n>` run them, and the model test,
 //! at other sizes.
-//! The worst case and the slices are ignored by default:
+//! The worst case and the slices of compaction and of point reads are
+//! ignored by default:
 //! `cargo test --release --locked -p granite-sim --test compaction -- --ignored --nocapture`,
 //! with `GRANITE_OPS=<n>` for fewer than 10,000,000 ops.
 
@@ -23,11 +24,13 @@ use granite_io::memory::SplitMix64;
 use granite_io::message_pool::MessagePool;
 use granite_io::metrics::SLICE;
 use granite_lsm::compaction::{Io, parts_bound};
+use granite_lsm::lookup::{self, Lookup};
 use granite_lsm::manifest::{KEY_SIZE_MAX, LEVELS, Manifest};
 use granite_sim::Faults;
 use granite_sim::compaction::{INTERVAL, KEYS, SHAPE, rows};
-use granite_sim::flush::{CAPACITY, Reader, Rows, Shape, Shard, TREES, model_range};
+use granite_sim::flush::{CAPACITY, Reader, Rows, Shape, Shard, TREES, VALUE_MAX, model_range};
 use granite_sim::manifest::{PARTS_MAX, Store, draw};
+use granite_storage::cache::Cache;
 use granite_storage::grid::{BLOCK_SIZE, BlockType, HEADER_SIZE};
 
 fn full() -> bool {
@@ -119,6 +122,11 @@ const IDENTITY: Shape = Shape {
     compact: true,
 };
 
+/// The identity test's grid: two growth steps. Its parts of at most 64
+/// small rows take 5 blocks each in format 5, against 2 before, so one step
+/// no longer holds its live parts and the blocks waiting for a checkpoint.
+const IDENTITY_GRID: u64 = 2 * FORMAT.grid_growth_step;
+
 /// The rows of op `op` of workload `workload`: up to 2 per tree, keys
 /// drawn uniformly from 20,000, values of up to 64, 500 or 4,000 bytes as
 /// the workload says, each beginning with the op.
@@ -140,31 +148,33 @@ fn workload_rows(workload: u64, op: u64) -> Vec<(usize, Vec<u8>, Vec<u8>)> {
 /// Runs `ops` ops of `workload` on a fresh disk, with `latency` (in
 /// millionths of the disk's operations) and `reads` reads of random part
 /// headers after each op, and returns the whole-file hash at every
-/// checkpoint and the blocks written.
+/// checkpoint, the blocks written and the fewest blocks available after an
+/// op (free, outside reservations, beyond the next checkpoint's encoding).
 fn instance(
     workload: u64,
     ops: u64,
     latency: u32,
     reads: u64,
     pool: &MessagePool,
-) -> (Vec<u128>, u64) {
+) -> (Vec<u128>, u64, u64) {
     let faults = Faults {
         latency,
         latency_max: if latency > 0 { 40_000 } else { 0 },
         ..Faults::default()
     };
     let mut shard = Shard::with(
-        Store::new(workload, faults, pool),
+        Store::with_limit(workload, faults, pool, IDENTITY_GRID),
         Manifest::new(PARTS_MAX),
         pool,
         IDENTITY,
     );
     let mut load = SplitMix64(workload ^ u64::from(latency));
-    let mut hashes = Vec::new();
+    let (mut hashes, mut fewest) = (Vec::new(), u64::MAX);
     for op in 1..=ops {
         shard
             .apply(workload, op, &workload_rows(workload, op))
             .unwrap();
+        fewest = fewest.min(shard.store.set.available());
         for _ in 0..reads {
             let len = shard.manifest.len();
             if len > 0 {
@@ -183,7 +193,7 @@ fn instance(
             hashes.push(shard.store.disk.hash());
         }
     }
-    (hashes, shard.written)
+    (hashes, shard.written, fewest)
 }
 
 /// Two instances fed the same ops have byte-identical data files at every
@@ -206,8 +216,8 @@ fn two_instances_have_byte_identical_files_at_every_checkpoint() {
     let pool = MessagePool::new(20);
     for workload in first..first + count {
         let start = Instant::now();
-        let (hashes, written) = instance(workload, ops, 0, 0, &pool);
-        let (other, _) = instance(workload, ops, 330_000, 3, &pool);
+        let (hashes, written, fewest) = instance(workload, ops, 0, 0, &pool);
+        let (other, _, _) = instance(workload, ops, 330_000, 3, &pool);
         assert_eq!(hashes.len() as u64, ops / IDENTITY.checkpoint);
         if let Some(at) = (0..hashes.len()).find(|&i| hashes[i] != other[i]) {
             panic!(
@@ -216,7 +226,8 @@ fn two_instances_have_byte_identical_files_at_every_checkpoint() {
             );
         }
         println!(
-            "workload {workload}: {ops} ops, {} checkpoints identical, {written} blocks written, {:.0} s",
+            "workload {workload}: {ops} ops, {} checkpoints identical, {written} blocks written, \
+             at fewest {fewest} blocks available, {:.0} s",
             hashes.len(),
             start.elapsed().as_secs_f64()
         );
@@ -238,7 +249,7 @@ fn worst_row(random: &mut SplitMix64, op: u64) -> Vec<(usize, Vec<u8>, Vec<u8>)>
     let mut key = (random.next_u64() % WORST_KEYS).to_be_bytes().to_vec();
     key.resize(KEY_SIZE_MAX, 0);
     let mut value = op.to_le_bytes().to_vec();
-    value.resize(FORMAT.row_size_max as usize, op as u8);
+    value.resize(VALUE_MAX as usize, op as u8);
     vec![(0, key, value)]
 }
 
@@ -256,7 +267,7 @@ fn no_level_passes_its_bound_under_the_worst_case_workload() {
     let mut random = SplitMix64(0x0057_0125);
     let mut most = [0usize; LEVELS as usize];
     let start = Instant::now();
-    let row = KEY_SIZE_MAX as u64 + FORMAT.row_size_max;
+    let row = KEY_SIZE_MAX as u64 + u64::from(VALUE_MAX);
     for op in 1..=ops {
         shard.apply(1, op, &worst_row(&mut random, op)).unwrap();
         if !op.is_multiple_of(WORST.checkpoint) {
@@ -304,7 +315,7 @@ fn the_slices_of_compaction() {
     let mut shard = Shard::with(store, Manifest::new(PARTS_MAX), &pool, WORST);
     let mut random = SplitMix64(0x0057_0125);
     let (mut steps, mut tasks) = (Histogram::new(), Histogram::new());
-    let mut over = 0;
+    let (mut over, mut slow) = (0, Vec::new());
     for op in 1..=ops {
         loop {
             let start = Instant::now();
@@ -312,19 +323,22 @@ fn the_slices_of_compaction() {
             let bytes = &mut block.bytes_mut().expect("unshared")[..BLOCK_SIZE];
             let io = shard.trees[0].compact_step(&mut shard.store.set, bytes);
             let step = start.elapsed().as_nanos() as u64;
-            match io {
+            match io.expect("parts of the format") {
                 None => break,
+                Some(Io::Chunk) => {}
                 Some(Io::Read(reference, kind)) => {
                     drop(block);
                     let read = shard.store.read(reference, kind).expect("reads back");
-                    shard.trees[0].compact_read(&read.bytes()[HEADER_SIZE..BLOCK_SIZE]);
+                    shard.trees[0]
+                        .compact_read(&shard.store.set, &read.bytes()[HEADER_SIZE..BLOCK_SIZE])
+                        .expect("parts of the format");
                 }
                 Some(Io::Write(address, kind)) => {
                     let reference = shard.store.write(address, kind, block).expect("no crash");
                     shard.trees[0].compact_written(reference);
                 }
             }
-            steps.record(step);
+            record(&mut steps, &mut slow, step);
             tasks.record(start.elapsed().as_nanos() as u64);
             over += u64::from(step >= SLICE);
         }
@@ -344,5 +358,116 @@ fn the_slices_of_compaction() {
         quantiles(&steps),
         quantiles(&tasks)
     );
-    assert!(steps.max() < SLICE, "a step ran {} ns", steps.max());
+    println!("steps of {SLICE} ns or more, (index, ns): {slow:?}");
+    assert!(steps.max() < SLICE, "steps ran {slow:?} (index, ns)");
+}
+
+/// Point reads of the worst-case workload's tree, its keys of 528 bytes
+/// and values of 65,536: after `GRANITE_OPS` ops (20,000 by default), 20
+/// batches of 1,000 random keys and 5 of keys written in the last 64 ops,
+/// most of them in the memtables, through a block cache of 256 blocks.
+/// Prints the time of every start, step and read of a lookup and of each
+/// key's add, each a slice of the shard thread, and of each batch with the
+/// I/O on the simulated disk.
+#[test]
+#[ignore = "a measurement on the wall clock, run by hand in a release build"]
+fn the_slices_of_point_reads() {
+    let ops = env("GRANITE_OPS").unwrap_or(20_000);
+    let pool = MessagePool::new(20);
+    let store = Store::with_limit(1, Faults::default(), &pool, 8 << 30);
+    let mut shard = Shard::with(store, Manifest::new(PARTS_MAX), &pool, WORST);
+    let mut random = SplitMix64(0x0057_0125);
+    let mut recent = std::collections::VecDeque::new();
+    for op in 1..=ops {
+        let rows = worst_row(&mut random, op);
+        recent.push_back(rows[0].1.clone());
+        if recent.len() > 64 {
+            recent.pop_front();
+        }
+        shard.apply(1, op, &rows).unwrap();
+    }
+    let (batch, batches) = (1_000, 25);
+    let mut lookup = Lookup::new(&shard.trees[0], batch, batch);
+    let mut cache = Cache::new(248);
+    let (mut slices, mut adds, mut batches_time) =
+        (Histogram::new(), Histogram::new(), Histogram::new());
+    let (mut slow, mut slow_adds) = (Vec::new(), Vec::new());
+    let mut found = 0;
+    for b in 0..batches {
+        let keys: Vec<Vec<u8>> = (0..batch)
+            .map(|_| match b < 20 {
+                true => {
+                    let mut key = (random.next_u64() % WORST_KEYS).to_be_bytes().to_vec();
+                    key.resize(KEY_SIZE_MAX, 0);
+                    key
+                }
+                false => recent[(random.next_u64() % recent.len() as u64) as usize].clone(),
+            })
+            .collect();
+        let start = Instant::now();
+        let slice = Instant::now();
+        lookup.start(&shard.manifest);
+        record(&mut slices, &mut slow, slice.elapsed().as_nanos() as u64);
+        for k in &keys {
+            let slice = Instant::now();
+            lookup.add(&shard.trees[0], &shard.manifest, k);
+            record(&mut adds, &mut slow_adds, slice.elapsed().as_nanos() as u64);
+        }
+        loop {
+            let slice = Instant::now();
+            let step = lookup.step(&shard.manifest, &mut cache);
+            let n = match step {
+                lookup::Step::Read(reads) => reads.len(),
+                lookup::Step::Busy => 0,
+                lookup::Step::Done => {
+                    record(&mut slices, &mut slow, slice.elapsed().as_nanos() as u64);
+                    break;
+                }
+                step => panic!("{step:?}"),
+            };
+            record(&mut slices, &mut slow, slice.elapsed().as_nanos() as u64);
+            for j in 0..n {
+                let (reference, kind) = lookup.reads()[j];
+                let block = shard.store.read(reference, kind).expect("reads back");
+                let slice = Instant::now();
+                lookup.read(&shard.manifest, j, &block.bytes()[..BLOCK_SIZE], &mut cache);
+                record(&mut slices, &mut slow, slice.elapsed().as_nanos() as u64);
+            }
+        }
+        batches_time.record(start.elapsed().as_nanos() as u64);
+        found += (0..batch).filter(|&i| lookup.get(i).is_some()).count();
+    }
+    let stats = lookup.stats();
+    println!(
+        "{ops} ops, {batches} batches of {batch} keys, {found} found: {} reads in {} submissions; \
+         slices: {} starts, steps and reads, p50 {} ns, p99.9 {} ns, max {} ns; \
+         {} adds ({} from the memtables), p50 {} ns, p99.9 {} ns, max {} ns; \
+         a batch with its simulated I/O: p50 {} ns, max {} ns",
+        stats.reads,
+        stats.submissions,
+        slices.count(),
+        slices.quantile(500_000),
+        slices.quantile(999_000),
+        slices.max(),
+        adds.count(),
+        stats.memtable_hits,
+        adds.quantile(500_000),
+        adds.quantile(999_000),
+        adds.max(),
+        batches_time.quantile(500_000),
+        batches_time.max()
+    );
+    println!("slices of {SLICE} ns or more, (index, ns): {slow:?}; adds: {slow_adds:?}");
+    assert!(slices.max() < SLICE, "slices ran {slow:?} (index, ns)");
+    assert!(adds.max() < SLICE, "adds ran {slow_adds:?} (index, ns)");
+}
+
+/// Records `ns` in `h`; a time of [`SLICE`] or more also by its index in the
+/// run, so that a slow slice of the work is told from preemption, which falls
+/// on another index each run.
+fn record(h: &mut Histogram, slow: &mut Vec<(u64, u64)>, ns: u64) {
+    if ns >= SLICE {
+        slow.push((h.count(), ns));
+    }
+    h.record(ns);
 }

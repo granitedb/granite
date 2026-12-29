@@ -2,12 +2,12 @@
   "output_version": 1,
   "command": "block",
   "block": {
-    "address": 19,
-    "offset": 1076625408,
+    "address": 43,
+    "offset": 1079771136,
     "acquired_in_free_set": true,
     "owner": "manifest log block 0 (0 is the newest)",
     "type": 1,
-    "expected_checksum": "b0207eea586fc08e6bcfb8f13010fc1d",
+    "expected_checksum": "73421a0ad6fd534ebe3ee1442ca100dd",
     "verification": "ok"
   }
 }

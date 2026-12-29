@@ -32,6 +32,7 @@
 use std::collections::BTreeMap;
 use std::ops::{Bound, RangeInclusive};
 
+use granite_columnar::part::Schema;
 use granite_storage::free_set::FreeSet;
 use granite_storage::growth::NoSpace;
 
@@ -77,7 +78,8 @@ pub struct Segments {
 impl Segments {
     /// The segments of table `table`, whose own tree id is below
     /// [`BUCKET_TREES`], in buckets `width` units of its time column wide,
-    /// with a pool of `open_max` trees as `Tree::new` builds them.
+    /// with a pool of `open_max` trees of rows of `schema` as `Tree::new`
+    /// builds them.
     // shortcut: an instance built at a checkpoint opens no bucket, so a bucket
     // whose levels were over their targets there starts its compactions only
     // at its next write, unlike on a replica that did not restart; the
@@ -87,6 +89,7 @@ impl Segments {
         table: u32,
         width: u64,
         open_max: usize,
+        schema: &Schema,
         capacity: u32,
         interval: u64,
         rows_max: u64,
@@ -97,7 +100,7 @@ impl Segments {
             width,
             interval,
             trees: (0..open_max)
-                .map(|_| Tree::new(CLOSED, capacity, interval, rows_max))
+                .map(|_| Tree::new(CLOSED, schema.clone(), capacity, interval, rows_max))
                 .collect(),
             open: BTreeMap::new(),
         }
@@ -162,16 +165,47 @@ impl Segments {
         (self.trees[slot].insert(key, value, timestamp)).map_err(|memtable::Full| Refused::Full)
     }
 
-    /// `Tree::beat` of every open tree, in bucket order. A refusal leaves
-    /// the trees before it beaten, as a shard's other trees would be.
+    /// `Tree::beat` of every open tree, in bucket order, for segments alone
+    /// in their free set: [`Segments::beat_install`], then
+    /// [`Segments::beat_reserve`].
     pub fn beat(
         &mut self,
         op: u64,
         set: &mut FreeSet,
         manifest: &mut Manifest,
     ) -> Result<(), tree::Refused> {
+        self.beat_install(op, set, manifest)?;
+        self.beat_reserve(op, set, manifest)
+    }
+
+    /// `Tree::beat_install` of every open tree, in bucket order. A shard
+    /// runs it for every tree it holds, these and its others, before any
+    /// part that reserves. A refusal leaves the trees before it beaten, as
+    /// a shard's other trees would be; it is not called again at the same
+    /// op, and the next interval's beat takes what was left.
+    pub fn beat_install(
+        &mut self,
+        op: u64,
+        set: &mut FreeSet,
+        manifest: &mut Manifest,
+    ) -> Result<(), tree::Refused> {
         for &slot in self.open.values() {
-            self.trees[slot].beat(op, set, manifest)?;
+            self.trees[slot].beat_install(op, set, manifest)?;
+        }
+        Ok(())
+    }
+
+    /// `Tree::beat_reserve` of every open tree, in bucket order. A refusal
+    /// leaves the trees before it reserved; it is not called again at the
+    /// same op, and the next interval's beat takes what was left.
+    pub fn beat_reserve(
+        &mut self,
+        op: u64,
+        set: &mut FreeSet,
+        manifest: &Manifest,
+    ) -> Result<(), tree::Refused> {
+        for &slot in self.open.values() {
+            self.trees[slot].beat_reserve(op, set, manifest)?;
         }
         Ok(())
     }

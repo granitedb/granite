@@ -20,11 +20,13 @@ use granite_io::memory::{Hub, Memory, SplitMix64};
 use granite_io::message_pool::MessagePool;
 use granite_io::metrics::SLICE;
 use granite_io::{Io, Peer, Time};
+use granite_lsm::compaction::Io as Step;
 use granite_lsm::manifest::Manifest;
-use granite_lsm::part;
-use granite_lsm::tree::Tree;
+use granite_lsm::tree::{Tree, rows_limit};
 use granite_sim::Faults;
-use granite_sim::flush::{INTERVAL, KEYS, Reader, Rows, Shard, TREES, model_range, rows};
+use granite_sim::flush::{
+    INTERVAL, KEYS, Reader, Rows, Shard, TREES, encoded, model_range, rows, schema,
+};
 use granite_sim::manifest::{PARTS_MAX, Store, draw};
 use granite_storage::free_set::FreeSet;
 use granite_storage::grid::{BLOCK_SIZE, Event, Grid};
@@ -109,7 +111,7 @@ impl Time for Wall {
 }
 
 /// The flush of a full memtable as the shard thread runs it: tasks that
-/// step it, one block a step, until their `Slice` expires, writing through
+/// step it, one block or chunk a step, until their `Slice` expires, writing through
 /// the grid to the in-memory backend. The memtable holds the most one
 /// interval of ops can write, 32 messages of 1 MiB, in rows of a 16-byte
 /// key and 100 to 2,000 bytes of value. Prints every task's time, the beat
@@ -120,9 +122,10 @@ fn the_slices_of_a_flush_of_a_full_memtable() {
     let capacity = FORMAT.compaction_interval_ops as u32 * FORMAT.message_size_max as u32;
     let mut tree = Tree::new(
         0,
+        schema(),
         capacity,
         FORMAT.compaction_interval_ops,
-        part::DATA_BLOCKS_MAX as u64,
+        rows_limit(&schema()),
     );
     let mut random = SplitMix64(7);
     let mut rows = 0u64;
@@ -133,7 +136,7 @@ fn the_slices_of_a_flush_of_a_full_memtable() {
         ]
         .concat();
         let value = vec![rows as u8; 100 + (random.next_u64() % 1_901) as usize];
-        if tree.insert(&key, &value, 1).is_err() {
+        if tree.insert(&key, &encoded(&value), 1).is_err() {
             break;
         }
         rows += 1;
@@ -173,12 +176,16 @@ fn the_slices_of_a_flush_of_a_full_memtable() {
             }
             let mut block = pool.acquire().expect("a buffer");
             let bytes = &mut block.bytes_mut().unwrap()[..BLOCK_SIZE];
-            let Some((address, kind)) = tree.step(&mut set, bytes) else {
-                return in_flight == 0;
-            };
-            let reference = grid.write(&mut io, address, kind, block).expect("room");
-            tree.written(reference);
-            (blocks, in_flight) = (blocks + 1, in_flight + 1);
+            match tree.step(&mut set, bytes) {
+                None => return in_flight == 0,
+                Some(Step::Chunk) => {}
+                Some(Step::Write(address, kind)) => {
+                    let reference = grid.write(&mut io, address, kind, block).expect("room");
+                    tree.written(reference);
+                    (blocks, in_flight) = (blocks + 1, in_flight + 1);
+                }
+                Some(Step::Read(..)) => unreachable!("a flush reads nothing"),
+            }
             if slice.expired(&clock) {
                 return false;
             }

@@ -21,7 +21,7 @@ use granite_lsm::tree::Refused;
 use granite_sim::Faults;
 use granite_sim::checkpoint::{self, CHECKPOINT, crash, reopen};
 use granite_sim::compaction;
-use granite_sim::flush::{self, FLUSH, INTERVAL, Reader, Shard, TREES, body};
+use granite_sim::flush::{self, INTERVAL, Reader, Shard, TREES, body};
 use granite_sim::manifest::{self, PARTS_MAX, SITES, Store};
 use granite_sim::runner::{Event, Log};
 use granite_storage::free_set::{CONTENT_SIZE, DURABLE_WORDS, FreeSet};
@@ -179,21 +179,30 @@ fn at_the_grid_limit_the_next_write_that_needs_a_block_gets_no_space() {
         shard.prepare(op, &rows).unwrap();
         shard.store.grow().unwrap();
         if op == 1 {
-            // Other data fills the grid, all but 40 blocks and those the
-            // manifest's checkpoint may take.
-            while shard.store.set.free() > 40 + shard.manifest.checkpoint_blocks_max() {
+            // Other data fills the grid, all but 64 blocks and those the
+            // manifest's checkpoint may take: the 8 flushes up to the first
+            // checkpoint (beats at ops 4, 8, 12 and 16, two trees) take at
+            // least 5 blocks each, a part of format 5 at its smallest, where
+            // the 40 chosen for the minimal part counted 2.
+            while shard.store.set.free() > 64 + shard.manifest.checkpoint_blocks_max() {
                 shard.store.set.acquire().unwrap();
             }
         }
         for (t, key, value) in &rows {
-            shard.trees[*t].insert(key, value, op).unwrap();
+            shard.trees[*t]
+                .insert(key, &flush::encoded(value), op)
+                .unwrap();
             models[*t].insert(key.clone(), value.clone());
         }
         if op.is_multiple_of(INTERVAL) {
             shard.flush().unwrap();
+            for tree in &mut shard.trees {
+                (tree.beat_install(op, &mut shard.store.set, &mut shard.manifest))
+                    .expect("the manifest has room");
+            }
             for t in 0..shard.trees.len() {
                 let tree = &mut shard.trees[t];
-                match tree.beat(op, &mut shard.store.set, &mut shard.manifest) {
+                match tree.beat_reserve(op, &mut shard.store.set, &shard.manifest) {
                     Ok(()) => {}
                     Err(Refused::NoSpace) => refused = Some(op),
                     Err(Refused::ManifestFull) => panic!("the manifest has room"),
@@ -203,7 +212,7 @@ fn at_the_grid_limit_the_next_write_that_needs_a_block_gets_no_space() {
         if refused.is_some() {
             break;
         }
-        if op.is_multiple_of(FLUSH.checkpoint) {
+        if op.is_multiple_of(flush::CHECKPOINT) {
             shard.flush().unwrap();
             for tree in &mut shard.trees {
                 tree.finish(&mut shard.store.set, &mut shard.manifest)
@@ -244,13 +253,18 @@ fn at_the_grid_limit_the_next_write_that_needs_a_block_gets_no_space() {
     // the beat that needs a block is refused again.
     let rows = flush::body(&shard.store.read_prepare(refused).unwrap());
     for (t, key, value) in &rows {
-        shard.trees[*t].insert(key, value, refused).unwrap();
+        shard.trees[*t]
+            .insert(key, &flush::encoded(value), refused)
+            .unwrap();
     }
     shard.flush().unwrap();
     let mut again = false;
     for tree in &mut shard.trees {
-        again |=
-            tree.beat(refused, &mut shard.store.set, &mut shard.manifest) == Err(Refused::NoSpace);
+        (tree.beat_install(refused, &mut shard.store.set, &mut shard.manifest)).unwrap();
+    }
+    for tree in &mut shard.trees {
+        again |= tree.beat_reserve(refused, &mut shard.store.set, &shard.manifest)
+            == Err(Refused::NoSpace);
     }
     assert!(again, "still at the limit");
     read_all(&mut shard, &mut Reader::default(), &models);

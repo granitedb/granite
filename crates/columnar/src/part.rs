@@ -26,19 +26,36 @@
 //! verified them, and still trusts nothing in them: every field it uses is
 //! checked, and a part that breaks a rule is refused with an [`Error`].
 
-use crate::codec::{self, Kind, Type, Values};
+use crate::codec::{Kind, Type, Values};
 use crate::filter::{self, LINE, LINES_PER_BLOCK, LINES_START};
+use crate::writer::{Pass, Writer};
 use granite_base::checksum::checksum;
 use granite_base::constants::FORMAT;
-use granite_lsm::manifest::{KEY_SIZE_MAX, LEVELS};
 use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
 
+/// Levels of a tree: level 0, whose parts may overlap, and 1 to 6
+/// (document 01 section 3, Levels).
+pub const LEVELS: u8 = 7;
+/// Longest key a part may hold: the largest primary key between a 64-bit
+/// token and a 64-bit timestamp (document 01 section 3, Keys).
+// shortcut: secondary index keys (document 01 section 6) may be longer;
+// raise this when their encoding is fixed.
+pub const KEY_SIZE_MAX: usize = FORMAT.primary_key_size_max as usize + 16;
 /// The part format version this code writes and reads.
 pub const VERSION: u16 = 5;
 /// The version of a group chunk's header, its first byte.
 pub const CHUNK_VERSION: u8 = 1;
 /// Bytes of a block's content, after the grid header.
 pub const CONTENT_SIZE: usize = BLOCK_SIZE - HEADER_SIZE;
+
+/// Whether every byte of `bytes`, at most a block's content, is zero; one
+/// comparison, not a loop over bytes, which runs byte by byte even in a
+/// release build.
+pub fn zero(bytes: &[u8]) -> bool {
+    static ZERO: [u8; CONTENT_SIZE] = [0; CONTENT_SIZE];
+    *bytes == ZERO[..bytes.len()]
+}
+
 /// Byte target of a chunk of a multi-column group.
 pub const TARGET: usize = FORMAT.chunk_size_target as usize;
 /// Most rows in a chunk of a single-column group.
@@ -61,7 +78,7 @@ const HEADER_MAX: usize = FIXED + 2 * KEY_SIZE_MAX + COLUMNS_MAX * (COLUMN + 6 +
 /// largest header has room for.
 pub const BLOCKS_MAX: usize = (CONTENT_SIZE - HEADER_MAX) / 24;
 /// Bytes of an ordinal index entry.
-const ENTRY: usize = 40;
+pub(crate) const ENTRY: usize = 40;
 /// Entries in an ordinal index block.
 pub const ENTRIES: usize = CONTENT_SIZE / ENTRY;
 
@@ -159,16 +176,178 @@ impl Schema {
     }
 
     /// Bytes of a row of `group`'s columns, without the heap.
-    fn group_width(&self, group: &[u16]) -> usize {
+    pub fn group_width(&self, group: &[u16]) -> usize {
         group.iter().map(|&c| self.column(c).width()).sum()
     }
 
-    fn column(&self, c: u16) -> Type {
+    pub fn column(&self, c: u16) -> Type {
         self.columns[usize::from(c)]
     }
 
+    /// Bytes of a group chunk's header: its version and its columns' codec
+    /// ids.
+    pub fn head(&self, g: usize) -> usize {
+        1 + self.groups[g]
+            .iter()
+            .map(|&c| self.column(c).ids())
+            .sum::<usize>()
+    }
+
+    /// The most bytes a row of group `g` takes in its chunk's plain size.
+    fn group_bound(&self, g: usize) -> usize {
+        self.groups[g]
+            .iter()
+            .map(|&c| self.column(c).bound() as usize)
+            .sum()
+    }
+
+    /// The longest chunk of group `g`: its header and its rows' plain
+    /// sizes, which a chunk of one column keeps within a block and 8,192
+    /// rows, and one of several within the target or its one row.
+    pub fn chunk_max(&self, g: usize) -> usize {
+        let (head, m) = (self.head(g), self.group_bound(g));
+        if self.groups[g].len() == 1 {
+            CONTENT_SIZE.min(head + CHUNK_ROWS_MAX * m)
+        } else {
+            head + TARGET.max(m)
+        }
+    }
+
+    /// Key chunks of a part of `rows` rows at most: each but the last holds
+    /// more than the target less the longest key's bytes.
+    pub fn key_chunks_max(rows: u64) -> u64 {
+        cut(rows, closed_min(TARGET, 2 + KEY_SIZE_MAX))
+    }
+
+    /// Chunks of a part of `rows` rows at most, the key chunks' and every
+    /// group's: each chunk but a sequence's last is cut when the next row
+    /// would pass its bound, so it holds the rows below that bound less the
+    /// largest row.
+    pub fn chunks_max(&self, rows: u64) -> u64 {
+        let groups = (0..self.groups.len()).map(|g| {
+            let m = self.group_bound(g);
+            let least = if self.groups[g].len() == 1 {
+                closed_min(CONTENT_SIZE - self.head(g), m).min(CHUNK_ROWS_MAX as u64)
+            } else {
+                closed_min(TARGET, m)
+            };
+            cut(rows, least)
+        });
+        Schema::key_chunks_max(rows) + groups.sum::<u64>()
+    }
+
+    /// Blocks of a part of `rows` rows at most, besides its header: a data
+    /// block per chunk at most, the key index blocks of the most key chunks
+    /// (each block but the last holds more than its content less the
+    /// longest entry), the ordinal index blocks of the most chunks, and the
+    /// filter blocks.
+    pub fn blocks_max(&self, rows: u64) -> u64 {
+        let chunks = self.chunks_max(rows);
+        let key_index = cut(
+            Schema::key_chunks_max(rows),
+            closed_min(CONTENT_SIZE - 4, 2 + KEY_SIZE_MAX),
+        );
+        let filter = filter::lines(rows).div_ceil(LINES_PER_BLOCK as u64);
+        chunks + key_index + chunks.div_ceil(ENTRIES as u64) + filter
+    }
+
+    /// Blocks, headers included, of at most `parts` parts holding `rows`
+    /// rows in all, whose plain bytes are at most `plain`: for each row its
+    /// key and the key's 2-byte length, [`Schema::width`] and its String and
+    /// Bytes contents (document 01 section 4, Bounds of a part). Two
+    /// consecutive chunks of a sequence hold more than its limit, unless
+    /// the first holds the most rows a chunk takes, and two consecutive data
+    /// blocks more than a block's content; each sequence's last chunk, and
+    /// each part's last block of a kind, are counted once a part.
+    pub fn blocks_within(&self, parts: u64, rows: u64, plain: u64) -> u64 {
+        let groups = self.groups.len();
+        let single = (0..groups).filter(|&g| self.groups[g].len() == 1);
+        let least = single
+            .clone()
+            .map(|g| CONTENT_SIZE - self.head(g))
+            .fold(TARGET, usize::min);
+        let by_rows = single.count() as u64 * (rows / CHUNK_ROWS_MAX as u64);
+        let chunks = 2 * plain / least as u64 + by_rows + (1 + groups as u64) * parts;
+        let key_chunks = (2 * plain / TARGET as u64 + parts).min(chunks);
+        let head = (0..groups).map(|g| self.head(g)).max().unwrap_or(0) as u64;
+        // An encoded chunk is at most its header and its plain bytes.
+        let encoded = plain + chunks * head;
+        let data = (2 * encoded / CONTENT_SIZE as u64 + parts).min(chunks);
+        let key_index = key_chunks / closed_min(CONTENT_SIZE - 4, 2 + KEY_SIZE_MAX) + parts;
+        let ordinal = chunks / ENTRIES as u64 + parts;
+        let filter = (filter::lines(rows) + parts) / LINES_PER_BLOCK as u64 + parts;
+        parts + data + key_index + ordinal + filter
+    }
+
+    /// Whether `row` is a row's values as a part gives them back
+    /// ([`Header::rows`]): every column, a fixed-width null's bytes and a
+    /// null's slot zero, then the heap, each String or Bytes value in
+    /// column order at the heap's length before it, within its maximum, a
+    /// String value UTF-8, and nothing after the heap.
+    pub fn canonical(&self, row: &[u8]) -> bool {
+        let width = self.width();
+        let Some(heap) = row.len().checked_sub(width) else {
+            return false;
+        };
+        let mut at = 0;
+        let mut used = 0usize;
+        for ty in &self.columns {
+            let w = ty.width();
+            let (flag, slot) = row[at..at + w].split_at(usize::from(ty.nullable));
+            let present = match flag.first() {
+                None | Some(1) => true,
+                Some(0) => false,
+                Some(_) => return false,
+            };
+            if !present && slot.iter().any(|&b| b != 0) {
+                return false;
+            }
+            if let (Some(max), true) = (ty.max(), present) {
+                let u32 = |b: &[u8]| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize;
+                let (offset, len) = (u32(&slot[..4]), u32(&slot[4..]));
+                if offset != used || len > max as usize || used + len > heap {
+                    return false;
+                }
+                let value = &row[width + used..width + used + len];
+                if matches!(ty.kind, Kind::String(_)) && std::str::from_utf8(value).is_err() {
+                    return false;
+                }
+                used += len;
+            }
+            at += w;
+        }
+        used == heap
+    }
+
+    /// Appends the row of the table's columns, every column after `_ts`,
+    /// with `cells`, one per column as [`Writer::row`](crate::writer::Writer::row) takes them, in the
+    /// form [`Schema::canonical`] checks, less `_ts`.
+    pub fn table_row(&self, cells: &[Option<&[u8]>], out: &mut Vec<u8>) {
+        assert_eq!(cells.len() + 1, self.columns.len());
+        let mut heap = Vec::new();
+        for (ty, cell) in self.columns[1..].iter().zip(cells) {
+            if ty.nullable {
+                out.push(u8::from(cell.is_some()));
+            }
+            let w = ty.width() - usize::from(ty.nullable);
+            match (ty.max(), cell) {
+                (_, None) => out.resize(out.len() + w, 0),
+                (None, Some(v)) => {
+                    assert_eq!(v.len(), w);
+                    out.extend_from_slice(v);
+                }
+                (Some(_), Some(v)) => {
+                    out.extend_from_slice(&(heap.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                    heap.extend_from_slice(v);
+                }
+            }
+        }
+        out.extend_from_slice(&heap);
+    }
+
     /// Where each column starts in a row's values.
-    fn offsets(&self) -> Vec<usize> {
+    pub fn offsets(&self) -> Vec<usize> {
         let mut at = 0;
         self.columns
             .iter()
@@ -179,7 +358,7 @@ impl Schema {
             .collect()
     }
 
-    fn check(&self) -> Result<(), &'static str> {
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
         let columns = self.columns.len();
         if !(1..=COLUMNS_MAX).contains(&columns) || self.columns[0] != Type::fixed(8) {
             return Err("columns: 1 to 1,025, the first `_ts` of 8 bytes");
@@ -193,7 +372,9 @@ impl Schema {
                 "column widths: at least 1, and the largest row with 1 + the codec ids at most 65,536",
             );
         }
-        let mut seen = vec![false; columns];
+        // On the stack: a reader checks every header it decodes, allocating nothing.
+        let mut seen = [false; COLUMNS_MAX];
+        let seen = &mut seen[..columns];
         for group in &self.groups {
             if group.is_empty() {
                 return Err("a group has a column");
@@ -210,6 +391,20 @@ impl Schema {
         }
         Ok(())
     }
+}
+
+/// The fewest items of a run cut once the next item would pass `limit`
+/// bytes, but the last run: with items of at most `m` bytes, a cut run
+/// holds more than `limit - m` bytes.
+fn closed_min(limit: usize, m: usize) -> u64 {
+    (limit.saturating_sub(m) / m + 1) as u64
+}
+
+/// Runs of at least `least` items, but the last, that `items` items at
+/// least 1 make at most.
+fn cut(items: u64, least: u64) -> u64 {
+    assert!(items > 0 && least > 0);
+    (items - 1) / least + 1
 }
 
 /// An ordinal index entry: where one chunk is and what it holds.
@@ -265,47 +460,12 @@ pub struct Part {
     pub blocks: Vec<Vec<u8>>,
 }
 
-/// Packs chunks into data blocks in order, and makes their entries.
-#[derive(Default)]
-struct Packer {
-    blocks: Vec<Vec<u8>>,
-    entries: Vec<Entry>,
-}
-
-impl Packer {
-    fn push(&mut self, first: usize, rows: usize, chunk: &[u8]) -> Result<(), Refused> {
-        assert!(rows > 0 && !chunk.is_empty() && chunk.len() <= CONTENT_SIZE);
-        if self
-            .blocks
-            .last()
-            .is_none_or(|b| b.len() + chunk.len() > CONTENT_SIZE)
-        {
-            if self.blocks.len() == BLOCKS_MAX {
-                return Err(Refused::TooLarge);
-            }
-            self.blocks.push(Vec::new());
-        }
-        let index = self.blocks.len() - 1;
-        let block = &mut self.blocks[index];
-        self.entries.push(Entry {
-            first: first as u64,
-            rows: rows as u32,
-            block: index as u32,
-            offset: block.len() as u32,
-            length: chunk.len() as u32,
-            checksum: checksum(chunk),
-        });
-        block.extend_from_slice(chunk);
-        Ok(())
-    }
-}
-
 /// The value of the column of type `ty` at `at` in `row`, a row's values
 /// as [`write()`] takes them, its columns `width` bytes: `None` for a null,
 /// else a fixed-width value without its flag byte, or a String or Bytes
 /// value's contents from the row's heap. The bytes of a null's slot are
 /// not read.
-fn cell(ty: Type, at: usize, width: usize, row: &[u8]) -> Option<&[u8]> {
+pub(crate) fn cell(ty: Type, at: usize, width: usize, row: &[u8]) -> Option<&[u8]> {
     if ty.nullable {
         match row[at] {
             0 => return None,
@@ -334,11 +494,7 @@ fn cell(ty: Type, at: usize, width: usize, row: &[u8]) -> Option<&[u8]> {
 /// into the heap that follows the columns, after a flag byte if nullable.
 /// A String or Bytes value longer than its maximum, or a String value that
 /// is not UTF-8, is refused, and nothing is written.
-pub fn write<'r>(
-    schema: &Schema,
-    level: u8,
-    rows: &[(&'r [u8], &'r [u8])],
-) -> Result<Part, Refused> {
+pub fn write(schema: &Schema, level: u8, rows: &[(&[u8], &[u8])]) -> Result<Part, Refused> {
     assert!(!rows.is_empty() && level < LEVELS);
     schema.check().expect("a valid schema");
     let width = schema.width();
@@ -350,144 +506,38 @@ pub fn write<'r>(
             "no heap without String or Bytes"
         );
     }
-    assert!(rows.windows(2).all(|w| w[0].0 < w[1].0), "keys ascend");
-    let mut packer = Packer::default();
-
-    let (mut start, mut firsts) = (0, Vec::new());
-    while start < rows.len() {
-        let (mut end, mut chunk) = (start, Vec::new());
-        while end < rows.len() && (end == start || chunk.len() + 2 + rows[end].0.len() <= TARGET) {
-            chunk.extend_from_slice(&(rows[end].0.len() as u16).to_le_bytes());
-            chunk.extend_from_slice(rows[end].0);
-            end += 1;
+    let mut writer = Writer::new(schema.clone(), rows.len() as u64);
+    writer.start(level);
+    let mut blocks = Vec::new();
+    let mut content = vec![0; CONTENT_SIZE];
+    let mut drain = |writer: &mut Writer| {
+        while writer.block(&mut content).is_some() {
+            blocks.push(content.clone());
         }
-        firsts.push(rows[start].0);
-        packer.push(start, end - start, &chunk)?;
-        start = end;
-    }
-    let key_chunks = packer.entries.len();
-
-    let offsets = schema.offsets();
-    let cell = |c: u16, row: &'r [u8]| -> Option<&'r [u8]> {
-        let c = usize::from(c);
-        cell(schema.columns[c], offsets[c], width, row)
     };
-    let mut chunks = Vec::new();
-    let mut bytes = vec![0u64; schema.columns.len()];
-    let mut values = Vec::new();
-    for group in &schema.groups {
-        // A chunk takes at most its version, its codec ids and its rows'
-        // bytes: each column's width and each String or Bytes value.
-        let head = 1 + group.iter().map(|&c| schema.column(c).ids()).sum::<usize>();
-        let size = |row: &'r [u8]| -> usize {
-            let contents = group.iter().filter(|&&c| schema.column(c).max().is_some());
-            schema.group_width(group)
-                + contents
-                    .map(|&c| cell(c, row).map_or(0, <[u8]>::len))
-                    .sum::<usize>()
-        };
-        let before = packer.entries.len();
-        let mut start = 0;
-        while start < rows.len() {
-            let (mut end, mut plain) = (start, 0);
-            while end < rows.len() {
-                let next = plain + size(rows[end].1);
-                let fits = if group.len() == 1 {
-                    end - start < CHUNK_ROWS_MAX && head + next <= CONTENT_SIZE
-                } else {
-                    next <= TARGET
-                };
-                if end > start && !fits {
-                    break;
-                }
-                (end, plain) = (end + 1, next);
-            }
-            let run = &rows[start..end];
-            let mut chunk = vec![CHUNK_VERSION];
-            for &c in group {
-                values.clear();
-                values.extend(run.iter().map(|(_, v)| cell(c, v)));
-                let at = chunk.len();
-                codec::encode_values(schema.column(c), &values, &mut chunk)?;
-                bytes[usize::from(c)] += (chunk.len() - at) as u64;
-            }
-            // The chunk bounds of document 01 section 4.
-            assert!(chunk.len() <= head + plain);
-            assert!(if group.len() == 1 {
-                run.len() <= CHUNK_ROWS_MAX
-            } else {
-                chunk.len() <= 2 * TARGET
-            });
-            packer.push(start, run.len(), &chunk)?;
-            start = end;
+    for (key, _) in rows {
+        if !writer.key(key) {
+            writer.seal()?;
+            drain(&mut writer);
+            assert!(writer.key(key), "a key fits an empty chunk");
         }
-        chunks.push((packer.entries.len() - before) as u32);
     }
-    let data_blocks = packer.blocks.len();
-
-    let mut blocks = packer.blocks;
-    let mut key_index: Vec<u8> = Vec::new();
-    for first in &firsts {
-        if key_index.is_empty() || key_index.len() + 2 + first.len() > CONTENT_SIZE {
-            if !key_index.is_empty() {
-                blocks.push(key_index);
+    writer.end()?;
+    drain(&mut writer);
+    while let Pass::Group(_) = writer.pass() {
+        for (_, values) in rows {
+            if !writer.row_of(values)? {
+                writer.seal()?;
+                drain(&mut writer);
+                assert!(writer.row_of(values)?, "a row fits an empty chunk");
             }
-            key_index = 0u32.to_le_bytes().to_vec();
         }
-        let count = u32::from_le_bytes(key_index[..4].try_into().expect("4 bytes")) + 1;
-        key_index[..4].copy_from_slice(&count.to_le_bytes());
-        key_index.extend_from_slice(&(first.len() as u16).to_le_bytes());
-        key_index.extend_from_slice(first);
+        writer.end()?;
+        drain(&mut writer);
     }
-    blocks.push(key_index);
-    let key_index_blocks = blocks.len() - data_blocks;
-
-    for entries in packer.entries.chunks(ENTRIES) {
-        let mut block = Vec::with_capacity(CONTENT_SIZE);
-        for e in entries {
-            block.extend_from_slice(&e.first.to_le_bytes());
-            block.extend_from_slice(&e.rows.to_le_bytes());
-            block.extend_from_slice(&e.block.to_le_bytes());
-            block.extend_from_slice(&e.offset.to_le_bytes());
-            block.extend_from_slice(&e.length.to_le_bytes());
-            block.extend_from_slice(&e.checksum.to_le_bytes());
-        }
-        blocks.push(block);
-    }
-    let ordinal_index_blocks = blocks.len() - data_blocks - key_index_blocks;
-    let lines = filter::build(
-        rows.iter().map(|(key, _)| filter::hash(key)),
-        filter::lines(rows.len() as u64),
-    );
-    for lines in lines.chunks(LINES_PER_BLOCK) {
-        blocks.push([&[0; LINES_START], lines.as_flattened()].concat());
-    }
-    if blocks.len() > BLOCKS_MAX {
-        return Err(Refused::TooLarge);
-    }
-    blocks.iter_mut().for_each(|b| b.resize(CONTENT_SIZE, 0));
-
-    let ts = rows
-        .iter()
-        .map(|(_, v)| u64::from_le_bytes(v[..8].try_into().expect("8 bytes")));
-    let header = Header {
-        schema: schema.clone(),
-        level,
-        rows: rows.len() as u64,
-        ts_min: ts.clone().min().expect("a row"),
-        ts_max: ts.max().expect("a row"),
-        key_min: rows[0].0.to_vec(),
-        key_max: rows[rows.len() - 1].0.to_vec(),
-        bytes,
-        key_chunks: key_chunks as u32,
-        chunks,
-        data_blocks: data_blocks as u32,
-        key_index_blocks: key_index_blocks as u32,
-        ordinal_index_blocks: ordinal_index_blocks as u32,
-        filter_blocks: (blocks.len() - data_blocks - key_index_blocks - ordinal_index_blocks)
-            as u32,
-        blocks: Vec::new(),
-    };
+    drain(&mut writer);
+    let mut header = writer.part().clone();
+    header.blocks.clear();
     Ok(Part { header, blocks })
 }
 
@@ -505,17 +555,51 @@ impl Header {
         u64::from(self.key_chunks) + self.chunks.iter().map(|&c| u64::from(c)).sum::<u64>()
     }
 
+    /// A header of a part of `schema` with room for `blocks` references,
+    /// so that decoding a part of that schema allocates nothing.
+    pub fn with_capacity(schema: &Schema, blocks: usize) -> Header {
+        Header {
+            schema: schema.clone(),
+            level: 0,
+            rows: 0,
+            ts_min: 0,
+            ts_max: 0,
+            key_min: Vec::with_capacity(KEY_SIZE_MAX),
+            key_max: Vec::with_capacity(KEY_SIZE_MAX),
+            bytes: vec![0; schema.columns.len()],
+            key_chunks: 0,
+            chunks: vec![0; schema.groups.len()],
+            data_blocks: 0,
+            key_index_blocks: 0,
+            ordinal_index_blocks: 0,
+            filter_blocks: 0,
+            blocks: Vec::with_capacity(blocks),
+        }
+    }
+
     /// The header block's content.
     pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![0; CONTENT_SIZE];
+        self.encode_into(&mut out);
+        out
+    }
+
+    /// Writes the header block's content into `out`, a block's content.
+    pub fn encode_into(&self, out: &mut [u8]) {
         assert_eq!(self.blocks.len() as u64, self.block_count());
-        let mut out = Vec::with_capacity(CONTENT_SIZE);
+        assert_eq!(out.len(), CONTENT_SIZE);
+        let mut at = 0;
+        let mut put = |bytes: &[u8]| {
+            out[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        };
         let s = &self.schema;
-        out.extend_from_slice(&VERSION.to_le_bytes());
-        out.extend_from_slice(&[self.level, 0]);
-        out.extend_from_slice(&(s.columns.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(s.groups.len() as u16).to_le_bytes());
+        put(&VERSION.to_le_bytes());
+        put(&[self.level, 0]);
+        put(&(s.columns.len() as u16).to_le_bytes());
+        put(&(s.groups.len() as u16).to_le_bytes());
         for field in [s.version, self.rows, self.ts_min, self.ts_max] {
-            out.extend_from_slice(&field.to_le_bytes());
+            put(&field.to_le_bytes());
         }
         for field in [
             self.data_blocks,
@@ -523,43 +607,55 @@ impl Header {
             self.ordinal_index_blocks,
             self.key_chunks,
         ] {
-            out.extend_from_slice(&field.to_le_bytes());
+            put(&field.to_le_bytes());
         }
-        out.extend_from_slice(&(self.key_min.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(self.key_max.len() as u16).to_le_bytes());
-        out.extend_from_slice(&self.filter_blocks.to_le_bytes());
-        assert_eq!(out.len(), FIXED);
-        out.extend_from_slice(&self.key_min);
-        out.extend_from_slice(&self.key_max);
+        put(&(self.key_min.len() as u16).to_le_bytes());
+        put(&(self.key_max.len() as u16).to_le_bytes());
+        put(&self.filter_blocks.to_le_bytes());
+        put(&self.key_min);
+        put(&self.key_max);
         for (ty, bytes) in s.columns.iter().zip(&self.bytes) {
             let (kind, size) = match ty.kind {
                 Kind::Fixed(w) => (0, u32::from(w)),
                 Kind::Bytes(max) => (1, max),
                 Kind::String(max) => (2, max),
             };
-            out.push(kind | u8::from(ty.nullable) << 7);
-            out.extend_from_slice(&size.to_le_bytes());
-            out.extend_from_slice(&bytes.to_le_bytes());
+            put(&[kind | u8::from(ty.nullable) << 7]);
+            put(&size.to_le_bytes());
+            put(&bytes.to_le_bytes());
         }
         for (group, chunks) in s.groups.iter().zip(&self.chunks) {
-            out.extend_from_slice(&(group.len() as u16).to_le_bytes());
-            out.extend_from_slice(&chunks.to_le_bytes());
-            group
-                .iter()
-                .for_each(|c| out.extend_from_slice(&c.to_le_bytes()));
+            put(&(group.len() as u16).to_le_bytes());
+            put(&chunks.to_le_bytes());
+            group.iter().for_each(|c| put(&c.to_le_bytes()));
         }
         for r in &self.blocks {
-            out.extend_from_slice(&r.address.to_le_bytes());
-            out.extend_from_slice(&r.checksum.to_le_bytes());
+            put(&r.address.to_le_bytes());
+            put(&r.checksum.to_le_bytes());
         }
-        assert!(out.len() <= CONTENT_SIZE);
-        out.resize(CONTENT_SIZE, 0);
-        out
+        out[at..].fill(0);
     }
 
     /// Reads a header block's content, checking every field that does not
     /// need the other blocks.
     pub fn decode(content: &[u8]) -> Result<Header, Error> {
+        let mut header = Header::with_capacity(
+            &Schema {
+                version: 0,
+                columns: Vec::new(),
+                groups: Vec::new(),
+            },
+            0,
+        );
+        header.decode_into(content)?;
+        Ok(header)
+    }
+
+    /// [`Header::decode`] into this header, reusing its buffers: a header
+    /// built [`Header::with_capacity`] for a part's schema decodes that
+    /// part's header without allocating. On an error the header holds
+    /// nothing of use.
+    pub fn decode_into(&mut self, content: &[u8]) -> Result<(), Error> {
         assert_eq!(content.len(), CONTENT_SIZE);
         let mut c = Cursor {
             bytes: content,
@@ -587,8 +683,13 @@ impl Header {
         {
             return Err(Error::Corrupt("key, column and group bounds"));
         }
-        let (key_min, key_max) = (c.take(key_min)?.to_vec(), c.take(key_max)?.to_vec());
-        let (mut types, mut bytes) = (Vec::new(), Vec::new());
+        self.key_min.clear();
+        self.key_min.extend_from_slice(c.take(key_min)?);
+        self.key_max.clear();
+        self.key_max.extend_from_slice(c.take(key_max)?);
+        let s = &mut self.schema;
+        s.columns.clear();
+        self.bytes.clear();
         for _ in 0..columns {
             let (byte, size) = (c.u8()?, c.u32()?);
             let kind = match byte & 0x7f {
@@ -599,44 +700,33 @@ impl Header {
                 2 => Kind::String(size),
                 _ => return Err(Error::Corrupt("a column of a known kind")),
             };
-            types.push(Type {
+            s.columns.push(Type {
                 kind,
                 nullable: byte & 0x80 != 0,
             });
-            bytes.push(c.u64()?);
+            self.bytes.push(c.u64()?);
         }
-        let (mut list, mut chunks) = (Vec::new(), Vec::new());
-        for _ in 0..groups {
+        s.groups.resize_with(usize::from(groups), Vec::new);
+        self.chunks.clear();
+        for group in &mut s.groups {
             let n = c.u16()?;
-            chunks.push(c.u32()?);
-            list.push((0..n).map(|_| c.u16()).collect::<Result<Vec<_>, _>>()?);
+            self.chunks.push(c.u32()?);
+            group.clear();
+            for _ in 0..n {
+                group.push(c.u16()?);
+            }
         }
-        let schema = Schema {
-            version,
-            columns: types,
-            groups: list,
-        };
-        if key_min > key_max {
+        s.version = version;
+        if self.key_min > self.key_max {
             return Err(Error::Corrupt("the key range is ordered"));
         }
-        schema.check().map_err(Error::Corrupt)?;
-        let mut header = Header {
-            schema,
-            level,
-            rows,
-            ts_min,
-            ts_max,
-            key_min,
-            key_max,
-            bytes,
-            key_chunks,
-            chunks,
-            data_blocks,
-            key_index_blocks,
-            ordinal_index_blocks,
-            filter_blocks,
-            blocks: Vec::new(),
-        };
+        s.check().map_err(Error::Corrupt)?;
+        (self.level, self.rows, self.ts_min, self.ts_max) = (level, rows, ts_min, ts_max);
+        (self.key_chunks, self.data_blocks) = (key_chunks, data_blocks);
+        (self.key_index_blocks, self.ordinal_index_blocks) =
+            (key_index_blocks, ordinal_index_blocks);
+        self.filter_blocks = filter_blocks;
+        let header = &*self;
         let blocks = header.block_count();
         if data_blocks == 0
             || key_index_blocks == 0
@@ -660,14 +750,15 @@ impl Header {
         {
             return Err(Error::Corrupt("block and chunk counts"));
         }
+        self.blocks.clear();
         for _ in 0..blocks {
             let (address, checksum) = (c.u64()?, c.u128()?);
-            header.blocks.push(Reference { address, checksum });
+            self.blocks.push(Reference { address, checksum });
         }
-        if content[c.at..].iter().any(|&b| b != 0) {
+        if !zero(&content[c.at..]) {
             return Err(Error::Corrupt("zero after the references"));
         }
-        Ok(header)
+        Ok(())
     }
 
     /// The ordinal index block holding entry `k`, and where in it.
@@ -707,6 +798,7 @@ impl Header {
         };
         if entry.rows == 0
             || entry.length == 0
+            || (entry.first.checked_add(u64::from(entry.rows))).is_none_or(|end| end > self.rows)
             || entry.block >= self.data_blocks
             || u64::from(entry.offset) + u64::from(entry.length) > CONTENT_SIZE as u64
         {
@@ -726,6 +818,56 @@ impl Header {
             return Err(Error::Checksum);
         }
         Ok(chunk)
+    }
+
+    /// The entries of sequence `s`, its first and how many: the key chunks
+    /// for 0, group `s - 1`'s chunks after them.
+    pub fn sequence(&self, s: usize) -> (u64, u64) {
+        if s == 0 {
+            return (0, u64::from(self.key_chunks));
+        }
+        let before: u64 = self.chunks[..s - 1].iter().map(|&c| u64::from(c)).sum();
+        (
+            u64::from(self.key_chunks) + before,
+            u64::from(self.chunks[s - 1]),
+        )
+    }
+
+    /// The longest chunk sequence `s` holds: a key chunk, or one of group
+    /// `s - 1`'s ([`Schema::chunk_max`]).
+    pub fn sequence_max(&self, s: usize) -> usize {
+        if s == 0 {
+            TARGET
+        } else {
+            self.schema.chunk_max(s - 1)
+        }
+    }
+
+    /// Where each column of group `g` starts in `chunk`, a chunk of `rows`
+    /// rows checked against its entry, into `starts`: its version is 1, it
+    /// decodes to at most a block, and its column chunks fill it exactly.
+    pub fn starts(
+        &self,
+        g: usize,
+        rows: u32,
+        chunk: &[u8],
+        starts: &mut Vec<usize>,
+    ) -> Result<(), Error> {
+        let s = &self.schema;
+        let group = &s.groups[g];
+        if rows as usize * s.group_width(group) > CONTENT_SIZE {
+            return Err(Error::Corrupt("a chunk decodes to at most a block"));
+        }
+        let mut at = version(chunk)?;
+        starts.clear();
+        for &c in group {
+            starts.push(at);
+            at += Values::parse(&chunk[at..], rows as usize, s.column(c))?.1;
+        }
+        if at != chunk.len() {
+            return Err(Error::Corrupt("a group chunk holds its columns"));
+        }
+        Ok(())
     }
 
     /// The encoded values of `column`, of `group`, in a chunk of `rows`

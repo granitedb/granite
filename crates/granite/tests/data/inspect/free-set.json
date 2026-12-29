@@ -3,20 +3,20 @@
   "command": "free-set",
   "free_set": {
     "chain": [
-      20
+      44
     ],
     "grid_blocks": 8192,
     "file_grid_blocks": 8192,
-    "free": 8173,
-    "acquired": 19,
+    "free": 8149,
+    "acquired": 43,
     "acquired_ranges": [
       {
         "first": 1,
-        "last": 9
+        "last": 21
       },
       {
-        "first": 11,
-        "last": 20
+        "first": 23,
+        "last": 44
       }
     ]
   }

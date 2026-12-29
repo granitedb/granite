@@ -2,29 +2,117 @@
   "output_version": 1,
   "command": "part",
   "part": {
-    "format": "minimal part (document 01 section 3, Flush)",
+    "format": "part format version 5 (document 01 section 4)",
     "manifest_entry": {
       "tree": 0,
       "level": 0,
-      "header_address": 16,
-      "header_checksum": "f4b0e4cc4a241edfff0553288025ce50",
+      "header_address": 37,
+      "header_checksum": "3fcbac31cc135e6e7b06a5b3f42446cc",
       "key_min": "000000000000000e",
       "key_max": "0000000000000019",
       "timestamp_min": 14,
       "timestamp_max": 16,
-      "size": 262144
+      "size": 655360
     },
+    "schema": {
+      "version": 0,
+      "columns": [
+        "fixed 8",
+        "fixed 8",
+        "bytes 64"
+      ],
+      "groups": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ]
+      ]
+    },
+    "level": 0,
     "rows": 3,
-    "rows_in_manifest_range": 3,
-    "data_blocks": [
+    "timestamp_min": 14,
+    "timestamp_max": 16,
+    "key_min": "000000000000000e",
+    "key_max": "0000000000000019",
+    "column_bytes": [
+      11,
+      11,
+      94
+    ],
+    "blocks": [
       {
-        "address": 15,
-        "checksum": "06a1f9e5b3fc8a0fbdf140966820bba2",
-        "rows": 3,
-        "key_value_bytes": 109,
-        "key_first": "000000000000000e",
-        "key_last": "0000000000000019"
+        "index": 0,
+        "kind": "data",
+        "address": 33,
+        "checksum": "91a6283ec173d9c9676ebd7800a9ba69"
+      },
+      {
+        "index": 1,
+        "kind": "key index",
+        "address": 34,
+        "checksum": "307f4027ee237a089a2d0d723b59d876"
+      },
+      {
+        "index": 2,
+        "kind": "ordinal index",
+        "address": 35,
+        "checksum": "97a5e78447f5e6595cc20dd210ba2ba9"
+      },
+      {
+        "index": 3,
+        "kind": "filter",
+        "address": 36,
+        "checksum": "0966bb0afbefd8c376a3cbd10f3f1add"
       }
-    ]
+    ],
+    "key_index": [
+      "000000000000000e"
+    ],
+    "chunks": [
+      {
+        "columns": "keys",
+        "chunks": 1,
+        "rows": 3,
+        "bytes": 30,
+        "bytes_least": 30,
+        "bytes_most": 30
+      },
+      {
+        "columns": [
+          0
+        ],
+        "chunks": 1,
+        "rows": 3,
+        "bytes": 12,
+        "bytes_least": 12,
+        "bytes_most": 12
+      },
+      {
+        "columns": [
+          1
+        ],
+        "chunks": 1,
+        "rows": 3,
+        "bytes": 12,
+        "bytes_least": 12,
+        "bytes_most": 12
+      },
+      {
+        "columns": [
+          2
+        ],
+        "chunks": 1,
+        "rows": 3,
+        "bytes": 95,
+        "bytes_least": 95,
+        "bytes_most": 95
+      }
+    ],
+    "rows_in_manifest_range": 3
   }
 }

@@ -18,11 +18,11 @@ use granite_io::memory::SplitMix64;
 use granite_io::message_pool::MessagePool;
 use granite_io::metrics::SLICE;
 use granite_lsm::manifest::Manifest;
-use granite_lsm::part::DATA_BLOCKS_MAX;
 use granite_lsm::scan::{Scan, Step};
+use granite_lsm::tree::rows_limit;
 use granite_sim::Faults;
 use granite_sim::compaction::{INTERVAL, KEYS, rows};
-use granite_sim::flush::{CAPACITY, Rows, Shape, Shard, TREES};
+use granite_sim::flush::{CAPACITY, Rows, Shape, Shard, TREES, schema, value};
 use granite_sim::manifest::{PARTS_MAX, Store, draw};
 use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE};
 
@@ -149,7 +149,9 @@ fn model_test_scans_across_flushes_and_compactions_give_the_model() {
                 let mut end = None;
                 for _ in 0..random.next_u64() % 9 {
                     match o.scan.step(&shard.manifest) {
-                        Step::Row(key, value) => o.found.push((key.to_vec(), value.to_vec())),
+                        Step::Row(key, row) => o.found.push((key.to_vec(), value(row).to_vec())),
+                        Step::Chunk => {}
+                        Step::Corrupt(error) => panic!("a part of the format: {error:?}"),
                         Step::Read(reference, kind) => {
                             let block = shard.store.read(reference, kind).expect("reads back");
                             o.scan
@@ -216,7 +218,8 @@ fn model_test_scans_across_flushes_and_compactions_give_the_model() {
 
 /// The steps of a scan of 10,000,000 rows (`GRANITE_ROWS` for another
 /// number) of 16-byte keys and values, written in ascending order through
-/// the production intervals into parts of 5,459 rows, so the tree has
+/// the production intervals into parts of the most rows the schema allows
+/// ([`rows_limit`]), so the tree has
 /// levels 0 to 4: prints the time of the start, which copies the
 /// memtables' rows, and of every step of the scan alone, which is the
 /// shard thread's work, and of the step with its read of the simulated
@@ -225,7 +228,7 @@ fn model_test_scans_across_flushes_and_compactions_give_the_model() {
 #[ignore = "10,000,000 rows on the wall clock, run by hand in a release build"]
 fn the_steps_of_a_10_000_000_row_scan() {
     let target: u64 = env("GRANITE_ROWS").map_or(10_000_000, |n| n.parse().unwrap());
-    let rows_max = DATA_BLOCKS_MAX as u64;
+    let rows_max = rows_limit(&schema());
     let interval = FORMAT.compaction_interval_ops;
     let per_op = rows_max / interval;
     let shape = Shape {
@@ -284,6 +287,8 @@ fn the_steps_of_a_10_000_000_row_scan() {
                     .expect("no checkpoint");
                 took += read.elapsed().as_nanos() as u64;
             }
+            Step::Chunk => {}
+            Step::Corrupt(error) => panic!("a part of the format: {error:?}"),
             Step::End => break,
             Step::Expired => unreachable!("no checkpoint"),
         }

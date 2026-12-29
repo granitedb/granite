@@ -2,10 +2,10 @@ output_version: 1
 command: manifest
 manifest:
   log_newest_first:
-    - address: 19
-      checksum: b0207eea586fc08e6bcfb8f13010fc1d
-    - address: 9
-      checksum: ff96d28f2488c598189bea90bba5bc35
+    - address: 43
+      checksum: 73421a0ad6fd534ebe3ee1442ca100dd
+    - address: 21
+      checksum: 9d2ea568f5c652f0bf5bd4c26fa6d4c7
   parts: 8
   levels:
     - tree: 0
@@ -17,74 +17,74 @@ manifest:
   part_list:
     - tree: 0
       level: 0
-      header_address: 16
-      header_checksum: f4b0e4cc4a241edfff0553288025ce50
+      header_address: 37
+      header_checksum: 3fcbac31cc135e6e7b06a5b3f42446cc
       key_min: 000000000000000e
       key_max: 0000000000000019
       timestamp_min: 14
       timestamp_max: 16
-      size: 262144
+      size: 655360
     - tree: 0
       level: 0
-      header_address: 12
-      header_checksum: 7136df621509d81d499cda660d08d78a
+      header_address: 27
+      header_checksum: 1e19be5727573cc92ee9b77ba3236ff9
       key_min: 000000000000000b
       key_max: 0000000000000019
       timestamp_min: 10
       timestamp_max: 11
-      size: 262144
+      size: 655360
     - tree: 0
       level: 0
-      header_address: 6
-      header_checksum: 62724ed44c71068f15887d4599afe93b
+      header_address: 15
+      header_checksum: 860ae32596c70d11b4b1b6045b9c00e2
       key_min: 0000000000000002
       key_max: 000000000000001b
       timestamp_min: 5
       timestamp_max: 8
-      size: 262144
+      size: 655360
     - tree: 0
       level: 0
-      header_address: 2
-      header_checksum: b432def2ad9b88615a62216e441f8690
+      header_address: 5
+      header_checksum: f778dc7e4732758ffdb5a9e1b0e8bce3
       key_min: 0000000000000002
       key_max: 0000000000000015
       timestamp_min: 1
       timestamp_max: 4
-      size: 262144
+      size: 655360
     - tree: 1
       level: 0
-      header_address: 18
-      header_checksum: ef60c4a1a9e3f5f53db2ed827fceeb3f
+      header_address: 42
+      header_checksum: 802f810677abc5488a70daeb2149dfc3
       key_min: 0000000000000005
       key_max: 0000000000000013
       timestamp_min: 13
       timestamp_max: 15
-      size: 262144
+      size: 655360
     - tree: 1
       level: 0
-      header_address: 14
-      header_checksum: 0fe0387a7baeb9d8fa6e9e7c4a53211c
+      header_address: 32
+      header_checksum: c755bf2548f80c1e1dd5de6d4293fa50
       key_min: 0000000000000008
       key_max: 0000000000000014
       timestamp_min: 9
       timestamp_max: 12
-      size: 262144
+      size: 655360
     - tree: 1
       level: 0
-      header_address: 8
-      header_checksum: 8a95fa870857b2ed2df1c521049d6a0d
+      header_address: 20
+      header_checksum: b6e9e6470977946f62884dd39c5ce0ba
       key_min: 0000000000000008
       key_max: 000000000000001f
-      timestamp_min: 5
+      timestamp_min: 6
       timestamp_max: 8
-      size: 262144
+      size: 655360
     - tree: 1
       level: 0
-      header_address: 4
-      header_checksum: 19061f466762fcdcf341d7df9c0fbcef
+      header_address: 10
+      header_checksum: e7dde56f131588465521a823a9a8c29a
       key_min: 0000000000000003
       key_max: 0000000000000003
       timestamp_min: 3
       timestamp_max: 3
-      size: 262144
+      size: 655360
   findings: []

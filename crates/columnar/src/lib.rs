@@ -4,3 +4,4 @@ pub mod codec;
 pub mod filter;
 pub mod part;
 pub mod read;
+pub mod writer;

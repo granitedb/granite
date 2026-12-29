@@ -13,9 +13,11 @@
 //! installed (document 01 section 4, Relocatable parts).
 //!
 //! It does no I/O. [`Scan::step`] returns the next row, or a block to read
-//! and hand to [`Scan::read`]. A step merges one row, and a read skips at
-//! most one data block's rows below the range, so the caller yields between
-//! steps as its slice allows. After [`Scan::start`] it allocates nothing.
+//! and hand to [`Scan::read`], or loads one chunk. A step merges one row,
+//! or loads one chunk, or reads one key index block, so the caller yields
+//! between steps as its slice allows. A part is entered through its key
+//! index at the range's first key. After [`Scan::start`] it allocates
+//! nothing.
 //!
 //! A snapshot lasts one checkpoint interval. A part a compaction removes
 //! is released, and a released block is reused only after the next
@@ -31,12 +33,14 @@
 use std::iter::Peekable;
 use std::ops::{Bound, RangeInclusive};
 
+use granite_columnar::part::Error;
 use granite_storage::grid::{BlockType, Reference};
 
-use crate::compaction::{Source, parts_bound};
+use crate::compaction::parts_bound;
 use crate::manifest::{KEY_SIZE_MAX, LEVELS, Manifest};
 use crate::memtable::Memtable;
-use crate::tree::Tree;
+use crate::reader::{Next, Source};
+use crate::tree::{TS, Tree};
 
 /// The sources a scan merges: the memtables, the parts of level 0, and
 /// each deeper level.
@@ -47,12 +51,18 @@ const MAX: [u8; KEY_SIZE_MAX] = [0xff; KEY_SIZE_MAX];
 /// What a step gives the caller.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step<'a> {
-    /// The next key in order and its newest value.
+    /// The next key in order and its newest value, without its `_ts`.
     Row(&'a [u8], &'a [u8]),
     /// Read the block and hand its content to [`Scan::read`], which drops
     /// it if a checkpoint started meanwhile: the block may have been reused.
     /// A read of an expired scan that fails is not damage.
     Read(Reference, BlockType),
+    /// The step loaded a chunk, or read a key index block it holds: step
+    /// again.
+    Chunk,
+    /// A part breaks the format: it is refused, never misread, and the scan
+    /// returns nothing more.
+    Corrupt(Error),
     /// Every row in the range is returned.
     End,
     /// A checkpoint started since [`Scan::start`]: the snapshot's blocks may
@@ -84,22 +94,29 @@ pub struct Scan {
     epoch: u64,
     /// The source whose block the last step asked to read.
     pending: Option<usize>,
-    opened: u64,
+    corrupt: Option<Error>,
+    /// [`Scan::finished`] loaded a chunk: the next step reports it.
+    chunk: bool,
 }
 
 impl Scan {
     /// A scan of `tree`, with room for its memtables' rows and the data
     /// blocks of its parts.
     pub fn new(tree: &Tree) -> Scan {
-        let blocks = usize::try_from(tree.rows_max).expect("rows");
-        let mut sources: Vec<Source> = (0..SOURCES).map(|_| Source::new(1, blocks)).collect();
         // The copy of the memtables' rows: each row takes fewer bytes in it
         // than in a memtable's arena, so the rows of the two memtables take
         // at most twice an arena's capacity, and a start never allocates.
         let (memtable, _) = tree.memtables();
-        sources[0]
-            .buffer()
-            .reserve_exact(2 * memtable.capacity() as usize);
+        let sources = (0..SOURCES)
+            .map(|i| {
+                let memtables = if i == 0 {
+                    2 * memtable.capacity() as usize
+                } else {
+                    0
+                };
+                Source::new(&tree.schema, tree.rows_max, 1, memtables)
+            })
+            .collect();
         Scan {
             tree: tree.id,
             shape: (tree.rows_max, memtable.capacity()),
@@ -111,15 +128,15 @@ impl Scan {
             high_open: false,
             epoch: 0,
             pending: None,
-            opened: 0,
+            corrupt: None,
+            chunk: false,
         }
     }
 
     /// Pins the snapshot of the rows of `tree` and `manifest` whose keys are
     /// within `keys` and that were written within `timestamps`, and seeks
-    /// to the first. Until rows carry their timestamps (part format,
-    /// document 01 section 4) a time range selects whole memtables and
-    /// parts: those written at some time within it. `tree` may be any tree
+    /// to the first. A time range selects whole memtables and parts: those
+    /// written at some time within it. `tree` may be any tree
     /// of the memtable capacity and part rows of the one the scan was built
     /// for.
     pub fn start(
@@ -177,7 +194,8 @@ impl Scan {
         };
         self.low_open = bound(keys.0, &[], &mut self.low);
         self.high_open = bound(keys.1, &MAX, &mut self.high);
-        (self.epoch, self.pending, self.opened) = (manifest.checkpoints(), None, 0);
+        (self.epoch, self.pending, self.corrupt) = (manifest.checkpoints(), None, None);
+        self.chunk = false;
         let empty = self.low > self.high
             || (self.low == self.high && (self.low_open || self.high_open))
             || timestamps.is_empty();
@@ -231,13 +249,14 @@ impl Scan {
                 .overlapping(self.tree, level, low, high)
                 .filter(|p| within(p.timestamp_min, p.timestamp_max))
         };
+        let open = self.low_open;
         for part in parts(0) {
             assert!(self.used <= parts_bound(0), "level 0 within its bound");
-            self.sources[self.used].start([part]);
+            self.sources[self.used].start([part], low, open);
             self.used += 1;
         }
         for level in 1..LEVELS {
-            self.sources[self.used].start(parts(level));
+            self.sources[self.used].start(parts(level), low, open);
             self.used += 1;
         }
     }
@@ -255,18 +274,32 @@ impl Scan {
             .peekable()
     }
 
-    /// The next step: a row, a block to read first, or the end.
+    /// The next step: a row, a block to read first, a chunk loaded, or the
+    /// end.
     pub fn step(&mut self, manifest: &Manifest) -> Step<'_> {
         assert!(self.pending.is_none(), "the block asked for is read");
         assert!(self.used > 0, "the scan is started");
+        if let Some(error) = self.corrupt {
+            return Step::Corrupt(error);
+        }
         if self.expired(manifest) {
             return Step::Expired;
         }
+        if std::mem::take(&mut self.chunk) {
+            return Step::Chunk;
+        }
         for (i, source) in self.sources[..self.used].iter_mut().enumerate() {
-            if let Some((reference, kind)) = source.wants() {
-                self.opened += u64::from(kind == BlockType::PartHeader);
-                self.pending = Some(i);
-                return Step::Read(reference, kind);
+            match source.next() {
+                Ok(Next::Ready) => {}
+                Ok(Next::Read(reference, kind)) => {
+                    self.pending = Some(i);
+                    return Step::Read(reference, kind);
+                }
+                Ok(Next::Chunk) => return Step::Chunk,
+                Err(error) => {
+                    self.corrupt = Some(error);
+                    return Step::Corrupt(error);
+                }
             }
         }
         // The first source of the smallest key is its newest.
@@ -284,29 +317,40 @@ impl Scan {
         if above(key, &self.high, self.high_open) {
             return Step::End;
         }
-        let at = self.sources[best].at().expect("a row");
         let (newer, older) = self.sources[..self.used].split_at_mut(best + 1);
-        let (key, _) = newer[best].row(at);
+        let (key, _) = newer[best].peek().expect("a row");
         for source in older {
             if source.peek().is_some_and(|(k, _)| k == key) {
                 source.advance();
             }
         }
         self.sources[best].advance();
-        let (key, value) = self.sources[best].row(at);
-        Step::Row(key, value)
+        let (key, value) = self.sources[best].taken();
+        Step::Row(key, &value[TS..])
     }
 
-    /// Whether the next step would return [`Step::End`]: no block to read
-    /// and no row left in the range. It changes nothing the next step would
-    /// not.
+    /// Whether the next step would return [`Step::End`]: no block to read,
+    /// no chunk to load and no row left in the range. It does only what the
+    /// next step would do.
     pub(crate) fn finished(&mut self) -> bool {
         assert!(self.pending.is_none() && self.used > 0);
-        if self.sources[..self.used]
-            .iter_mut()
-            .any(|source| source.wants().is_some())
-        {
+        if self.corrupt.is_some() || self.chunk {
             return false;
+        }
+        for source in &mut self.sources[..self.used] {
+            match source.next() {
+                Ok(Next::Ready) => {}
+                // A read asked for is asked again; work done is reported.
+                Ok(Next::Read(..)) => return false,
+                Ok(Next::Chunk) => {
+                    self.chunk = true;
+                    return false;
+                }
+                Err(error) => {
+                    self.corrupt = Some(error);
+                    return false;
+                }
+            }
         }
         let smallest = (self.sources[..self.used].iter())
             .filter_map(|source| source.peek().map(|(key, _)| key))
@@ -316,22 +360,15 @@ impl Scan {
 
     /// The content of the block the last step asked to read, after its grid
     /// header, as the grid verified it, or [`Expired`] if a checkpoint has
-    /// started since the scan did: the block may have been reused.
+    /// started since the scan did: the block may have been reused. A block
+    /// that breaks the part format makes the next step [`Step::Corrupt`].
     pub fn read(&mut self, manifest: &Manifest, content: &[u8]) -> Result<(), Expired> {
         let pending = self.pending.take().expect("a read was asked for");
         if self.expired(manifest) {
             return Err(Expired);
         }
-        let source = &mut self.sources[pending];
-        source.read(content, None);
-        // shortcut: the minimal part has no key index, so a part is read from
-        // its first data block; the part format's key index (document 01
-        // section 4) lets a seek start at the block that holds the key.
-        while source
-            .peek()
-            .is_some_and(|(key, _)| below(key, &self.low, self.low_open))
-        {
-            source.advance();
+        if let Err(error) = self.sources[pending].read(content) {
+            self.corrupt = Some(error);
         }
         Ok(())
     }
@@ -343,9 +380,20 @@ impl Scan {
         manifest.checkpoints() != self.epoch
     }
 
+    /// The work of its readers since the scan was built, for tests that
+    /// bound a step.
+    pub fn work(&self) -> granite_columnar::writer::Work {
+        let mut work = granite_columnar::writer::Work::default();
+        for source in &self.sources {
+            let read = source.work();
+            (work.chunks, work.bytes) = (work.chunks + read.chunks, work.bytes + read.bytes);
+        }
+        work
+    }
+
     /// The parts whose header the scan has read since it started.
     pub fn opened(&self) -> u64 {
-        self.opened
+        self.sources[..self.used].iter().map(Source::opened).sum()
     }
 }
 
@@ -362,12 +410,13 @@ mod tests {
     use std::collections::BTreeMap;
     use std::ops::RangeBounds;
 
+    use granite_columnar::part::{CONTENT_SIZE, Header};
     use granite_io::memory::SplitMix64;
     use granite_storage::free_set::FreeSet;
     use granite_storage::grid::HEADER_SIZE;
 
     use super::*;
-    use crate::tree::tests::{Disk, compact, drive, free_set};
+    use crate::tree::tests::{Disk, compact, drive, encoded, free_set, test_tree};
 
     const INTERVAL: u64 = 4;
     type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -391,7 +440,7 @@ mod tests {
     impl Shard {
         fn new(rows_max: u64) -> Shard {
             Shard {
-                tree: Tree::new(0, 60_000, INTERVAL, rows_max),
+                tree: test_tree(0, 60_000, rows_max),
                 set: free_set(),
                 manifest: Manifest::new(100),
                 disk: Disk::new(),
@@ -406,7 +455,7 @@ mod tests {
             for &(key, value) in rows {
                 let (key, value) = (
                     key.to_be_bytes().to_vec(),
-                    vec![value; 1 + value as usize % 20],
+                    encoded(&vec![value; 1 + value as usize % 20]),
                 );
                 self.tree.insert(&key, &value, self.op).unwrap();
                 self.model.insert(key, value);
@@ -430,7 +479,7 @@ mod tests {
 
         /// Writes the manifest's checkpoint and makes it durable.
         fn durable(&mut self) {
-            let mut content = vec![0; crate::part::CONTENT_SIZE];
+            let mut content = vec![0; granite_columnar::part::CONTENT_SIZE];
             self.manifest.checkpoint(&mut self.set).unwrap();
             while self.manifest.tidy(&mut self.set) {}
             while let Some(address) = self.manifest.encode(&mut self.set, &mut content) {
@@ -461,6 +510,7 @@ mod tests {
     /// Runs up to `steps` steps of `scan`, reading from `disk`.
     fn run(scan: &mut Scan, shard: &Shard, seen: &mut Seen, steps: u64) {
         for _ in 0..steps {
+            let before = scan.work();
             match scan.step(&shard.manifest) {
                 Step::Row(key, value) => seen.rows.push((key.to_vec(), value.to_vec())),
                 Step::Read(reference, kind) => {
@@ -471,9 +521,12 @@ mod tests {
                         seen.end = Some(Step::Expired);
                     }
                 }
+                Step::Chunk => {}
+                Step::Corrupt(error) => panic!("a part of the format: {error:?}"),
                 Step::End => seen.end = Some(Step::End),
                 Step::Expired => seen.end = Some(Step::Expired),
             }
+            crate::tree::tests::bounded(before, scan.work());
             if seen.end.is_some() {
                 return;
             }
@@ -509,6 +562,83 @@ mod tests {
         shard.op(&(30..=60).map(|k| (k, 3)).collect::<Vec<_>>());
         assert_eq!(shard.manifest.len(), 2);
         shard
+    }
+
+    /// A part whose header block is a minimal part's, the format trees
+    /// wrote before part format version 5 (its row count as a `u64`, its
+    /// data block count as a `u32`, four zero bytes, then each data block's
+    /// address and checksum), of the same block types: the header fails to
+    /// decode with a typed error, and a scan that meets it returns
+    /// [`Step::Corrupt`], never rows read from it.
+    #[test]
+    fn a_minimal_part_header_is_refused_with_a_typed_error() {
+        let mut shard = layered();
+        let part = shard.manifest.parts().next().unwrap().clone();
+        let header = &shard.disk[&part.header.address].1[HEADER_SIZE..];
+        let data = Header::decode(header).unwrap().blocks;
+        let minimal = |rows: u64| {
+            let mut content = vec![0; CONTENT_SIZE];
+            content[..8].copy_from_slice(&rows.to_le_bytes());
+            content[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            for (i, r) in data.iter().enumerate() {
+                let at = 16 + 24 * i;
+                content[at..at + 8].copy_from_slice(&r.address.to_le_bytes());
+                content[at + 8..at + 24].copy_from_slice(&r.checksum.to_le_bytes());
+            }
+            content
+        };
+        let typed = |e: Error| matches!(e, Error::Version(_) | Error::Corrupt(_));
+        // Row counts whose low bytes read as this version, and others.
+        for rows in [1, 4, 5, 31, 1_000, 0x1_0005, u64::from(u16::MAX) + 6] {
+            let refused = Header::decode(&minimal(rows)).unwrap_err();
+            assert!(typed(refused), "{rows} rows: {refused:?}");
+        }
+        let block = &mut shard.disk.get_mut(&part.header.address).unwrap().1;
+        block[HEADER_SIZE..].copy_from_slice(&minimal(5));
+        let mut scan = shard.scan((Bound::Unbounded, Bound::Unbounded), 0..=u64::MAX);
+        let refused = loop {
+            match scan.step(&shard.manifest) {
+                Step::Read(reference, _) => {
+                    let content = &shard.disk[&reference.address].1[HEADER_SIZE..];
+                    scan.read(&shard.manifest, content).unwrap();
+                }
+                Step::Corrupt(error) => break error,
+                Step::Chunk | Step::Row(..) => {}
+                end => panic!("{end:?} past a minimal part"),
+            }
+        };
+        assert!(typed(refused), "{refused:?}");
+        assert_eq!(
+            scan.step(&shard.manifest),
+            Step::Corrupt(refused),
+            "and nothing more"
+        );
+    }
+
+    /// A part whose header decodes but gives another schema than the
+    /// tree's: a scan that meets it returns [`Step::Corrupt`].
+    #[test]
+    fn a_part_of_another_schema_is_refused() {
+        let mut shard = layered();
+        let part = shard.manifest.parts().next().unwrap().clone();
+        let block = &mut shard.disk.get_mut(&part.header.address).unwrap().1;
+        let mut header = Header::decode(&block[HEADER_SIZE..]).unwrap();
+        header.schema.version += 1;
+        let content = header.encode();
+        block[HEADER_SIZE..][..content.len()].copy_from_slice(&content);
+        let mut scan = shard.scan((Bound::Unbounded, Bound::Unbounded), 0..=u64::MAX);
+        let refused = loop {
+            match scan.step(&shard.manifest) {
+                Step::Read(reference, _) => {
+                    let content = &shard.disk[&reference.address].1[HEADER_SIZE..];
+                    scan.read(&shard.manifest, content).unwrap();
+                }
+                Step::Corrupt(error) => break error,
+                Step::Chunk | Step::Row(..) => {}
+                end => panic!("{end:?} past a part of another schema"),
+            }
+        };
+        assert_eq!(refused, Error::Corrupt("a part of its tree's schema"));
     }
 
     #[test]
@@ -664,6 +794,7 @@ mod tests {
         let reference = loop {
             match scan.step(&shard.manifest) {
                 Step::Row(key, value) => rows.push((key.to_vec(), value.to_vec())),
+                Step::Chunk => {}
                 Step::Read(reference, _) if !rows.is_empty() => break reference,
                 Step::Read(reference, _) => {
                     let content = &shard.disk[&reference.address].1[HEADER_SIZE..];

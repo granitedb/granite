@@ -6,7 +6,7 @@ use granite_io::memory::SplitMix64;
 use granite_storage::grid::{BLOCK_SIZE, BlockType, HEADER_SIZE, Reference};
 
 use super::*;
-use crate::tree::tests::{Disk, compact, drive, free_set, sum};
+use crate::tree::tests::{Disk, compact, drive, encoded, free_set, schema, sum};
 
 const INTERVAL: u64 = 4;
 /// Time units of a bucket.
@@ -24,6 +24,12 @@ fn key(partition: u8, time: i64, id: u8) -> Vec<u8> {
     key.extend(((time as u64) ^ 1 << 63).to_be_bytes());
     key.push(id);
     key
+}
+
+/// The column's value in `row`, a row of [`schema`]: its heap, after the
+/// slot.
+fn raw(row: &[u8]) -> Vec<u8> {
+    row[8..].to_vec()
 }
 
 fn time(key: &[u8]) -> i64 {
@@ -49,7 +55,15 @@ struct Table {
 impl Table {
     fn new(open_max: usize, rows_max: u64, schedule: u64) -> Table {
         Table {
-            segments: Segments::new(TABLE, WIDTH, open_max, 60_000, INTERVAL, rows_max),
+            segments: Segments::new(
+                TABLE,
+                WIDTH,
+                open_max,
+                &schema(),
+                60_000,
+                INTERVAL,
+                rows_max,
+            ),
             set: free_set(),
             manifest: Manifest::new(20_000),
             disk: Disk::new(),
@@ -68,7 +82,8 @@ impl Table {
         let mut results = Vec::new();
         for (key, value) in rows {
             let manifest = &mut self.manifest;
-            let written = self.segments.insert(manifest, time(key), key, value, op);
+            let row = encoded(value);
+            let written = self.segments.insert(manifest, time(key), key, &row, op);
             if written.is_ok() {
                 self.model.insert(key.clone(), value.clone());
             }
@@ -102,7 +117,7 @@ impl Table {
 
     /// Writes the manifest's checkpoint and makes it durable.
     fn durable(&mut self) {
-        let mut content = vec![0; crate::part::CONTENT_SIZE];
+        let mut content = vec![0; granite_columnar::part::CONTENT_SIZE];
         self.manifest.checkpoint(&mut self.set).unwrap();
         while self.manifest.tidy(&mut self.set) {}
         while let Some(address) = self.manifest.encode(&mut self.set, &mut content) {
@@ -124,7 +139,9 @@ impl Table {
         let (mut found, mut headers) = (Found::new(), Vec::new());
         loop {
             match scan.step(&self.segments, &self.manifest) {
-                Step::Row(key, value) => found.push((key.to_vec(), value.to_vec())),
+                Step::Row(key, value) => found.push((key.to_vec(), raw(value))),
+                Step::Chunk => {}
+                Step::Corrupt(error) => panic!("a part of the format: {error:?}"),
                 Step::Read(reference, kind) => {
                     let (stored, content) = &self.disk[&reference.address];
                     assert_eq!(*stored, kind);
@@ -569,7 +586,8 @@ fn an_expired_scan_resumes_in_its_bucket() {
     // Rows of the first bucket, until a block is asked for between rows.
     let reference = loop {
         match scan.step(&table.segments, &table.manifest) {
-            Step::Row(key, value) => rows.push((key.to_vec(), value.to_vec())),
+            Step::Row(key, value) => rows.push((key.to_vec(), raw(value))),
+            Step::Chunk => {}
             Step::Read(reference, _) if !rows.is_empty() => break reference,
             Step::Read(reference, _) => {
                 let content = &table.disk[&reference.address].1[HEADER_SIZE..];
@@ -622,7 +640,8 @@ fn a_scan_expired_before_its_next_bucket_returns_a_row_resumes_that_bucket_whole
     let mut rows = Found::new();
     let reference = loop {
         match scan.step(&table.segments, &table.manifest) {
-            Step::Row(key, value) => rows.push((key.to_vec(), value.to_vec())),
+            Step::Row(key, value) => rows.push((key.to_vec(), raw(value))),
+            Step::Chunk => {}
             Step::Read(reference, _) if !rows.is_empty() => break reference,
             Step::Read(reference, _) => {
                 let content = &table.disk[&reference.address].1[HEADER_SIZE..];

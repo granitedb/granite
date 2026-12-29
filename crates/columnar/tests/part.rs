@@ -353,7 +353,9 @@ fn round_trips(kind: u64) {
                     plain <= TARGET
                 }
             };
+            let g = schema.groups.iter().position(|x| x == group).unwrap();
             for (i, e) in entries[k..k + chunks as usize].iter().enumerate() {
+                assert!(e.length as usize <= schema.chunk_max(g));
                 if group.len() == 1 {
                     assert!(e.rows as usize <= CHUNK_ROWS_MAX);
                 } else {
@@ -369,6 +371,15 @@ fn round_trips(kind: u64) {
             }
             k += chunks as usize;
         }
+
+        // The bounds a tree reserves and sizes its buffers by.
+        let n = rows.len() as u64;
+        assert!(u64::from(h.key_chunks) <= Schema::key_chunks_max(n));
+        assert!(h.entries() <= schema.chunks_max(n), "case {case}");
+        assert!(
+            part.blocks.len() as u64 <= schema.blocks_max(n),
+            "case {case}"
+        );
 
         // The same rows give the same bytes.
         let mut again = write(&schema, level, &borrow(&rows)).unwrap();
@@ -578,6 +589,36 @@ fn an_unknown_version_is_refused() {
     }
 }
 
+/// A header block with a byte other than zero after its references is
+/// refused, right after the last reference as in the block's last byte.
+#[test]
+fn a_byte_after_the_references_is_refused() {
+    let rows = golden_rows();
+    let mut part = write(&golden_schema(Layout::Row), 0, &borrow(&rows)).unwrap();
+    let header = seal(&mut part);
+    let last = part.header.blocks.last().unwrap();
+    let reference = [
+        &last.address.to_le_bytes()[..],
+        &last.checksum.to_le_bytes(),
+    ]
+    .concat();
+    let end = header
+        .windows(reference.len())
+        .rposition(|w| w == reference)
+        .unwrap()
+        + reference.len();
+    assert!(Header::decode(&header).is_ok());
+    for at in [end, header.len() - 1] {
+        let mut h = header.clone();
+        h[at] = 1;
+        assert_eq!(
+            Header::decode(&h),
+            Err(Error::Corrupt("zero after the references")),
+            "a byte at {at}"
+        );
+    }
+}
+
 /// A header whose rows would not fit its group's chunks, each at most a
 /// block once decoded, is refused, so a reader never allocates for rows the
 /// chunks cannot hold.
@@ -624,6 +665,28 @@ fn chunks_beyond_the_data_blocks_are_refused() {
         header.blocks = vec![part.header.blocks[0]; blocks as usize];
         let decoded = Header::decode(&header.encode());
         assert_eq!(decoded.is_ok(), decodes, "{chunks} chunks: {decoded:?}");
+    }
+}
+
+/// An ordinal entry whose rows reach past the part's, even by wrapping
+/// around, is refused before a reader adds to its first row.
+#[test]
+fn entries_past_the_parts_rows_are_refused() {
+    let rows = golden_rows();
+    let mut part = write(&golden_schema(Layout::Row), 0, &borrow(&rows)).unwrap();
+    seal(&mut part);
+    let h = part.header.clone();
+    let last = h.entries() - 1;
+    let (block, at) = h.place(last);
+    let entry = h.entry(last, &part.blocks[block]).unwrap();
+    for (first, refused) in [
+        (entry.first, false),
+        (h.rows - u64::from(entry.rows) + 1, true),
+        (u64::MAX, true),
+    ] {
+        let mut bytes = part.blocks[block].clone();
+        bytes[at..at + 8].copy_from_slice(&first.to_le_bytes());
+        assert_eq!(h.entry(last, &bytes).is_err(), refused, "first {first}");
     }
 }
 
@@ -842,4 +905,84 @@ fn a_point_read_touches_bytes_independent_of_the_chunk_length() {
             println!("{layout:?}, {count} rows: at most {most} bytes touched per value");
         }
     }
+}
+
+/// A part of several filter blocks, written by a writer built for twice its
+/// rows: its filter is what `filter::build` gives for its keys, and each
+/// filter block visits its own keys' hashes and those of the two buckets
+/// at its ends, about twice a block's keys at most, never every key's.
+#[test]
+fn each_filter_block_visits_about_its_own_keys() {
+    use granite_columnar::filter::LINES_START;
+    use granite_columnar::writer::{Pass, Writer};
+    let n: u64 = if cfg!(miri) { 30_000 } else { 330_000 };
+    let schema = Schema::new(0, &fixed(&[1]), Layout::Row);
+    let keys: Vec<[u8; 8]> = (0..n).map(|i| (i * 0x9e37_79b9).to_be_bytes()).collect();
+    let mut keys = keys;
+    keys.sort();
+    let values = [0u8; 9];
+    let mut writer = Writer::new(schema, 2 * n);
+    writer.start(0);
+    let (mut blocks, mut visits) = (Vec::new(), Vec::new());
+    let mut content = vec![0; CONTENT_SIZE];
+    let mut drain = |writer: &mut Writer| loop {
+        let before = writer.work().hashes;
+        let Some(index) = writer.block(&mut content) else {
+            return;
+        };
+        visits.push((index, writer.work().hashes - before));
+        blocks.push(content.clone());
+    };
+    for key in &keys {
+        if !writer.key(key) {
+            writer.seal().unwrap();
+            drain(&mut writer);
+            assert!(writer.key(key));
+        }
+    }
+    writer.end().unwrap();
+    drain(&mut writer);
+    while let Pass::Group(_) = writer.pass() {
+        for _ in &keys {
+            if !writer.row_of(&values).unwrap() {
+                writer.seal().unwrap();
+                drain(&mut writer);
+                assert!(writer.row_of(&values).unwrap());
+            }
+        }
+        writer.end().unwrap();
+        drain(&mut writer);
+    }
+    let h = writer.part();
+    let first = (h.data_blocks + h.key_index_blocks + h.ordinal_index_blocks) as usize;
+    let filters = h.filter_blocks as usize;
+    assert!(cfg!(miri) || filters >= 3, "{filters} filter blocks");
+    let lines = filter::lines(n);
+    let expected = filter::build(keys.iter().map(|k| filter::hash(k)), lines).concat();
+    let per_block = LINES_PER_BLOCK * 64;
+    for j in 0..filters {
+        let block = &blocks[first + j];
+        assert!(block[..LINES_START].iter().all(|&b| b == 0));
+        let want = &expected
+            [(j * per_block).min(expected.len())..((j + 1) * per_block).min(expected.len())];
+        assert_eq!(
+            &block[LINES_START..LINES_START + want.len()],
+            want,
+            "filter block {j}"
+        );
+        assert!(block[LINES_START + want.len()..].iter().all(|&b| b == 0));
+    }
+    let keys_per_block = n.div_ceil(filters as u64);
+    let visited: Vec<u64> = (visits.iter())
+        .filter(|&&(i, _)| i as usize >= first)
+        .map(|&(_, v)| v)
+        .collect();
+    assert_eq!(visited.len(), filters);
+    for (j, &v) in visited.iter().enumerate() {
+        assert!(
+            v <= 2 * keys_per_block + keys_per_block / 10,
+            "filter block {j} visits {v} hashes, {keys_per_block} keys a block"
+        );
+    }
+    println!("{filters} filter blocks of {n} keys visit {visited:?} hashes");
 }

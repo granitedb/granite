@@ -20,10 +20,13 @@ use std::mem::offset_of;
 use granite_base::checksum::checksum;
 use granite_base::constants::FORMAT;
 use granite_base::header::{Command, Header, VERSION};
+use granite_columnar::codec::{Kind, Type};
+use granite_columnar::part::{Layout, Schema};
 use granite_io::memory::{Hub, Memory, SplitMix64};
 use granite_io::message_pool::{MESSAGE_SIZE, Message, MessagePool};
 use granite_io::{Completion, Io, Peer, Storage, Zone};
 use granite_lsm::checkpoint::{self, Checkpoint};
+use granite_lsm::compaction::Io as Step;
 use granite_lsm::manifest::Manifest;
 use granite_lsm::tree::Tree;
 use granite_storage::free_set::FreeSet;
@@ -53,6 +56,16 @@ const GRID_TAG: u64 = 1 << 40;
 const WAL_TAG: u64 = 1 << 32;
 const SUPERBLOCK_TAG: u64 = 9;
 const OTHER_TAG: u64 = 8;
+
+/// The schema of the trees' rows: the op (`u64`) and a Bytes value of up
+/// to 64 bytes, each in a group of its own, as `_ts` is.
+pub fn schema() -> Schema {
+    let bytes = Type {
+        kind: Kind::Bytes(64),
+        nullable: false,
+    };
+    Schema::new(0, &[Type::fixed(8), bytes], Layout::Columnar)
+}
 
 /// A data file held as its sectors that are not zero.
 #[derive(Clone, PartialEq, Eq)]
@@ -191,11 +204,15 @@ impl Writer<'_> {
             loop {
                 let mut block = self.pool.acquire().expect("a buffer");
                 let bytes = &mut block.bytes_mut().expect("unshared")[..BLOCK_SIZE];
-                let Some((address, kind)) = self.trees[t].step(&mut self.set, bytes) else {
-                    break;
-                };
-                let reference = self.write(address, kind, block);
-                self.trees[t].written(reference);
+                match self.trees[t].step(&mut self.set, bytes) {
+                    None => break,
+                    Some(Step::Chunk) => {}
+                    Some(Step::Write(address, kind)) => {
+                        let reference = self.write(address, kind, block);
+                        self.trees[t].written(reference);
+                    }
+                    Some(Step::Read(..)) => unreachable!("a flush reads nothing"),
+                }
             }
         }
     }
@@ -328,7 +345,7 @@ pub fn generate() -> Image {
         wal,
         manifest: Manifest::new(100),
         trees: (0..TREES)
-            .map(|id| Tree::new(id, 50_000, INTERVAL, 1_000))
+            .map(|id| Tree::new(id, schema(), 50_000, INTERVAL, 1_000))
             .collect(),
     };
     let mut random = SplitMix64(SEED);
@@ -357,12 +374,19 @@ pub fn generate() -> Image {
             .get();
         writer.append(prepare);
         for (tree, key, value) in rows {
-            writer.trees[tree].insert(&key, &value, op).expect("room");
+            let mut row = Vec::new();
+            schema().table_row(&[Some(&op.to_le_bytes()), Some(&value)], &mut row);
+            writer.trees[tree].insert(&key, &row, op).expect("room");
         }
         if op.is_multiple_of(INTERVAL) {
             writer.flush();
+            // Every tree gives its reservations back before any reserves.
             for tree in &mut writer.trees {
-                tree.beat(op, &mut writer.set, &mut writer.manifest)
+                tree.beat_install(op, &mut writer.set, &mut writer.manifest)
+                    .expect("room");
+            }
+            for tree in &mut writer.trees {
+                tree.beat_reserve(op, &mut writer.set, &writer.manifest)
                     .expect("room");
             }
         }

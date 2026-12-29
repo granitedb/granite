@@ -15,7 +15,8 @@
 //! every part holds exactly the newest row of each key written in its ops,
 //! read back from the disk (no row lost, none duplicated).
 //!
-//! Injected bugs, both failing seed 0: a flush that also acquires one block
+//! Injected bugs at T1.2.3, on the minimal part, both failing seed 0 (the
+//! counts differ on parts of format 5): a flush that also acquires one block
 //! it never writes, "the free set holds 94 blocks, the parts, the log and
 //! the free set 70"; a flush that skips the row after each data block but
 //! counts it, "the part at 67 is not its 5 rows in order".
@@ -26,11 +27,12 @@ use zerocopy::{FromZeros, IntoBytes};
 
 use granite_base::constants::FORMAT;
 use granite_base::header::{Command, Header, VERSION};
+use granite_columnar::codec::{Kind, Type};
+use granite_columnar::part::{Header as PartHeader, Layout, Schema, WIDTH_MAX};
 use granite_io::message_pool::{Message, MessagePool};
 use granite_lsm::compaction::Io;
 use granite_lsm::manifest::{Manifest, Part};
-use granite_lsm::part;
-use granite_lsm::tree::Tree;
+use granite_lsm::tree::{TS, Tree, rows_limit};
 use granite_storage::free_set::CONTENT_SIZE;
 use granite_storage::grid::{BLOCK_SIZE, BlockType, HEADER_SIZE};
 
@@ -70,6 +72,36 @@ pub fn rows(seed: u64, op: u64, long: bool) -> Vec<(usize, Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
+/// The longest value of the trees' rows: the most a part schema of one
+/// Bytes column allows, its row of `_ts`, a slot and the value with the
+/// two codec ids and a byte more within [`WIDTH_MAX`].
+pub const VALUE_MAX: u32 = WIDTH_MAX as u32 - 8 - 8 - 3;
+/// Bytes of the column's slot before its value in a row.
+const SLOT: usize = 8;
+
+/// The schema of the trees' rows: one Bytes column, in a group of its
+/// own.
+pub fn schema() -> Schema {
+    let bytes = Type {
+        kind: Kind::Bytes(VALUE_MAX),
+        nullable: false,
+    };
+    Schema::new(0, &[bytes], Layout::Columnar)
+}
+
+/// The row of [`schema`] whose column holds `value`, as a tree takes it.
+pub fn encoded(value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    schema().table_row(&[Some(value)], &mut out);
+    out
+}
+
+/// The column's value in `row`, a row of [`schema`] without `_ts`, as a
+/// tree returns it.
+pub fn value(row: &[u8]) -> &[u8] {
+    &row[SLOT..]
+}
+
 /// How a [`Shard`] runs: the ops between beats and between checkpoints,
 /// the bytes of a memtable, the rows of a part, and whether its trees
 /// compact (`crate::compaction`).
@@ -82,14 +114,17 @@ pub struct Shape {
     pub compact: bool,
 }
 
-/// The `flush` scenario's shape: no compaction.
-pub const FLUSH: Shape = Shape {
-    interval: INTERVAL,
-    capacity: CAPACITY,
-    checkpoint: CHECKPOINT,
-    rows_max: part::DATA_BLOCKS_MAX as u64,
-    compact: false,
-};
+/// The `flush` scenario's shape: no compaction, parts of as many rows as
+/// [`schema`] allows ([`rows_limit`]).
+pub fn flush_shape() -> Shape {
+    Shape {
+        interval: INTERVAL,
+        capacity: CAPACITY,
+        checkpoint: CHECKPOINT,
+        rows_max: rows_limit(&schema()),
+        compact: false,
+    }
+}
 
 /// A shard's trees and manifest on a [`Store`].
 pub struct Shard<'a> {
@@ -109,7 +144,7 @@ pub struct Shard<'a> {
 
 impl<'a> Shard<'a> {
     pub fn new(store: Store<'a>, manifest: Manifest, pool: &'a MessagePool) -> Shard<'a> {
-        Shard::with(store, manifest, pool, FLUSH)
+        Shard::with(store, manifest, pool, flush_shape())
     }
 
     pub fn with(
@@ -122,7 +157,7 @@ impl<'a> Shard<'a> {
             store,
             manifest,
             trees: (0..TREES)
-                .map(|id| Tree::new(id, shape.capacity, shape.interval, shape.rows_max))
+                .map(|id| Tree::new(id, schema(), shape.capacity, shape.interval, shape.rows_max))
                 .collect(),
             shape,
             pool,
@@ -151,8 +186,10 @@ impl<'a> Shard<'a> {
         let mut block = self.pool.acquire().expect("a buffer");
         let bytes = &mut block.bytes_mut().expect("unshared")[..BLOCK_SIZE];
         let from = self.store.steps;
-        match self.trees[t].compact_step(&mut self.store.set, bytes) {
+        let step = self.trees[t].compact_step(&mut self.store.set, bytes);
+        match step.expect("parts of the format") {
             None => Ok(false),
+            Some(Io::Chunk) => Ok(true),
             Some(Io::Read(reference, kind)) => {
                 drop(block);
                 let waited = self.store.wait();
@@ -162,7 +199,9 @@ impl<'a> Shard<'a> {
                     .store
                     .read(reference, kind)
                     .expect("an input reads back");
-                self.trees[t].compact_read(&block.bytes()[HEADER_SIZE..BLOCK_SIZE]);
+                self.trees[t]
+                    .compact_read(&self.store.set, &block.bytes()[HEADER_SIZE..BLOCK_SIZE])
+                    .expect("parts of the format");
                 self.read += 1;
                 Ok(true)
             }
@@ -181,8 +220,11 @@ impl<'a> Shard<'a> {
         let mut block = self.pool.acquire().expect("a buffer");
         let bytes = &mut block.bytes_mut().expect("unshared")[..BLOCK_SIZE];
         let tree = &mut self.trees[t];
-        let Some((address, kind)) = tree.step(&mut self.store.set, bytes) else {
-            return Ok(false);
+        let (address, kind) = match tree.step(&mut self.store.set, bytes) {
+            None => return Ok(false),
+            Some(Io::Chunk) => return Ok(true),
+            Some(Io::Write(address, kind)) => (address, kind),
+            Some(Io::Read(..)) => unreachable!("a flush reads nothing"),
         };
         let from = self.store.steps;
         let reference = self.store.write(address, kind, block);
@@ -270,7 +312,9 @@ impl<'a> Shard<'a> {
     ) -> Result<(), Crashed> {
         self.store.grow()?;
         for (t, key, value) in rows {
-            self.trees[*t].insert(key, value, op).expect("room");
+            self.trees[*t]
+                .insert(key, &encoded(value), op)
+                .expect("room");
         }
         let mut steps = draw(seed ^ STEPS, op);
         for _ in 0..steps.next_u64() % 4 {
@@ -300,8 +344,13 @@ impl<'a> Shard<'a> {
             let waited = self.store.wait();
             self.note(from);
             waited?;
+            // Every tree gives its reservations back before any reserves.
             for tree in &mut self.trees {
-                tree.beat(op, &mut self.store.set, &mut self.manifest)
+                tree.beat_install(op, &mut self.store.set, &mut self.manifest)
+                    .expect("room");
+            }
+            for tree in &mut self.trees {
+                tree.beat_reserve(op, &mut self.store.set, &self.manifest)
                     .expect("room");
             }
         }
@@ -379,23 +428,30 @@ pub fn body(prepare: &Message) -> Vec<(usize, Vec<u8>, Vec<u8>)> {
 /// The blocks and the visible rows of `part`, read from the disk.
 #[allow(clippy::type_complexity, reason = "blocks and rows")]
 pub fn read(store: &mut Store, part: &Part) -> Result<(Vec<u64>, Vec<(Vec<u8>, Vec<u8>)>), String> {
-    let fail = |what: &str, e| format!("{what} of the part at {}: {e:?}", part.header.address);
+    let fail = |what: &str, e: &dyn std::fmt::Debug| {
+        format!("{what} of the part at {}: {e:?}", part.header.address)
+    };
     let header = store
         .read(part.header, BlockType::PartHeader)
-        .map_err(|e| fail("header", e))?;
-    let (count, data) = part::header(&header.bytes()[HEADER_SIZE..BLOCK_SIZE]);
+        .map_err(|e| fail("header", &e))?;
+    let header = PartHeader::decode(&header.bytes()[HEADER_SIZE..BLOCK_SIZE])
+        .map_err(|e| fail("the header", &e))?;
     let mut blocks = vec![part.header.address];
-    let mut rows = Vec::new();
-    for reference in data.collect::<Vec<_>>() {
+    let mut contents = Vec::new();
+    for &reference in &header.blocks {
         let block = store
             .read(reference, BlockType::PartData)
-            .map_err(|e| fail("a data block", e))?;
+            .map_err(|e| fail("a block", &e))?;
         blocks.push(reference.address);
-        rows.extend(
-            part::rows(&block.bytes()[HEADER_SIZE..BLOCK_SIZE])
-                .map(|(k, v)| (k.to_vec(), v.to_vec())),
-        );
+        contents.push(block.bytes()[HEADER_SIZE..BLOCK_SIZE].to_vec());
     }
+    let contents: Vec<&[u8]> = contents.iter().map(Vec::as_slice).collect();
+    let mut rows: Vec<(Vec<u8>, Vec<u8>)> = (header.rows(&contents, &[]))
+        .map_err(|e| fail("the rows", &e))?
+        .into_iter()
+        .map(|(k, v)| (k, v[TS + SLOT..].to_vec()))
+        .collect();
+    let count = header.rows;
     if rows.len() as u64 != count || !rows.is_sorted_by(|a, b| a.0 < b.0) {
         return Err(format!(
             "the part at {} is not its {count} rows in order",
@@ -441,7 +497,7 @@ impl Reader {
             .for_key(t as u32, key, |p| parts.push(p.clone()));
         self.read(&mut shard.store, &parts);
         let (this, shard) = (&*self, &*shard);
-        shard.trees[t].get(key).or_else(|| {
+        shard.trees[t].get(key).map(value).or_else(|| {
             parts
                 .iter()
                 .find_map(|p| this.rows(p).get(key).map(Vec::as_slice))
@@ -465,8 +521,8 @@ impl Reader {
         let mut found = Found::new();
         let (mutable, frozen) = shard.trees[t].memtables();
         for memtable in [Some(mutable), frozen].into_iter().flatten() {
-            for (key, value) in memtable.iter_from(min).take_while(|(k, _)| *k <= max) {
-                found.entry(key).or_insert(value);
+            for (key, row) in memtable.iter_from(min).take_while(|(k, _)| *k <= max) {
+                found.entry(key).or_insert(value(&row[TS..]));
             }
         }
         for part in &parts {

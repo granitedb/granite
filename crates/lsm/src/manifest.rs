@@ -38,18 +38,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::ops::RangeInclusive;
 
-use granite_base::constants::FORMAT;
+use granite_columnar::part::zero;
 use granite_storage::free_set::{FreeSet, Reservation};
 use granite_storage::grid::{BLOCK_SIZE, HEADER_SIZE, Reference};
 use granite_storage::growth::NoSpace;
 
-/// Levels of a tree: level 0, whose parts may overlap, and 1 to 6.
-pub const LEVELS: u8 = 7;
-/// Longest key a part's range may have: the largest primary key between a
-/// 64-bit token and a 64-bit timestamp (document 01 section 3, Keys).
-// shortcut: secondary index keys (document 01 section 6) may be longer;
-// raise this when their encoding is fixed.
-pub const KEY_SIZE_MAX: usize = FORMAT.primary_key_size_max as usize + 16;
+/// Levels of a tree, and the longest key a part's range may have: the
+/// part format's, which the tree writes.
+pub use granite_columnar::part::{KEY_SIZE_MAX, LEVELS};
 
 // The content of a manifest block, after the grid header: the reference of
 // the block before it (address `u64`, checksum `u128`; address 0 on the
@@ -901,7 +897,7 @@ impl Loader {
     pub fn try_decode(&mut self, content: &[u8]) -> Result<(), String> {
         assert!(self.next.address != 0 && content.len() == CONTENT_SIZE);
         let count = u32::from_le_bytes(content[COUNT..COUNT + 4].try_into().expect("4 bytes"));
-        if !crate::part::zero(&content[COUNT + 4..ENTRIES]) {
+        if !zero(&content[COUNT + 4..ENTRIES]) {
             return Err("zero after the count".to_string());
         }
         let entries = &content[ENTRIES..];
@@ -924,7 +920,7 @@ impl Loader {
                 .entry(part.id())
                 .or_insert((change == Change::Insert).then_some(part));
         }
-        if !crate::part::zero(&entries[at..]) {
+        if !zero(&entries[at..]) {
             return Err("zero after the entries".to_string());
         }
         self.blocks.push(self.next.address);
@@ -971,6 +967,7 @@ impl Loader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use granite_base::constants::FORMAT;
     use granite_io::memory::SplitMix64;
     use granite_storage::growth::GridSize;
 
